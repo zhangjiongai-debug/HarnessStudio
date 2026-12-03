@@ -1,0 +1,47 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+
+      - name: Build universal app
+        run: ./scripts/build_app.sh
+
+      - name: Create DMG
+        run: ./scripts/create_dmg.sh
+
+      - name: Sign update and write appcast
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: ./scripts/ci_sign_and_appcast.sh
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          notes="HarnessStudio ${version}
+
+          ad-hoc 签名。第一次打开若被拦截，请在 Finder 中右键应用 →「打开」。"
+          gh release create "$GITHUB_REF_NAME" \
+            --title "HarnessStudio ${version}" \
+            --notes "$notes" \
+            dist/HarnessStudio.dmg \
+            dist/appcast.xml

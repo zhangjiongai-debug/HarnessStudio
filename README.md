@@ -16,24 +16,23 @@
 
 ## 发布新版本
 
-一条命令（会提高版本号、构建通用应用和 DMG、用钥匙串里的 Sparkle 私钥签名，并创建一个 GitHub Release，上传 `HarnessStudio.dmg` 和 `appcast.xml`）：
+一条命令：提高版本号并推送 `v*` 标签。构建、签名和上传都在 GitHub Actions 里完成。
 
 ```bash
 ./scripts/release.sh 1.0.1
 ```
 
-不写版本号时，会在当前版本上把末位加一。更新源是：
+不写版本号时，会在当前版本上把末位加一。脚本会提交版本号变更（如有）并推送标签；`master` 若需要先开 Pull Request，标签仍会推上去，Actions 按这个标签打包。
+
+更新源（公开可访问，不必登录）：
 
 `https://github.com/zhangjiongai-debug/HarnessStudio/releases/latest/download/appcast.xml`
 
-这个地址公开可访问，不必登录。`appcast.xml` 作为 Release 附件上传，不必推到 `master`（`master` 需要先开 Pull Request 再合并）。
+`appcast.xml` 作为 Release 附件上传，不必推到 `master`。
 
-Sparkle 的 **EdDSA 私钥只存在本机登录钥匙串**里（账户名 `com.harnessstudio.app`），不会进仓库。公钥写在 `Resources/Info.plist` 的 `SUPublicEDKey`。换机器发布前，需要先把私钥导入那台机器的钥匙串：
+Sparkle 的 **EdDSA 私钥只存在仓库的 GitHub Actions 密钥 `SPARKLE_PRIVATE_KEY`**，不进仓库，也不放在本机钥匙串。公钥写在 `Resources/Info.plist` 的 `SUPublicEDKey`。
 
-```bash
-.build/Sparkle-dist/bin/generate_keys --account com.harnessstudio.app -x sparkle-private.key   # 在已有密钥的电脑上导出（文件不要提交）
-.build/Sparkle-dist/bin/generate_keys --account com.harnessstudio.app -f sparkle-private.key   # 在新电脑上导入
-```
+更换公钥之后，已经安装的、仍带着旧公钥的版本无法通过「检查更新…」升到新密钥签发的版本，需要重新下载并打开新的 `HarnessStudio.dmg`。
 
 ## 模型兼容
 
@@ -74,5 +73,6 @@ Sparkle 的 **EdDSA 私钥只存在本机登录钥匙串**里（账户名 `com.h
 Sources/Core   与界面无关的核心（可单独编译测试）
 Sources/App    SwiftUI 界面
 Tests          CoreTests.swift（模拟模型驱动的单元/集成测试）
-scripts        build_app.sh / create_dmg.sh / run_tests.sh
+scripts        build_app.sh / create_dmg.sh / run_tests.sh / release.sh
+.github        Release 工作流（推送 v* 标签后自动发布）
 ```

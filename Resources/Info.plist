@@ -35,7 +35,7 @@
     <key>SUFeedURL</key>
     <string>https://github.com/zhangjiongai-debug/HarnessStudio/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key>
-    <string>BYaxFyG49Kt5hjAy8Mbobax9yYWA7rbnEQmdI1EV3AM=</string>
+    <string>3xNwqD2E0fdrTODcLsgPnLwmVy5kMij2nhYpKqndyOU=</string>
     <key>SUEnableAutomaticChecks</key>
     <true/>
     <key>NSAppTransportSecurity</key>

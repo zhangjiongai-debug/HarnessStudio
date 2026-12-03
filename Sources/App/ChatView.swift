@@ -185,7 +185,7 @@ struct ChatView: View {
             }
             ZStack(alignment: .topLeading) {
                 if input.isEmpty {
-                    Text(session.isRunning ? "运行中…可继续输入，结束后自动发送" : "输入任务，Enter 发送，Shift+Enter 换行")
+                    Text(session.isRunning ? "运行中…可继续输入，结束后自动发送" : "输入任务，Enter 换行，⌘Enter 或点发送按钮提交")
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 8)
@@ -197,11 +197,6 @@ struct ChatView: View {
                     .focusEffectDisabled()
                     .frame(minHeight: 44, maxHeight: 160)
                     .fixedSize(horizontal: false, vertical: true)
-                    .onKeyPress(.return, phases: .down) { press in
-                        if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
-                        submit()
-                        return .handled
-                    }
             }
             .padding(.horizontal, 10)
             .padding(.top, 6)
@@ -357,7 +352,7 @@ struct ChatView: View {
             .buttonStyle(.plain)
             .keyboardShortcut(.return, modifiers: .command)
             .disabled(!canSend)
-            .help("发送（Enter）")
+            .help("发送（⌘Enter）")
         }
     }
 

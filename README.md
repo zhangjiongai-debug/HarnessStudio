@@ -1,6 +1,6 @@
 # HarnessStudio
 
-原生 macOS（SwiftUI）编程智能体。
+原生 macOS 通用智能体。
 
 ## 构建与测试
 

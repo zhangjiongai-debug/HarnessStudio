@@ -25,6 +25,7 @@ enum GoalText {
             case .thinking: return nil
             case .toolUse(_, let n, let i): return "[tool_use \(n) \(i.jsonString())]"
             case .toolResult(_, let c, let e): return "[tool_result\(e ? " error" : "") \(c)]"
+            case .image(let ref): return ref.placeholder
             }
         }.filter { !$0.isEmpty }.joined(separator: "\n")
     }

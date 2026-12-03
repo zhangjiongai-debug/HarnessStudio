@@ -29,6 +29,7 @@ final class ContextCompactor {
                 case .text(let t), .thinking(let t): return a + t.count
                 case .toolUse(_, let n, let i): return a + n.count + i.jsonString().count + 20
                 case .toolResult(_, let c, _): return a + c.count + 20
+                case .image(let ref): return a + ref.estimatedChars
                 }
             }
         }
@@ -161,6 +162,14 @@ final class ContextCompactor {
         return out
     }
 
+    /// Replaces images with their text placeholder, except in the newest real user message.
+    func dropOldImages(_ messages: [ChatMessage]) -> [ChatMessage] {
+        let keep = messages.lastIndex { $0.role == .user && !$0.synthetic && !$0.isToolResultMessage }
+        var out = messages
+        for i in out.indices where i != keep { out[i] = out[i].replacingImagesWithPlaceholders() }
+        return out
+    }
+
     func fitToolResults(_ messages: [ChatMessage], targetChars: Int) -> [ChatMessage] {
         var out = messages
         var positions: [(Int, Int, Int)] = []
@@ -194,13 +203,19 @@ final class ContextCompactor {
         }
         onEvent?("上下文已压缩为摘要（完整记录：\(transcript.lastPathComponent)）")
         let quoted = JSONValue.string(summary).jsonString()
-        return [ChatMessage.user("[\(label)]\n\nCurrent user request:\n\(activeRequest)\n\nConversation summary (reference only):\n\(quoted)\n\nFull transcript: \(transcript.path)", synthetic: true)]
+        // The summary is text only, so the images of the request still being worked on are carried over.
+        let activeImages = messages.last { $0.role == .user && !$0.synthetic && !$0.isToolResultMessage }?.images ?? []
+        var compacted = ChatMessage.user("[\(label)]\n\nCurrent user request:\n\(activeRequest)\n\nConversation summary (reference only):\n\(quoted)\n\nFull transcript: \(transcript.path)", synthetic: true)
+        compacted.blocks += activeImages.map { ContentBlock.image($0) }
+        return [compacted]
     }
 
     /// Runs before every model call.
     func prepare(_ messages: [ChatMessage], activeRequest: String) async -> [ChatMessage] {
         var m = toolResultBudget(messages)
         m = snipCompact(m)
+        if Self.estimateChars(m) <= contextCharLimit { return m }
+        m = dropOldImages(m)
         if Self.estimateChars(m) <= contextCharLimit { return m }
         m = microCompact(m, targetChars: contextCharLimit)
         m = fitToolResults(m, targetChars: contextCharLimit)

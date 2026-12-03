@@ -1,9 +1,52 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// Lets the paste monitor find the window the composer is in.
+final class WindowBox { weak var view: NSView? }
+
+struct WindowReader: NSViewRepresentable {
+    let box: WindowBox
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        box.view = v
+        return v
+    }
+    func updateNSView(_ view: NSView, context: Context) { box.view = view }
+}
+
+struct AttachmentThumb: View {
+    let ref: ImageRef
+    var side: CGFloat
+    private static let cache = NSCache<NSString, NSImage>()
+
+    private var image: NSImage? {
+        if let cached = Self.cache.object(forKey: ref.path as NSString) { return cached }
+        guard let loaded = NSImage(contentsOfFile: ref.path) else { return nil }
+        Self.cache.setObject(loaded, forKey: ref.path as NSString)
+        return loaded
+    }
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+            } else {
+                Label("图片已丢失", systemImage: "photo").font(.caption).foregroundStyle(.secondary).padding(6)
+            }
+        }
+        .frame(maxWidth: side, maxHeight: side)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
 
 struct ChatView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var session: SessionController
     @State private var input = ""
+    @State private var attachments: [ImageRef] = []
+    @State private var pasteMonitor: Any?
+    @State private var windowBox = WindowBox()
     @State private var goalDraft = ""
     @State private var showGoalEditor = false
 
@@ -115,7 +158,24 @@ struct ChatView: View {
         }.padding(20)
     }
 
+    private var attachmentStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(attachments, id: \.path) { ref in
+                    AttachmentThumb(ref: ref, side: 64)
+                        .overlay(alignment: .topTrailing) {
+                            Button { attachments.removeAll { $0 == ref } } label: { Image(systemName: "xmark.circle.fill") }
+                                .buttonStyle(.plain)
+                                .help("移除")
+                        }
+                }
+            }
+        }
+    }
+
     private var composer: some View {
+        VStack(alignment: .leading, spacing: 8) {
+        if !attachments.isEmpty { attachmentStrip }
         HStack(alignment: .bottom, spacing: 10) {
             ZStack(alignment: .topLeading) {
                 if input.isEmpty {
@@ -138,6 +198,8 @@ struct ChatView: View {
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
 
             VStack(spacing: 6) {
+                Button { pickImages() } label: { Image(systemName: "paperclip") }
+                    .help("添加图片（也可以粘贴或拖进来）")
                 Button { showGoalEditor = true } label: { Image(systemName: "target") }
                     .help("设定目标（/goal）")
                 if session.isRunning {
@@ -146,13 +208,18 @@ struct ChatView: View {
                 } else {
                     Button { submit() } label: { Image(systemName: "paperplane.fill") }
                         .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
                         .help("发送")
                 }
             }
             .controlSize(.large)
         }
+        }
         .padding(12)
+        .background(WindowReader(box: windowBox))
+        .onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in handleDrop(providers) }
+        .onAppear { installPasteMonitor() }
+        .onDisappear { removePasteMonitor() }
         .overlay(alignment: .topTrailing) {
             if !session.queued.isEmpty {
                 Text("排队 \(session.queued.count) 条").font(.caption).padding(4).background(.thinMaterial, in: Capsule()).padding(.trailing, 60).offset(y: -10)
@@ -161,9 +228,89 @@ struct ChatView: View {
     }
 
     private func submit() {
-        let t = input
-        input = ""
-        session.send(t)
+        if session.send(input, images: attachments) {
+            input = ""
+            attachments = []
+        }
+    }
+
+    @MainActor
+    private func addAttachments(_ items: [Data]) {
+        for data in items {
+            do {
+                let ref = try ImageStore.ingest(data, into: model.attachmentsDir)
+                if !attachments.contains(ref) { attachments.append(ref) }
+            } catch {
+                session.record.notices.append(ChatNotice(text: "无法添加图片：\(error.localizedDescription)"))
+            }
+        }
+    }
+
+    @MainActor
+    private func pickImages() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK else { return }
+        addAttachments(panel.urls.compactMap { try? Data(contentsOf: $0) })
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url, ImageStore.isImageFile(url), let data = try? Data(contentsOf: url) else { return }
+                    Task { @MainActor in addAttachments([data]) }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                accepted = true
+                _ = provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in addAttachments([data]) }
+                }
+            }
+        }
+        return accepted
+    }
+
+    /// Images on the pasteboard: image files copied in Finder, or raw image data (screenshots, "Copy Image").
+    /// Empty when the pasteboard holds text, so ordinary pasting is untouched.
+    @MainActor
+    private static func pasteboardImages() -> [Data] {
+        let pb = NSPasteboard.general
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+            return urls.filter { ImageStore.isImageFile($0) }.compactMap { try? Data(contentsOf: $0) }
+        }
+        if pb.availableType(from: [.string]) != nil { return [] }
+        for type in [NSPasteboard.PasteboardType.png, .tiff] {
+            if let data = pb.data(forType: type) { return [data] }
+        }
+        return []
+    }
+
+    /// The text editor ignores pasted images, so ⌘V is checked before it reaches the editor.
+    @MainActor
+    private func installPasteMonitor() {
+        guard pasteMonitor == nil else { return }
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.charactersIgnoringModifiers?.lowercased() == "v",
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  let window = windowBox.view?.window, event.window === window, window.attachedSheet == nil
+            else { return event }
+            let images = Self.pasteboardImages()
+            guard !images.isEmpty else { return event }
+            addAttachments(images)
+            return nil
+        }
+    }
+
+    @MainActor
+    private func removePasteMonitor() {
+        if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+        pasteMonitor = nil
     }
 }
 
@@ -201,12 +348,18 @@ struct MessageView: View {
                         ForEach(Array(message.blocks.enumerated()), id: \.offset) { i, b in
                             if case .text(let t) = b {
                                 if i == 0 {
-                                    Text(t).textSelection(.enabled)
-                                        .padding(10)
-                                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.15)))
+                                    if !t.isEmpty {
+                                        Text(t).textSelection(.enabled)
+                                            .padding(10)
+                                            .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.15)))
+                                    }
                                 } else {
                                     Text(t).font(.caption).foregroundStyle(.secondary)
                                 }
+                            } else if case .image(let ref) = b {
+                                AttachmentThumb(ref: ref, side: 220)
+                                    .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: ref.path)) }
+                                    .help("点击用默认应用打开")
                             }
                         }
                     }
@@ -226,7 +379,7 @@ struct MessageView: View {
                         let r = results[id]
                         ToolCallCard(name: name, input: input.jsonString(pretty: true), output: r?.0, isError: r?.1 ?? false,
                                      running: r == nil && session.isRunning)
-                    case .toolResult:
+                    case .toolResult, .image:
                         EmptyView()
                     }
                 }

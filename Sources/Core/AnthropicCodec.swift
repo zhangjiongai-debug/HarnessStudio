@@ -30,11 +30,14 @@ enum AnthropicCodec {
             var o: [String: JSONValue] = ["type": "tool_result", "tool_use_id": .string(id), "content": .string(content.isEmpty ? "(no output)" : content)]
             if isError { o["is_error"] = true }
             return .object(o)
+        case .image(let ref):
+            guard let data = ref.base64 else { return .object(["type": "text", "text": .string(ref.placeholder)]) }
+            return .object(["type": "image", "source": .object(["type": "base64", "media_type": .string(ref.mediaType), "data": .string(data)])])
         }
     }
 
     /// Merges consecutive same-role messages (the API requires alternation) and orders
-    /// tool_result blocks before any text in a user turn.
+    /// tool_result blocks first, then images, then text in a user turn.
     static func encodeMessages(_ messages: [ChatMessage]) -> [JSONValue] {
         var merged: [(ChatRole, [ContentBlock])] = []
         for m in messages {
@@ -47,7 +50,8 @@ enum AnthropicCodec {
         return merged.map { role, blocks in
             var ordered = blocks
             if role == .user {
-                ordered = blocks.filter { $0.isToolResult } + blocks.filter { !$0.isToolResult }
+                ordered = blocks.filter { $0.isToolResult } + blocks.filter { $0.imageValue != nil }
+                    + blocks.filter { !$0.isToolResult && $0.imageValue == nil }
             }
             var content = ordered.compactMap(encodeBlock)
             if content.isEmpty { content = [.object(["type": "text", "text": "(empty)"])] }

@@ -25,6 +25,8 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     /// Newer OpenAI models want `max_completion_tokens` instead of `max_tokens`.
     var useMaxCompletionTokens: Bool = false
     var extraHeaders: [String: String] = [:]
+    /// Whether the model takes image input. nil = guess from the model name (see `acceptsImages`).
+    var supportsVision: Bool? = nil
     /// Last successfully fetched model list for this profile (nil = never fetched).
     var cachedModels: [CatalogModel]? = nil
     var cachedModelsAt: Date? = nil
@@ -36,6 +38,14 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
         p.baseURL = p.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         p.name = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
         return p
+    }
+
+    var acceptsImages: Bool { supportsVision ?? Self.guessVision(model: model) }
+
+    static func guessVision(model: String) -> Bool {
+        let m = model.lowercased()
+        if m.contains("deepseek") { return false }
+        return ["claude", "gpt-4o", "gpt-4.1", "gpt-5", "o3", "o4", "gemini", "vision", "-vl", "qvq", "glm-4v", "llava", "pixtral"].contains { m.contains($0) }
     }
 
     var endpointURL: URL? {

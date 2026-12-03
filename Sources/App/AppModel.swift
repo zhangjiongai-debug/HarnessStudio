@@ -23,6 +23,12 @@ struct SessionRecord: Codable, Identifiable {
     var notices: [ChatNotice] = []
 }
 
+/// What the user submits from the composer: text plus attached images.
+struct UserInput {
+    var text: String
+    var images: [ImageRef] = []
+}
+
 struct ChatNotice: Codable, Identifiable, Equatable {
     var id = UUID()
     var date = Date()
@@ -88,6 +94,8 @@ final class AppModel: ObservableObject {
 
     var configURL: URL { supportDir.appendingPathComponent("config.json") }
     var sessionsDir: URL { supportDir.appendingPathComponent("sessions", isDirectory: true) }
+    /// Attached images, stored by content hash and shared by all sessions.
+    var attachmentsDir: URL { supportDir.appendingPathComponent("attachments", isDirectory: true) }
     var hooksURL: URL { supportDir.appendingPathComponent("hooks.json") }
     var pendingPlanCount: Int { harness.team.pendingPlans.count }
     var globalSkillsDir: URL { supportDir.appendingPathComponent("skills", isDirectory: true) }
@@ -241,6 +249,11 @@ final class AppModel: ObservableObject {
         s.stop()
         try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent("\(id.uuidString).json"))
         sessions.removeAll { $0.id == id }
+        let stillUsed = Set(sessions.flatMap { $0.record.messages.flatMap { $0.images.map(\.path) } })
+        for path in Set(s.record.messages.flatMap { $0.images.map(\.path) }).subtracting(stillUsed)
+        where PathTools.isInside(URL(fileURLWithPath: path), root: attachmentsDir) {
+            try? FileManager.default.removeItem(atPath: path)
+        }
         if selectedSessionID == id { selectedSessionID = sessions.first?.id }
         if sessions.isEmpty { newSession() }
     }
@@ -277,7 +290,7 @@ final class SessionController: ObservableObject, Identifiable {
     @Published var streamingText = ""
     @Published var streamingThinking = ""
     @Published var liveTools: [String: LiveTool] = [:]
-    @Published var queued: [String] = []
+    @Published var queued: [UserInput] = []
     unowned let app: AppModel
     private(set) var runner: AgentRunner
     private var runTask: Task<Void, Never>?
@@ -317,7 +330,8 @@ final class SessionController: ObservableObject, Identifiable {
             record.messages.append(m)
             if m.role == .assistant { streamingText = ""; streamingThinking = "" }
             if record.title == "新会话", m.role == .user, !m.synthetic, !m.isToolResultMessage {
-                record.title = String(m.text.replacingOccurrences(of: "\n", with: " ").prefix(24))
+                let title = String(m.text.replacingOccurrences(of: "\n", with: " ").prefix(24))
+                record.title = title.isEmpty && !m.images.isEmpty ? "图片" : title
             }
         case .messagesReplaced(let ms):
             record.messages = ms
@@ -350,28 +364,36 @@ final class SessionController: ObservableObject, Identifiable {
         try? e.encode(record).write(to: app.sessionsDir.appendingPathComponent("\(record.id.uuidString).json"), options: .atomic)
     }
 
-    func send(_ text: String) {
+    /// Returns false when nothing was accepted, so the composer keeps its draft.
+    @discardableResult
+    func send(_ text: String, images: [ImageRef] = []) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty else { return }
-        if t.hasPrefix("/") && handleCommand(t) { return }
-        if isRunning { queued.append(t); return }
-        start(t)
+        guard !t.isEmpty || !images.isEmpty else { return false }
+        if images.isEmpty && t.hasPrefix("/") && handleCommand(t) { return true }
+        if !images.isEmpty, let profile = app.selectedProfile, !profile.acceptsImages {
+            record.notices.append(ChatNotice(text: "当前模型 \(profile.model) 不支持图片输入：请换一个支持图片的模型，或在 设置 → 模型 里打开「支持图片输入」"))
+            return false
+        }
+        let input = UserInput(text: t, images: images)
+        if isRunning { queued.append(input) } else { start(input) }
+        return true
     }
 
     func enqueue(_ text: String) {
-        if isRunning { queued.append(text) } else { start(text) }
+        let input = UserInput(text: text)
+        if isRunning { queued.append(input) } else { start(input) }
     }
 
     func continueRun() { if !isRunning { start(nil) } }
 
-    private func start(_ text: String?) {
+    private func start(_ input: UserInput?) {
         app.applyProvider()
         isRunning = true
         liveTools = [:]
         runTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.runner.run(text)
+                _ = try await self.runner.run(input?.text, images: input?.images ?? [])
             } catch is CancellationError {
                 self.record.notices.append(ChatNotice(text: "已停止"))
             } catch {
@@ -407,7 +429,7 @@ final class SessionController: ObservableObject, Identifiable {
                     try runner.goal.set(arg)
                     record.goal = arg
                     record.notices.append(ChatNotice(text: "🎯 已设定目标：\(arg)"))
-                    if !isRunning { start("Work toward this goal: \(arg)") }
+                    if !isRunning { start(UserInput(text: "Work toward this goal: \(arg)")) }
                 } catch { record.notices.append(ChatNotice(text: error.localizedDescription)) }
             }
             save()

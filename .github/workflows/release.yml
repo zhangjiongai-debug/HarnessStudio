@@ -10,7 +10,9 @@ permissions:
 
 jobs:
   release:
-    runs-on: macos-latest
+    # macos-latest is arm64. On 2026-12-03 that pool never assigned a runner
+    # and cancelled the job after 15 minutes. Intel images use a separate queue.
+    runs-on: macos-26-intel
     permissions:
       contents: write
     steps:

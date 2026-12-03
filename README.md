@@ -1,6 +1,6 @@
 # HarnessStudio
 
-原生 macOS（SwiftUI）编程智能体，按 [shareAI-lab/learn-claude-code](https://github.com/shareAI-lab/learn-claude-code)（MIT）的 17 课机制实现。
+原生 macOS（SwiftUI）编程智能体。
 
 ## 构建与测试
 

@@ -36,13 +36,16 @@ jobs:
           security import "$RUNNER_TEMP/hs-signing.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC" > /dev/null
           rm -f "$RUNNER_TEMP/hs-signing.p12"
-          # Untrusted self-signed identities are not listed as "valid"; sign by hash.
+          # codesign only finds an untrusted self-signed identity when its keychain is in
+          # the user search list (tested on the runner); then it can be selected by hash.
+          # shellcheck disable=SC2046
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
           HASH="$(security find-identity -p codesigning "$KC" | awk '/^ *1\)/ {print $2}')"
           if ! printf '%s' "$HASH" | grep -Eq '^[0-9A-F]{40}$'; then
             echo "No code-signing identity found in the imported certificate." >&2
             exit 1
           fi
-          echo "CODESIGN_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          echo "SIGNING_KEYCHAIN_PATH=$KC" >> "$GITHUB_ENV"
           echo "CODESIGN_IDENTITY=$HASH" >> "$GITHUB_ENV"
           echo "Signing identity (SHA-1): $HASH"
 
@@ -90,7 +93,7 @@ jobs:
       - name: Remove signing keychain
         if: always()
         run: |
-          if [ -n "${CODESIGN_KEYCHAIN:-}" ]; then
-            security delete-keychain "$CODESIGN_KEYCHAIN" || true
+          if [ -n "${SIGNING_KEYCHAIN_PATH:-}" ]; then
+            security delete-keychain "$SIGNING_KEYCHAIN_PATH" || true
           fi
           rm -f "$RUNNER_TEMP/hs-signing.p12"

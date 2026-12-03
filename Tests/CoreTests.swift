@@ -197,6 +197,8 @@ struct CoreTests {
         var deepseek = ProviderProfile(name: "d", kind: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat")
         let gpt = ProviderProfile(name: "g", kind: .openAICompatible, baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini")
         check(!deepseek.acceptsImages && gpt.acceptsImages, "Vision: guessed from model name")
+        check(ProviderProfile.guessVision(model: "grok-4.7") && ProviderProfile.guessVision(model: "some-new-model"), "Vision: unknown models are allowed by default")
+        check(!ProviderProfile.guessVision(model: "o3-mini") && ProviderProfile.guessVision(model: "deepseek-vl2"), "Vision: only known text-only models are blocked")
         let request = ModelRequest(system: "", messages: [msg], tools: [], maxTokens: 10, temperature: nil)
         let body = (try? HTTPModelProvider(profile: deepseek, apiKey: "k").buildURLRequest(request, stream: false))?.httpBody.flatMap { JSONValue.parse(data: $0) }
         check(body?["messages"]?[0]?["content"]?.stringValue == "what is this\n\(ref.placeholder)", "Vision: non-vision model gets a placeholder")

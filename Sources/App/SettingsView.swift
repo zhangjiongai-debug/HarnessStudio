@@ -2,11 +2,13 @@ import AppKit
 import SwiftUI
 
 struct SettingsView: View {
+    @AppStorage("settings.selectedTab") private var tab = "models"
+
     var body: some View {
-        TabView {
-            ModelSettingsView().tabItem { Label("模型", systemImage: "cpu") }
-            GeneralSettingsView().tabItem { Label("通用", systemImage: "gearshape") }
-            HooksSettingsView().tabItem { Label("钩子", systemImage: "link") }
+        TabView(selection: $tab) {
+            ModelSettingsView().tabItem { Label("模型", systemImage: "cpu") }.tag("models")
+            GeneralSettingsView().tabItem { Label("通用", systemImage: "gearshape") }.tag("general")
+            HooksSettingsView().tabItem { Label("钩子", systemImage: "link") }.tag("hooks")
         }
         .padding(16)
     }

@@ -43,12 +43,15 @@ struct AttachmentThumb: View {
 struct ChatView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var session: SessionController
+    @Environment(\.openSettings) private var openSettings
     @State private var input = ""
     @State private var attachments: [ImageRef] = []
     @State private var pasteMonitor: Any?
     @State private var windowBox = WindowBox()
     @State private var goalDraft = ""
     @State private var showGoalEditor = false
+    @State private var showPermissionPicker = false
+    @State private var showModelPicker = false
 
     private enum Item: Identifiable {
         case message(ChatMessage)
@@ -174,18 +177,25 @@ struct ChatView: View {
     }
 
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 8) {
-        if !attachments.isEmpty { attachmentStrip }
-        HStack(alignment: .bottom, spacing: 10) {
+        VStack(alignment: .leading, spacing: 0) {
+            if !attachments.isEmpty {
+                attachmentStrip
+                    .padding(.horizontal, 12)
+                    .padding(.top, 10)
+            }
             ZStack(alignment: .topLeading) {
                 if input.isEmpty {
                     Text(session.isRunning ? "运行中…可继续输入，结束后自动发送" : "输入任务，Enter 发送，Shift+Enter 换行")
-                        .foregroundStyle(.tertiary).padding(.horizontal, 5).padding(.vertical, 8)
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 8)
+                        .allowsHitTesting(false)
                 }
                 TextEditor(text: $input)
                     .font(.body)
                     .scrollContentBackground(.hidden)
-                    .frame(minHeight: 40, maxHeight: 160)
+                    .focusEffectDisabled()
+                    .frame(minHeight: 44, maxHeight: 160)
                     .fixedSize(horizontal: false, vertical: true)
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) { return .ignored }
@@ -193,37 +203,161 @@ struct ChatView: View {
                         return .handled
                     }
             }
-            .padding(6)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
 
-            VStack(spacing: 6) {
-                Button { pickImages() } label: { Image(systemName: "paperclip") }
-                    .help("添加图片（也可以粘贴或拖进来）")
-                Button { showGoalEditor = true } label: { Image(systemName: "target") }
-                    .help("设定目标（/goal）")
-                if session.isRunning {
-                    Button(role: .destructive) { session.stop() } label: { Image(systemName: "stop.fill") }
-                        .help("停止（⌘.）")
-                } else {
-                    Button { submit() } label: { Image(systemName: "paperplane.fill") }
-                        .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && attachments.isEmpty)
-                        .help("发送")
+            HStack(spacing: 8) {
+                Button { pickImages() } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 17, weight: .medium))
+                        .frame(width: 30, height: 30)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .help("添加图片（也可以粘贴或拖进来）")
+
+                permissionButton
+                Spacer(minLength: 8)
+                goalButton
+                modelButton
+                sendButton
             }
-            .controlSize(.large)
+            .padding(.horizontal, 8)
+            .padding(.top, 2)
+            .padding(.bottom, 8)
         }
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12))
+        )
+        .overlay(alignment: .topTrailing) {
+            if !session.queued.isEmpty {
+                Text("排队 \(session.queued.count) 条")
+                    .font(.caption)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.thinMaterial, in: Capsule())
+                    .offset(y: -10)
+                    .padding(.trailing, 8)
+            }
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
         .background(WindowReader(box: windowBox))
         .onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in handleDrop(providers) }
         .onAppear { installPasteMonitor() }
         .onDisappear { removePasteMonitor() }
-        .overlay(alignment: .topTrailing) {
-            if !session.queued.isEmpty {
-                Text("排队 \(session.queued.count) 条").font(.caption).padding(4).background(.thinMaterial, in: Capsule()).padding(.trailing, 60).offset(y: -10)
+    }
+
+    private var permissionMode: PermissionMode { model.config.settings.permissionMode }
+
+    private var canSend: Bool {
+        !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+    }
+
+    private var permissionButton: some View {
+        Button {
+            showModelPicker = false
+            showPermissionPicker.toggle()
+        } label: {
+            Text(permissionMode.displayName)
+                .font(.callout)
+                .lineLimit(1)
+                .foregroundStyle(permissionMode == .autoApprove ? Color.orange : Color.primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.primary.opacity(showPermissionPicker ? 0.14 : 0.08)))
+        }
+        .buttonStyle(.plain)
+        .layoutPriority(1)
+        .help("权限模式：\(permissionMode.displayName)。\(permissionMode.menuDetail)")
+        .popover(isPresented: $showPermissionPicker, arrowEdge: .bottom) {
+            ComposerPermissionPopover(onClose: { showPermissionPicker = false }, onLearnMore: {
+                showPermissionPicker = false
+                UserDefaults.standard.set("general", forKey: "settings.selectedTab")
+                openSettings()
+            })
+            .environmentObject(model)
+        }
+    }
+
+    private var goalButton: some View {
+        Button { showGoalEditor = true } label: {
+            Image(systemName: "target")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(session.record.goal == nil ? Color.secondary : Color.orange)
+                .frame(width: 28, height: 28)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help("设定目标（/goal）")
+    }
+
+    private var modelButton: some View {
+        let profile = model.selectedProfile
+        let raw = profile?.model.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let label = raw.isEmpty ? (profile?.name ?? "选择模型") : raw
+        return Button {
+            showPermissionPicker = false
+            showModelPicker.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Text(label)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
             }
+            .font(.callout)
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(maxWidth: 220)
+            .background(Capsule().fill(Color.primary.opacity(showModelPicker ? 0.14 : 0.08)))
+        }
+        .buttonStyle(.plain)
+        .layoutPriority(-1)
+        .help(profile.map { "当前模型：\($0.name) · \($0.model)" } ?? "选择模型")
+        .popover(isPresented: $showModelPicker, arrowEdge: .bottom) {
+            ComposerModelPopover(onClose: { showModelPicker = false }, onOpenSettings: {
+                showModelPicker = false
+                UserDefaults.standard.set("models", forKey: "settings.selectedTab")
+                openSettings()
+            })
+            .environmentObject(model)
+        }
+    }
+
+    @ViewBuilder
+    private var sendButton: some View {
+        if session.isRunning {
+            Button { session.stop() } label: {
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(Color.red))
+            }
+            .buttonStyle(.plain)
+            .help("停止（⌘.）")
+        } else {
+            Button { submit() } label: {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(canSend ? Color.accentColor : Color.secondary.opacity(0.35)))
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(!canSend)
+            .help("发送（Enter）")
         }
     }
 
@@ -311,6 +445,139 @@ struct ChatView: View {
     private func removePasteMonitor() {
         if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
         pasteMonitor = nil
+    }
+}
+
+/// Approval-mode menu anchored above the composer, styled like the reference picker.
+struct ComposerPermissionPopover: View {
+    @EnvironmentObject var model: AppModel
+    var onClose: () -> Void
+    var onLearnMore: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("应如何批准操作？")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 12)
+                Button("了解更多", action: onLearnMore)
+                    .buttonStyle(.plain)
+                    .font(.subheadline)
+                    .underline()
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.bottom, 8)
+
+            ForEach(PermissionMode.menuOrder) { mode in
+                let selected = model.config.settings.permissionMode == mode
+                let warning = mode == .autoApprove
+                Button {
+                    var settings = model.config.settings
+                    settings.permissionMode = mode
+                    model.updateSettings(settings)
+                    onClose()
+                } label: {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: mode.menuSymbol)
+                            .font(.body)
+                            .frame(width: 22, height: 22)
+                            .foregroundStyle(warning ? Color.orange : Color.primary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(mode.displayName)
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(warning ? Color.orange : Color.primary)
+                            Text(mode.menuDetail)
+                                .font(.caption)
+                                .foregroundStyle(warning ? Color.orange.opacity(0.9) : Color.secondary)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .font(.body.weight(.semibold))
+                                .padding(.top, 2)
+                        }
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .frame(width: 360)
+    }
+}
+
+/// Model picker anchored at the bottom-right of the composer.
+struct ComposerModelPopover: View {
+    @EnvironmentObject var model: AppModel
+    var onClose: () -> Void
+    var onOpenSettings: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("选择模型")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 6)
+
+            if model.config.profiles.isEmpty {
+                Text("还没有模型，请先在设置里添加")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            } else if model.config.profiles.count > 8 {
+                ScrollView { modelRows }
+                    .frame(height: 280)
+            } else {
+                modelRows
+            }
+
+            Divider().padding(.vertical, 4)
+            Button("模型设置…", action: onOpenSettings)
+                .buttonStyle(.plain)
+                .font(.callout)
+                .padding(.vertical, 4)
+        }
+        .padding(14)
+        .frame(width: 300)
+    }
+
+    private var modelRows: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(model.config.profiles) { profile in
+                let selected = profile.id == model.config.selectedProfileID
+                Button {
+                    model.selectProfile(profile.id)
+                    onClose()
+                } label: {
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(profile.model.isEmpty ? profile.name : profile.model)
+                                .font(.body.weight(.medium))
+                                .lineLimit(1)
+                            Text(profile.model.isEmpty ? profile.kind.displayName : "\(profile.name) · \(profile.kind.displayName)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        if selected {
+                            Image(systemName: "checkmark")
+                                .font(.body.weight(.semibold))
+                        }
+                    }
+                    .padding(.vertical, 7)
+                    .padding(.horizontal, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 }
 

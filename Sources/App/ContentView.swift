@@ -21,24 +21,6 @@ struct ContentView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Picker("模型", selection: Binding(
-                    get: { model.config.selectedProfileID ?? model.config.profiles.first?.id ?? UUID() },
-                    set: { model.selectProfile($0) })) {
-                    ForEach(model.config.profiles) { p in
-                        Text("\(p.name) · \(p.model)").tag(p.id)
-                    }
-                }
-                .frame(width: 240)
-                .help("当前使用的模型")
-
-                Picker("权限", selection: Binding(
-                    get: { model.config.settings.permissionMode },
-                    set: { var s = model.config.settings; s.permissionMode = $0; model.updateSettings(s) })) {
-                    ForEach(PermissionMode.allCases) { Text($0.displayName).tag($0) }
-                }
-                .frame(width: 170)
-                .help("权限模式")
-
                 SettingsLink { Label("设置", systemImage: "gearshape") }
 
                 Button {

@@ -10,6 +10,26 @@ enum PermissionMode: String, Codable, CaseIterable, Identifiable, Sendable {
         case .readOnly: return "只读（禁止修改）"
         }
     }
+
+    /// One-line explanation for the composer approval menu.
+    var menuDetail: String {
+        switch self {
+        case .ask: return "仅对检测到的风险操作请求批准"
+        case .autoApprove: return "可不受限制地修改文件和执行命令（仍会拦截明确禁止的操作）"
+        case .readOnly: return "禁止修改文件和执行有副作用的操作"
+        }
+    }
+
+    var menuSymbol: String {
+        switch self {
+        case .ask: return "hand.raised"
+        case .autoApprove: return "exclamationmark.circle"
+        case .readOnly: return "eye"
+        }
+    }
+
+    /// Cautious → balanced → unrestricted, matching the composer menu.
+    static var menuOrder: [PermissionMode] { [.readOnly, .ask, .autoApprove] }
 }
 
 enum PermissionDecision: Equatable {

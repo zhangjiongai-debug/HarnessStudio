@@ -44,17 +44,13 @@ cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-# Embed Sparkle (preserve symlinks). The app is ad-hoc signed; do not enable
-# Hardened Runtime / Library Validation, or the system may refuse to load the framework.
+# Embed Sparkle (preserve symlinks). Hardened Runtime stays off (see sign_app.sh).
 mkdir -p "$APP/Contents/Frameworks"
 rm -rf "$APP/Contents/Frameworks/Sparkle.framework"
 cp -a "$SPARKLE_ROOT/Sparkle.framework" "$APP/Contents/Frameworks/"
 
-xattr -cr "$APP" 2>/dev/null || true
-codesign --force --sign - --timestamp=none "$APP/Contents/Frameworks/Sparkle.framework/Versions/Current" 2>/dev/null || true
-codesign --force --sign - --timestamp=none --deep "$APP/Contents/Frameworks/Sparkle.framework"
-codesign --force --deep --sign - --timestamp=none "$APP"
-codesign --verify --deep --strict "$APP"
+# Ad-hoc by default; CI sets CODESIGN_IDENTITY / CODESIGN_KEYCHAIN for the fixed certificate.
+"$ROOT/scripts/sign_app.sh" "$APP"
 
 echo "Built: $APP"
 file "$APP/Contents/MacOS/HarnessStudio"

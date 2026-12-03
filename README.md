@@ -6,13 +6,17 @@
 
 ```bash
 ./scripts/run_tests.sh     # 用 swiftc 编译 Sources/Core + Tests/CoreTests.swift 并运行
-./scripts/build_app.sh     # 生成 dist/HarnessStudio.app（arm64 + x86_64 通用二进制，ad-hoc 签名）
+./scripts/build_app.sh     # 生成 dist/HarnessStudio.app（arm64 + x86_64 通用二进制；本地默认 ad-hoc 签名，发布版用固定自签名证书）
 ./scripts/create_dmg.sh    # 生成 dist/HarnessStudio.dmg
 ```
 
 需要 Xcode 或完整的 Command Line Tools（macOS 14+）。构建时会自动下载 Sparkle 2 到 `.build/`（不进仓库）。
 
-应用是 **ad-hoc（自签名）**，没有 Developer ID，也不会公证。别人第一次安装时，若提示无法验证开发者，请在 Finder 中选中应用或安装包，右键 →「打开」，再确认打开。装好以后可以用应用菜单里的「检查更新…」升级。
+应用**没有 Developer ID，也不会公证**。发布版由 GitHub Actions 用一张**固定的自签名代码签名证书**（`HarnessStudio Self-Signed`）签名，所以每个版本的代码身份（指定要求）都一样：`identifier "com.harnessstudio.app" and certificate leaf = H"证书哈希"`。这样钥匙串里 API 密钥的「始终允许」在更新后不会再被重新询问。本地 `./scripts/build_app.sh` 不带证书时是 ad-hoc 签名，仅供自己调试。
+
+别人第一次安装时，若提示无法验证开发者，请在 Finder 中选中应用或安装包，右键 →「打开」，再确认打开。装好以后可以用应用菜单里的「检查更新…」升级。
+
+**从旧版（ad-hoc）升到第一个固定证书版本时**，钥匙串会再询问一次 `com.harnessstudio.app.apikey`：输入登录密码并点「始终允许」，以后更新就不会再弹。
 
 ## 发布新版本
 
@@ -31,6 +35,15 @@
 `appcast.xml` 作为 Release 附件上传，不必推到 `master`。
 
 Sparkle 的 **EdDSA 私钥只存在仓库的 GitHub Actions 密钥 `SPARKLE_PRIVATE_KEY`**，不进仓库，也不放在本机钥匙串。公钥写在 `Resources/Info.plist` 的 `SUPublicEDKey`。
+
+仓库里还有两个与签名有关的 Actions 密钥：
+
+- `MACOS_CERT_P12`：自签名证书（含私钥）的 `.p12`，base64 编码。
+- `MACOS_CERT_PASSWORD`：这个 `.p12` 的密码。
+
+工作流会在 macOS 运行器上建临时钥匙串、导入证书、按「由内到外」签名（Sparkle 的 XPC 服务、Autoupdate、Updater.app、Sparkle.framework，最后是应用本体），固定指定要求，核对后再打 DMG，结束时删除临时钥匙串。证书有效期到 **2036-11-30**。本机备份（不在任何 git 仓库里，权限 600）：`~/Documents/HarnessStudio-signing-backup/`。证书一旦更换，钥匙串的「始终允许」需要重新授权一次。
+
+不启用 Hardened Runtime：它的库验证需要 Team ID，自签名证书没有，会让 Sparkle 无法加载。
 
 更换公钥之后，已经安装的、仍带着旧公钥的版本无法通过「检查更新…」升到新密钥签发的版本，需要重新下载并打开新的 `HarnessStudio.dmg`。
 
@@ -73,6 +86,6 @@ Sparkle 的 **EdDSA 私钥只存在仓库的 GitHub Actions 密钥 `SPARKLE_PRIV
 Sources/Core   与界面无关的核心（可单独编译测试）
 Sources/App    SwiftUI 界面
 Tests          CoreTests.swift（模拟模型驱动的单元/集成测试）
-scripts        build_app.sh / create_dmg.sh / run_tests.sh / release.sh
+scripts        build_app.sh / sign_app.sh / create_dmg.sh / run_tests.sh / release.sh
 .github        Release 工作流（推送 v* 标签后自动发布）
 ```

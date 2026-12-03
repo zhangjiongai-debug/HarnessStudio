@@ -20,8 +20,49 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
 
-      - name: Build universal app
+      - name: Import signing certificate into a temporary keychain
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KC="$RUNNER_TEMP/hs-signing.keychain-db"
+          KC_PASS="$(uuidgen)"
+          echo "::add-mask::$KC_PASS"
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/hs-signing.p12"
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security import "$RUNNER_TEMP/hs-signing.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC" > /dev/null
+          rm -f "$RUNNER_TEMP/hs-signing.p12"
+          # Untrusted self-signed identities are not listed as "valid"; sign by hash.
+          HASH="$(security find-identity -p codesigning "$KC" | awk '/^ *1\)/ {print $2}')"
+          if ! printf '%s' "$HASH" | grep -Eq '^[0-9A-F]{40}$'; then
+            echo "No code-signing identity found in the imported certificate." >&2
+            exit 1
+          fi
+          echo "CODESIGN_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          echo "CODESIGN_IDENTITY=$HASH" >> "$GITHUB_ENV"
+          echo "Signing identity (SHA-1): $HASH"
+
+      - name: Build universal app (signed with the fixed certificate)
         run: ./scripts/build_app.sh
+
+      - name: Verify code signature
+        run: |
+          set -euo pipefail
+          APP=dist/HarnessStudio.app
+          codesign -dv --verbose=4 "$APP" 2>&1
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          DR="$(codesign -d -r- "$APP" 2>&1 | sed -n 's/^designated => //p')"
+          echo "Designated requirement: $DR"
+          EXPECTED="identifier \"com.harnessstudio.app\" and certificate leaf = H\"$(printf '%s' "$CODESIGN_IDENTITY" | tr 'A-F' 'a-f')\""
+          if [ "$DR" != "$EXPECTED" ]; then
+            echo "Unexpected designated requirement." >&2
+            echo "Expected: $EXPECTED" >&2
+            exit 1
+          fi
 
       - name: Create DMG
         run: ./scripts/create_dmg.sh
@@ -39,9 +80,17 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           notes="HarnessStudio ${version}
 
-          ad-hoc 签名。第一次打开若被拦截，请在 Finder 中右键应用 →「打开」。"
+          自签名证书签名（固定证书，更新后钥匙串授权不再重复弹出）。第一次打开若被拦截，请在 Finder 中右键应用 →「打开」。"
           gh release create "$GITHUB_REF_NAME" \
             --title "HarnessStudio ${version}" \
             --notes "$notes" \
             dist/HarnessStudio.dmg \
             dist/appcast.xml
+
+      - name: Remove signing keychain
+        if: always()
+        run: |
+          if [ -n "${CODESIGN_KEYCHAIN:-}" ]; then
+            security delete-keychain "$CODESIGN_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/hs-signing.p12"

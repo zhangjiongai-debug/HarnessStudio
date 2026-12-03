@@ -4,6 +4,8 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let updaterController = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    /// Prevents two quick Dock clicks from both deciding to open a window.
+    private var openInFlight = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -13,36 +15,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Red close button hides the window only; the app stays running. ⌘Q quits.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
-    // Clicking the Dock icon brings the main window back (or opens a new one).
+    // Clicking the Dock icon shows the existing main window, or opens the single
+    // `Window` scene if it was actually destroyed. Never more than one main window.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if let window = Self.mainWindows().first {
-            if window.isMiniaturized { window.deminiaturize(nil) }
-            window.makeKeyAndOrderFront(nil)
-        } else {
-            MainWindowOpener.shared.open?()
-        }
+        revealOrOpenMainWindow()
         NSApp.activate(ignoringOtherApps: true)
         return true
     }
 
+    func revealOrOpenMainWindow() {
+        let windows = Self.mainWindows()
+        if let window = windows.first {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+            for extra in windows.dropFirst() { extra.orderOut(nil) }
+            openInFlight = false
+            return
+        }
+        guard MainWindowPolicy.shouldCreateWindow(existingCount: 0, openInFlight: openInFlight) else { return }
+        openInFlight = true
+        MainWindowOpener.shared.open?()
+        DispatchQueue.main.async { [weak self] in
+            if !Self.mainWindows().isEmpty {
+                self?.openInFlight = false
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    self?.openInFlight = false
+                }
+            }
+        }
+    }
+
     static func mainWindows() -> [NSWindow] {
         NSApp.windows.filter { window in
-            guard !(window is NSPanel), window.canBecomeMain, window.level == .normal else { return false }
-            let id = window.identifier?.rawValue ?? ""
-            if id.localizedCaseInsensitiveContains("Settings") || id.localizedCaseInsensitiveContains("Preferences") {
-                return false
-            }
-            let title = window.title
-            if title.contains("设置") || title.localizedCaseInsensitiveContains("Settings") {
-                return false
-            }
-            return true
+            MainWindowPolicy.isMainWindow(
+                identifier: window.identifier?.rawValue,
+                title: window.title,
+                isPanel: window is NSPanel,
+                canBecomeMain: window.canBecomeMain,
+                levelIsNormal: window.level == .normal
+            )
         }
     }
 }
 
-/// Holds SwiftUI's `openWindow` so the Dock-reopen path can create a window
-/// after the last `WindowGroup` window has been closed.
+/// Holds SwiftUI's `openWindow` in case the single `Window` scene was destroyed.
 enum MainWindowOpener {
     static let shared = Hook()
     final class Hook {
@@ -50,16 +67,65 @@ enum MainWindowOpener {
     }
 }
 
+/// Hide the main window on red-close / ⌘W instead of destroying it, so a later
+/// Dock click can order the same window front (and cannot create a second one).
+private final class MainWindowChrome: NSObject, NSWindowDelegate {
+    static let shared = MainWindowChrome()
+    private weak var window: NSWindow?
+    private weak var original: NSWindowDelegate?
+
+    func attach(to window: NSWindow) {
+        window.isReleasedWhenClosed = false
+        if self.window === window, window.delegate === self { return }
+        if window.delegate !== self {
+            original = window.delegate
+            window.delegate = self
+        }
+        self.window = window
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if original?.windowShouldClose?(sender) == false { return false }
+        sender.orderOut(nil)
+        return false
+    }
+
+    override func responds(to aSelector: Selector) -> Bool {
+        if super.responds(to: aSelector) { return true }
+        return original?.responds(to: aSelector) ?? false
+    }
+
+    override func forwardingTarget(for aSelector: Selector) -> Any? {
+        original
+    }
+}
+
 private struct MainWindowOpenHook: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Color.clear
+        MainWindowConfigurator()
             .frame(width: 0, height: 0)
             .accessibilityHidden(true)
             .onAppear {
                 MainWindowOpener.shared.open = { openWindow(id: "main") }
             }
+    }
+}
+
+private struct MainWindowConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: .zero)
+        view.isHidden = true
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        DispatchQueue.main.async {
+            if let window = view.window {
+                MainWindowChrome.shared.attach(to: window)
+            }
+        }
     }
 }
 
@@ -69,7 +135,8 @@ struct HarnessStudioApp: App {
     @StateObject private var model = AppModel()
 
     var body: some Scene {
-        WindowGroup("HarnessStudio", id: "main") {
+        // A single-instance scene: unlike WindowGroup, this cannot spawn a second main window.
+        Window("HarnessStudio", id: "main") {
             ContentView()
                 .environmentObject(model)
                 .frame(minWidth: 1000, minHeight: 640)

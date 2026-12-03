@@ -82,6 +82,7 @@ struct CoreTests {
         testShellHookParsing()
         await testShellHooksInLoop()
         await testWorktreePlainDir()
+        testMainWindowPolicy()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -1058,8 +1059,21 @@ struct CoreTests {
             check(rm.hasPrefix("Removed"), "Worktree: removed (\(rm.prefix(80)))")
         }
     }
+
+    static func testMainWindowPolicy() {
+        check(MainWindowPolicy.isMainWindow(identifier: "main", title: "HarnessStudio", isPanel: false, canBecomeMain: true, levelIsNormal: true), "Main window: ordinary document window counts")
+        check(!MainWindowPolicy.isMainWindow(identifier: "main", title: "HarnessStudio", isPanel: true, canBecomeMain: true, levelIsNormal: true), "Main window: panels are excluded")
+        check(!MainWindowPolicy.isMainWindow(identifier: "com.apple.SwiftUI.Settings", title: "设置", isPanel: false, canBecomeMain: true, levelIsNormal: true), "Main window: Settings identifier is excluded")
+        check(!MainWindowPolicy.isMainWindow(identifier: "main", title: "设置", isPanel: false, canBecomeMain: true, levelIsNormal: true), "Main window: Settings title is excluded")
+        check(!MainWindowPolicy.isMainWindow(identifier: "main", title: "HarnessStudio", isPanel: false, canBecomeMain: false, levelIsNormal: true), "Main window: non-main windows are excluded")
+        check(MainWindowPolicy.shouldCreateWindow(existingCount: 0, openInFlight: false), "Reopen: creates a window only when none exist")
+        check(!MainWindowPolicy.shouldCreateWindow(existingCount: 1, openInFlight: false), "Reopen: reuses an existing window")
+        check(!MainWindowPolicy.shouldCreateWindow(existingCount: 0, openInFlight: true), "Reopen: a second Dock click while opening does not create another window")
+        check(!MainWindowPolicy.shouldCreateWindow(existingCount: 2, openInFlight: false), "Reopen: never creates when any main window already exists")
+    }
 }
 
 extension ModelResponse {
+
     var toolUseCount: Int { blocks.filter { $0.isToolUse }.count }
 }

@@ -31,7 +31,7 @@ struct CoreTests {
     }
 
     static func tempWorkspace(_ name: String) -> URL {
-        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("agent-studio-tests/\(name)-\(UUID().uuidString.prefix(6))")
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("harnessstudio-tests/\(name)-\(UUID().uuidString.prefix(6))")
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
     }

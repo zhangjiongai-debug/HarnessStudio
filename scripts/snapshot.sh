@@ -1,5 +1,5 @@
 #!/bin/bash
-# Renders offscreen UI snapshots to /tmp/agent-studio-*.png (development check).
+# Renders offscreen UI snapshots to /tmp/harnessstudio-*.png (development check).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/.build/snapshot"

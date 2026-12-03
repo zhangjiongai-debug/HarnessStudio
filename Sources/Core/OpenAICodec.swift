@@ -43,15 +43,29 @@ enum OpenAICodec {
                 out.append(.object(msg))
             case .user:
                 var texts: [String] = []
+                var images: [JSONValue] = []
                 for b in m.blocks {
                     switch b {
                     case .toolResult(let id, let content, _):
                         out.append(.object(["role": "tool", "tool_call_id": .string(id), "content": .string(content.isEmpty ? "(no output)" : content)]))
                     case .text(let t): texts.append(t)
+                    case .image(let ref):
+                        if let data = ref.base64 {
+                            images.append(.object(["type": "image_url", "image_url": .object(["url": .string("data:\(ref.mediaType);base64,\(data)")])]))
+                        } else {
+                            texts.append(ref.placeholder)
+                        }
                     default: break
                     }
                 }
-                if !texts.isEmpty { out.append(.object(["role": "user", "content": .string(texts.joined(separator: "\n"))])) }
+                let text = texts.joined(separator: "\n")
+                if !images.isEmpty {
+                    // Content parts only when there is an image; plain strings are the most widely accepted form.
+                    let parts: [JSONValue] = (text.isEmpty ? [] : [.object(["type": "text", "text": .string(text)])]) + images
+                    out.append(.object(["role": "user", "content": .array(parts)]))
+                } else if !texts.isEmpty {
+                    out.append(.object(["role": "user", "content": .string(text)]))
+                }
             }
         }
         return out

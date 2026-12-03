@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 final class StubURLProtocol: URLProtocol, @unchecked Sendable {
@@ -53,6 +54,7 @@ struct CoreTests {
         testOpenAIStream()
         testAnthropicCodec()
         testAnthropicStream()
+        testImages()
         testEndpoints()
         testAppPaths()
         testModelCatalog()
@@ -152,6 +154,61 @@ struct CoreTests {
         let replay = OpenAICodec.encodeMessages(system: "", messages: [ChatMessage(role: .assistant, blocks: [.thinking("r"), .text("t")])])
         check(replay[0]["reasoning_content"]?.stringValue == "r", "OpenAI: reasoning_content replayed")
         check(ProviderError.http(status: 400, body: "This model's maximum context length is 8192 tokens").isPromptTooLong, "prompt-too-long detection")
+    }
+
+    static func testImages() {
+        let ws = tempWorkspace("images")
+        let dir = ws.appendingPathComponent("attachments")
+        func bitmap(_ w: Int, _ h: Int) -> CGImage? {
+            CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)?.makeImage()
+        }
+        guard let small = bitmap(4, 2).flatMap({ ImageStore.encode($0, png: true) }),
+              let wide = bitmap(3136, 100).flatMap({ ImageStore.encode($0, png: true) }),
+              let ref = try? ImageStore.ingest(small, into: dir),
+              let big = try? ImageStore.ingest(wide, into: dir) else {
+            check(false, "Images: ingest PNG data")
+            return
+        }
+        let b64 = small.base64EncodedString()
+        check(ref.width == 4 && ref.height == 2 && ref.mediaType == "image/png", "Images: small PNG keeps size and type")
+        check(FileManager.default.contents(atPath: ref.path) == small, "Images: small PNG stored unchanged")
+        check((try? ImageStore.ingest(small, into: dir)) == ref, "Images: same content maps to the same file")
+        check(big.width == 1568 && big.height == 50, "Images: long edge scaled to 1568 (got \(big.width)x\(big.height))")
+        check((try? ImageStore.ingest(Data("not an image".utf8), into: dir)) == nil, "Images: non-image data rejected")
+
+        let msg = ChatMessage(role: .user, blocks: [.text("what is this"), .image(ref)])
+        let json = (try? JSONEncoder().encode(msg)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        let back = try? JSONDecoder().decode(ChatMessage.self, from: Data(json.utf8))
+        check(back?.blocks == msg.blocks, "Images: image block round-trips through Codable")
+        check(!json.isEmpty && !json.contains(b64), "Images: stored message holds a reference, not the bytes")
+
+        let a = AnthropicCodec.encodeMessages([msg])
+        check(a[0]["content"]?[0]?["type"]?.stringValue == "image" && a[0]["content"]?[1]?["type"]?.stringValue == "text", "Anthropic: image block before text")
+        check(a[0]["content"]?[0]?["source"]?["media_type"]?.stringValue == "image/png" && a[0]["content"]?[0]?["source"]?["data"]?.stringValue == b64, "Anthropic: base64 source")
+
+        let o = OpenAICodec.encodeMessages(system: "", messages: [msg])
+        check(o[0]["content"]?[0]?["text"]?.stringValue == "what is this", "OpenAI: text part")
+        check(o[0]["content"]?[1]?["image_url"]?["url"]?.stringValue == "data:image/png;base64,\(b64)", "OpenAI: image_url data URL")
+        check(OpenAICodec.encodeMessages(system: "", messages: [.user("hi")])[0]["content"]?.stringValue == "hi", "OpenAI: text-only content stays a string")
+        let gone = ImageRef(path: dir.appendingPathComponent("missing.png").path, mediaType: "image/png", width: 1, height: 1)
+        check(OpenAICodec.encodeMessages(system: "", messages: [ChatMessage(role: .user, blocks: [.image(gone)])])[0]["content"]?.stringValue == gone.placeholder, "OpenAI: missing file becomes a placeholder")
+
+        var deepseek = ProviderProfile(name: "d", kind: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat")
+        let gpt = ProviderProfile(name: "g", kind: .openAICompatible, baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini")
+        check(!deepseek.acceptsImages && gpt.acceptsImages, "Vision: guessed from model name")
+        let request = ModelRequest(system: "", messages: [msg], tools: [], maxTokens: 10, temperature: nil)
+        let body = (try? HTTPModelProvider(profile: deepseek, apiKey: "k").buildURLRequest(request, stream: false))?.httpBody.flatMap { JSONValue.parse(data: $0) }
+        check(body?["messages"]?[0]?["content"]?.stringValue == "what is this\n\(ref.placeholder)", "Vision: non-vision model gets a placeholder")
+        deepseek.supportsVision = true
+        check(deepseek.acceptsImages, "Vision: explicit setting overrides the guess")
+
+        let c = ContextCompactor(transcriptDir: ws.appendingPathComponent(".transcripts"), toolResultsDir: ws.appendingPathComponent(".task_outputs/tool-results"))
+        let older = ChatMessage(role: .user, blocks: [.text("first"), .image(ref)])
+        let dropped = c.dropOldImages([older, .assistant("ok"), msg])
+        check(dropped[0].images.isEmpty && dropped[0].text.contains(ref.placeholder) && dropped[2].images == [ref], "Compaction: old images dropped, newest request keeps its image")
+        check(ContextCompactor.estimateChars([msg]) >= ref.estimatedChars, "Compaction: images counted in the estimate")
+        check(GoalText.plain(msg).contains(ref.placeholder), "Goal: evaluator sees a placeholder")
     }
 
     static func testOpenAIStream() {

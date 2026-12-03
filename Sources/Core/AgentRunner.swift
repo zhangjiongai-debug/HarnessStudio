@@ -95,14 +95,14 @@ final class AgentRunner {
 
     /// Runs one user turn (or a continuation when `userText` is nil) until the model stops.
     @discardableResult
-    func run(_ userText: String?) async throws -> String {
+    func run(_ userText: String?, images: [ImageRef] = []) async throws -> String {
         isRunning = true
         defer { isRunning = false }
         repairDanglingToolUses()
         goal.beginQuery()
 
         if let userText {
-            var blocks: [ContentBlock] = [.text(userText)]
+            var blocks: [ContentBlock] = [.text(userText)] + images.map { ContentBlock.image($0) }
             if config.role == .main {
                 for extra in try await harness.hooks.runPrompt(userText) { blocks.append(.text(extra)) }
             }

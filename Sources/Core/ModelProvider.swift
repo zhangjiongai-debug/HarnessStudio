@@ -61,6 +61,8 @@ final class HTTPModelProvider: ModelProvider {
         req.httpMethod = "POST"
         req.timeoutInterval = 600
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var request = request
+        if !profile.acceptsImages { request.messages = request.messages.map { $0.replacingImagesWithPlaceholders() } }
         let body: JSONValue
         switch profile.kind {
         case .openAICompatible:

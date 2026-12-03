@@ -51,6 +51,7 @@ Sparkle 的 **EdDSA 私钥只存在仓库的 GitHub Actions 密钥 `SPARKLE_PRIV
 
 - **OpenAI 兼容 Chat Completions**（DeepSeek、通义千问、Kimi、智谱 GLM、Ollama、OpenAI…）：`tools`/`tool_calls`，SSE 流式，`reasoning_content` 回传，参数为字符串或对象都能解析，服务端忽略 `stream` 时自动按普通 JSON 解析。
 - **Anthropic Messages 原生**：`tool_use`/`tool_result` 内容块，SSE 事件（`input_json_delta` 等），自动合并相邻同角色消息。
+- **图片输入**：输入框可粘贴、拖入或选择图片；图片存到 `attachments/`（长边缩到 1568px 以内），消息里只存引用，发送时再编码（Anthropic 用 `image` 块，OpenAI 兼容用 `image_url`）。每个模型有「支持图片输入」开关，关闭时不能发送图片。
 - 设置里可配置多个模型（Base URL、模型名、流式、温度、额外请求头、`max_completion_tokens`），API 密钥只存钥匙串。目标评估器可指定单独的模型。
 
 ## 17 个机制对应

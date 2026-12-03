@@ -42,10 +42,11 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
 
     var acceptsImages: Bool { supportsVision ?? Self.guessVision(model: model) }
 
+    /// Models are assumed to take images unless the name matches a known text-only family.
     static func guessVision(model: String) -> Bool {
         let m = model.lowercased()
-        if m.contains("deepseek") { return false }
-        return ["claude", "gpt-4o", "gpt-4.1", "gpt-5", "o3", "o4", "gemini", "vision", "-vl", "qvq", "glm-4v", "llava", "pixtral"].contains { m.contains($0) }
+        if ["vision", "-vl"].contains(where: { m.contains($0) }) { return true }
+        return !["deepseek", "gpt-3.5", "o1-mini", "o1-preview", "o3-mini"].contains { m.contains($0) }
     }
 
     var endpointURL: URL? {

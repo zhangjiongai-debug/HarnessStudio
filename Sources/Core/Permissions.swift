@@ -1,0 +1,311 @@
+import Foundation
+
+enum PermissionMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case ask, autoApprove, readOnly
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .ask: return "危险操作需审批"
+        case .autoApprove: return "全部自动批准"
+        case .readOnly: return "只读（禁止修改）"
+        }
+    }
+}
+
+enum PermissionDecision: Equatable {
+    case allow
+    case deny(String)
+    case ask(String)
+}
+
+enum ApprovalAnswer: Equatable { case allowOnce, allowAlways, deny }
+
+struct ApprovalRequest: Identifiable {
+    let id = UUID()
+    var agentName: String
+    var toolName: String
+    var input: JSONValue
+    var reason: String
+    var date = Date()
+}
+
+/// s03: three gates — hard deny list, rule matching, user approval.
+struct PermissionPolicy {
+    var workspace: URL
+    var mode: PermissionMode = .ask
+    var alwaysAllowed: Set<String> = []
+
+    static let denyList = ["rm -rf /", "rm -rf ~", "sudo ", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda", ":(){ :|:& };:"]
+    static let destructiveFragments = ["rm ", "> /etc/", "chmod 777", "git push --force", "git reset --hard", "git clean -f"]
+    static let pathTools: Set<String> = ["read_file", "write_file", "edit_file"]
+    static let readOnlyTools: Set<String> = ["read_file", "glob", "list_tasks", "get_task", "load_skill", "todo_write", "list_crons",
+                                             "list_teammates", "check_background", "compact", "task", "memory_search", "goal_status"]
+
+    static func checkDenyList(_ command: String) -> String? {
+        let c = command.trimmingCharacters(in: .whitespaces)
+        for p in denyList {
+            if p == "sudo " { if c.hasPrefix("sudo ") || c.contains(" sudo ") || c.contains(";sudo ") || c.contains("&& sudo ") { return "命中禁止列表：'sudo'" }; continue }
+            if p == "rm -rf /" {
+                // Block the root itself, not every absolute path.
+                if let r = c.range(of: "rm -rf /") {
+                    let rest = c[r.upperBound...]
+                    if rest.isEmpty || rest.first == " " || rest.first == "*" || rest.first == ";" { return "命中禁止列表：'rm -rf /'" }
+                }
+                continue
+            }
+            if c.contains(p) { return "命中禁止列表：'\(p.trimmingCharacters(in: .whitespaces))'" }
+        }
+        return nil
+    }
+
+    static func isDestructive(_ command: String) -> Bool {
+        let pattern = #"(?i)(?:^|[;&|()\n])\s*(?:rm|del|rmdir|mv)(?=\s|$|[;&|()])"#
+        if command.range(of: pattern, options: .regularExpression) != nil { return true }
+        return destructiveFragments.contains { command.contains($0) }
+    }
+
+    func evaluate(tool: String, input: JSONValue, cwd: URL, mutating: Bool) -> PermissionDecision {
+        // Gate 1: hard deny list.
+        if tool == "bash" || tool == "background_run" {
+            let cmd = input["command"]?.stringValue ?? ""
+            if let reason = Self.checkDenyList(cmd) { return .deny(reason) }
+        }
+        if mode == .readOnly && mutating && !Self.readOnlyTools.contains(tool) {
+            return .deny("只读模式下禁止调用 \(tool)")
+        }
+        // Gate 2: rules.
+        var reason: String?
+        if Self.pathTools.contains(tool), let p = input["path"]?.stringValue {
+            let url = PathTools.resolve(p, cwd: cwd)
+            if !PathTools.isInside(url, root: workspace) && !PathTools.isInside(url, root: cwd) {
+                reason = tool == "read_file" ? "读取工作区之外的文件" : "写入工作区之外的文件"
+            }
+        }
+        if tool == "bash" || tool == "background_run", Self.isDestructive(input["command"]?.stringValue ?? "") {
+            reason = "可能有破坏性的命令"
+        }
+        if tool.hasPrefix("mcp__") && reason == nil && !alwaysAllowed.contains(tool) {
+            reason = "首次调用外部 MCP 工具"
+        }
+        guard let reason else { return .allow }
+        if alwaysAllowed.contains(tool) && !tool.hasPrefix("bash") { return .allow }
+        // Gate 3: approval (or auto-approve).
+        if mode == .autoApprove { return .allow }
+        return .ask(reason)
+    }
+}
+
+// MARK: - s04 Hooks
+
+enum HookEvent: String, CaseIterable { case userPromptSubmit = "UserPromptSubmit", preToolUse = "PreToolUse", postToolUse = "PostToolUse", stop = "Stop" }
+
+struct ToolCallInfo {
+    var id: String
+    var name: String
+    var input: JSONValue
+    var agentName: String
+    var cwd: URL
+}
+
+enum PreToolOutcome: Equatable { case proceed, block(String), modify(JSONValue) }
+enum PromptOutcome: Equatable { case inject(String), block(String) }
+
+@MainActor
+final class HookBus {
+    typealias PromptHook = @MainActor (String) async -> PromptOutcome?
+    typealias PreHook = @MainActor (ToolCallInfo) async -> PreToolOutcome
+    typealias PostHook = @MainActor (ToolCallInfo, String) async -> String
+    typealias StopHook = @MainActor ([ChatMessage], String) async -> String?
+
+    private(set) var promptHooks: [(String, PromptHook)] = []
+    private(set) var preHooks: [(String, PreHook)] = []
+    private(set) var postHooks: [(String, PostHook)] = []
+    private(set) var stopHooks: [(String, StopHook)] = []
+
+    /// Simple form: return text to inject as extra context.
+    func onPrompt(_ name: String, _ h: @escaping @MainActor (String) -> String?) {
+        promptHooks.append((name, { text in h(text).map { PromptOutcome.inject($0) } }))
+    }
+    /// Full form: may inject context or block the prompt.
+    func onPromptGate(_ name: String, _ h: @escaping PromptHook) { promptHooks.append((name, h)) }
+    func onPreToolUse(_ name: String, _ h: @escaping PreHook) { preHooks.append((name, h)) }
+    func onPostToolUse(_ name: String, _ h: @escaping PostHook) { postHooks.append((name, h)) }
+    /// Stop hooks receive the messages and the agent name; returning text forces the loop to continue.
+    func onStop(_ name: String, _ h: @escaping StopHook) { stopHooks.append((name, h)) }
+
+    var registeredNames: [(HookEvent, String)] {
+        promptHooks.map { (.userPromptSubmit, $0.0) } + preHooks.map { (.preToolUse, $0.0) } +
+        postHooks.map { (.postToolUse, $0.0) } + stopHooks.map { (.stop, $0.0) }
+    }
+
+    /// Returns extra context blocks; throws `PromptBlocked` when a hook rejects the prompt.
+    func runPrompt(_ text: String) async throws -> [String] {
+        var extras: [String] = []
+        for (_, h) in promptHooks {
+            switch await h(text) {
+            case .inject(let t)?: extras.append(t)
+            case .block(let r)?: throw PromptBlocked(reason: r)
+            case nil: break
+            }
+        }
+        return extras
+    }
+
+    /// Runs hooks in order. A block stops the chain; `.modify` rewrites the input seen by later hooks and the tool.
+    func runPre(_ call: ToolCallInfo) async -> PreToolOutcome {
+        var current = call
+        var changed = false
+        for (_, h) in preHooks {
+            switch await h(current) {
+            case .block(let r): return .block(r)
+            case .modify(let v): current.input = v; changed = true
+            case .proceed: break
+            }
+        }
+        return changed ? .modify(current.input) : .proceed
+    }
+
+    func runPost(_ call: ToolCallInfo, output: String) async -> String {
+        var acc = output
+        for (_, h) in postHooks { acc = await h(call, acc) }
+        return acc
+    }
+
+    func runStop(_ messages: [ChatMessage], agent: String) async -> String? {
+        for (_, h) in stopHooks {
+            if let force = await h(messages, agent) { return force }
+        }
+        return nil
+    }
+}
+
+// MARK: - s05 Todo planning
+
+struct TodoItem: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var content: String
+    var status: String // pending | in_progress | completed
+}
+
+@MainActor
+final class TodoManager {
+    private(set) var items: [TodoItem] = []
+    var onChange: (([TodoItem]) -> Void)?
+
+    func update(_ value: JSONValue) throws -> String {
+        var v = value
+        if case .string(let s) = value { guard let parsed = JSONValue.parse(s) else { throw ToolError("todos must be a list or JSON array string") }; v = parsed }
+        guard let list = v.arrayValue else { throw ToolError("todos must be a list") }
+        if list.count > 20 { throw ToolError("Max 20 todos allowed") }
+        var validated: [TodoItem] = []
+        var inProgress = 0
+        for (i, t) in list.enumerated() {
+            guard t.objectValue != nil else { throw ToolError("todos[\(i)] must be an object") }
+            let content = (t["content"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let status = (t["status"]?.stringValue ?? "pending").lowercased()
+            if content.isEmpty { throw ToolError("todos[\(i)] requires content") }
+            guard ["pending", "in_progress", "completed"].contains(status) else { throw ToolError("todos[\(i)] has invalid status '\(status)'") }
+            if status == "in_progress" { inProgress += 1 }
+            validated.append(TodoItem(content: content, status: status))
+        }
+        if inProgress > 1 { throw ToolError("Only one todo can be in_progress at a time") }
+        items = validated
+        onChange?(items)
+        return render()
+    }
+
+    func set(_ items: [TodoItem]) { self.items = items; onChange?(items) }
+
+    func render() -> String {
+        if items.isEmpty { return "No todos." }
+        var lines = items.map { t -> String in
+            let m = t.status == "completed" ? "[x]" : t.status == "in_progress" ? "[>]" : "[ ]"
+            return "\(m) \(t.content)"
+        }
+        let done = items.filter { $0.status == "completed" }.count
+        lines.append("\n(\(done)/\(items.count) completed)")
+        return lines.joined(separator: "\n")
+    }
+
+    var hasOpenItems: Bool { items.contains { $0.status != "completed" } }
+}
+
+// MARK: - s07 Skills
+
+struct SkillInfo: Identifiable, Equatable {
+    var id: String { name }
+    var name: String
+    var description: String
+    var content: String
+    var path: String
+}
+
+enum Frontmatter {
+    /// Minimal YAML frontmatter reader (`key: value` lines).
+    static func parse(_ text: String) -> ([String: String], String) {
+        let lines = text.components(separatedBy: "\n")
+        guard lines.first?.trimmingCharacters(in: .whitespaces) == "---" else { return ([:], text) }
+        guard let close = lines.dropFirst().firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "---" }) else { return ([:], text) }
+        var meta: [String: String] = [:]
+        for line in lines[1..<close] {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces)
+            var value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            if value.count >= 2, (value.hasPrefix("\"") && value.hasSuffix("\"")) || (value.hasPrefix("'") && value.hasSuffix("'")) {
+                value = String(value.dropFirst().dropLast())
+            }
+            if !key.isEmpty { meta[key] = value }
+        }
+        let body = lines[(close + 1)...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (meta, body)
+    }
+
+    static func render(_ meta: [(String, String)], body: String) -> String {
+        let header = meta.map { k, v in
+            let needsQuote = v.contains(":") || v.contains("#") || v.hasPrefix(" ") || v.contains("\n")
+            let clean = v.replacingOccurrences(of: "\n", with: " ")
+            return "\(k): " + (needsQuote ? "\"\(clean.replacingOccurrences(of: "\"", with: "'"))\"" : clean)
+        }.joined(separator: "\n")
+        return "---\n\(header)\n---\n\n\(body.trimmingCharacters(in: .whitespacesAndNewlines))\n"
+    }
+}
+
+@MainActor
+final class SkillLoader {
+    var directories: [URL]
+    private(set) var skills: [String: SkillInfo] = [:]
+    private(set) var names: [String] = []
+
+    init(directories: [URL]) { self.directories = directories; scan() }
+
+    func scan() {
+        skills = [:]; names = []
+        let fm = FileManager.default
+        for dir in directories {
+            guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let manifest = entry.appendingPathComponent("SKILL.md")
+                guard let content = try? String(contentsOf: manifest, encoding: .utf8) else { continue }
+                let (meta, body) = Frontmatter.parse(content)
+                let name = (meta["name"]?.isEmpty == false ? meta["name"]! : entry.lastPathComponent)
+                var desc = meta["description"] ?? ""
+                if desc.isEmpty { desc = body.components(separatedBy: "\n").first ?? "" }
+                desc = desc.replacingOccurrences(of: "#", with: "").trimmingCharacters(in: .whitespaces)
+                if skills[name] == nil { names.append(name) }
+                skills[name] = SkillInfo(name: name, description: desc, content: content, path: manifest.path)
+            }
+        }
+    }
+
+    var all: [SkillInfo] { names.compactMap { skills[$0] } }
+
+    func catalog() -> String {
+        if skills.isEmpty { return "(no skills found)" }
+        return all.map { "- \($0.name): \($0.description)" }.joined(separator: "\n")
+    }
+
+    func load(_ name: String) -> String {
+        if let s = skills[name] { return s.content }
+        return "Error: Unknown skill '\(name)'. Available: \(names.isEmpty ? "none" : names.joined(separator: ", "))"
+    }
+}

@@ -1,0 +1,40 @@
+# Local transfer / agent logs
+.sync/
+
+# Build products
+dist/
+.build/
+*.app
+*.dmg
+*.xcarchive
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon?
+._*
+.Spotlight-V100
+.Trashes
+
+# Secrets and keys — never commit
+.env
+.env.*
+*.pem
+*.p8
+*.p12
+*.pfx
+*.key
+*.cer
+*.cert
+*.mobileprovision
+dsa_priv.pem
+eddsa_priv*
+sparkle_priv*
+.sparkle-private/
+
+# Editor / tool caches
+.idea/
+.vscode/
+*.swp
+*~

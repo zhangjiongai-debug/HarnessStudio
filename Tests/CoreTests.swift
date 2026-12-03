@@ -1,0 +1,1065 @@
+import Foundation
+
+final class StubURLProtocol: URLProtocol, @unchecked Sendable {
+    static var requests: [URLRequest] = []
+    static var responses: [(Int, Data)] = []
+
+    static func reset(_ r: [(Int, Data)]) { requests = []; responses = r }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        StubURLProtocol.requests.append(request)
+        let (code, data) = StubURLProtocol.responses.isEmpty ? (404, Data()) : StubURLProtocol.responses.removeFirst()
+        let resp = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: data)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+@main
+@MainActor
+struct CoreTests {
+    static var passed = 0
+    static var failed = 0
+
+    static func check(_ c: Bool, _ msg: String) {
+        if c { passed += 1; print("PASS: \(msg)") } else { failed += 1; print("FAIL: \(msg)") }
+    }
+
+    static func tempWorkspace(_ name: String) -> URL {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("agent-studio-tests/\(name)-\(UUID().uuidString.prefix(6))")
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static func makeHarness(_ name: String, provider: ModelProvider?, mode: PermissionMode = .autoApprove) -> Harness {
+        var s = HarnessSettings()
+        s.permissionMode = mode
+        s.autoExtractMemory = false
+        s.memoryEnabled = false
+        let h = Harness(workspace: tempWorkspace(name), settings: s)
+        h.provider = provider
+        return h
+    }
+
+    static func main() async {
+        setvbuf(stdout, nil, _IONBF, 0)
+        testJSON()
+        testSSE()
+        testOpenAICodec()
+        testOpenAIStream()
+        testAnthropicCodec()
+        testAnthropicStream()
+        testEndpoints()
+        testAppPaths()
+        testModelCatalog()
+        await testModelCatalogFetch()
+        testPermissions()
+        testTodo()
+        testSkills()
+        testCompaction()
+        testMemoryRules()
+        testTaskGraph()
+        testCron()
+        testWorkflowTemplate()
+        testGoalParsing()
+        await testAgentLoop()
+        await testPermissionInLoop()
+        await testSubagent()
+        await testReactiveCompact()
+        await testCompactPipeline()
+        await testMemoryExtraction()
+        await testBackground()
+        await testWorkflowRunAndResume()
+        await testGoalLoop()
+        await testHooks()
+        await testMCP()
+        await testTeam()
+        await testPlanApproval()
+        testShellHookParsing()
+        await testShellHooksInLoop()
+        await testWorktreePlainDir()
+        print("\n\(passed) passed, \(failed) failed")
+        exit(failed == 0 ? 0 : 1)
+    }
+
+    // MARK: - Pure units
+
+    static func testJSON() {
+        let v: JSONValue = ["a": 1, "b": [true, "x", nil], "c": 1.5]
+        let back = JSONValue.parse(v.jsonString())
+        check(back == v, "JSONValue round-trips")
+        check(JSONValue.parse("{\"n\": 3}")?["n"]?.intValue == 3, "JSONValue number access")
+        check(JSONValue(any: ["k": [1, 2]])["k"]?.arrayValue?.count == 2, "JSONValue from Foundation object")
+    }
+
+    static func testSSE() {
+        var p = SSELineParser()
+        check(p.feed(line: "event: message_start") == nil, "SSE event line buffered")
+        let e = p.feed(line: "data: {\"x\":1}")
+        check(e?.event == "message_start" && e?.data == "{\"x\":1}", "SSE data dispatched with event name")
+        check(p.feed(line: "data:[DONE]")?.data == "[DONE]", "SSE data without space")
+        check(p.feed(line: ": keepalive") == nil && p.sawSSE, "SSE comment ignored")
+    }
+
+    static func sampleConversation() -> [ChatMessage] {
+        [
+            .user("list files"),
+            ChatMessage(role: .assistant, blocks: [.text("Let me look."), .toolUse(id: "call_1", name: "bash", input: ["command": "ls"])]),
+            ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "call_1", content: "a.txt\nb.txt", isError: false), .text("<reminder>x</reminder>")]),
+            .assistant("Two files."),
+        ]
+    }
+
+    static func testOpenAICodec() {
+        let profile = ProviderProfile(name: "t", kind: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat")
+        let tools = [ToolSpec(name: "bash", description: "Run", inputSchema: Schema.object(["command": Schema.string()], required: ["command"]))]
+        let req = ModelRequest(system: "SYS", messages: sampleConversation(), tools: tools, maxTokens: 100, temperature: nil)
+        let body = OpenAICodec.encodeRequest(req, profile: profile, stream: true)
+        let msgs = body["messages"]?.arrayValue ?? []
+        check(msgs.first?["role"]?.stringValue == "system" && msgs.first?["content"]?.stringValue == "SYS", "OpenAI: system message first")
+        check(msgs.count == 6, "OpenAI: system+user+assistant+tool+user(text)+assistant = 6 (got \(msgs.count))")
+        check(msgs[2]["tool_calls"]?[0]?["function"]?["name"]?.stringValue == "bash", "OpenAI: assistant tool_calls encoded")
+        check(JSONValue.parse(msgs[2]["tool_calls"]?[0]?["function"]?["arguments"]?.stringValue ?? "")?["command"]?.stringValue == "ls", "OpenAI: arguments are a JSON string")
+        check(msgs[3]["role"]?.stringValue == "tool" && msgs[3]["tool_call_id"]?.stringValue == "call_1", "OpenAI: tool result → role tool")
+        check(msgs[4]["role"]?.stringValue == "user" && msgs[4]["content"]?.stringValue == "<reminder>x</reminder>", "OpenAI: text after tool results becomes user message")
+        check(body["tools"]?[0]?["type"]?.stringValue == "function" && body["tools"]?[0]?["function"]?["parameters"]?["type"]?.stringValue == "object", "OpenAI: tools encoded as functions")
+        check(body["max_tokens"]?.intValue == 100 && body["stream"]?.boolValue == true, "OpenAI: max_tokens + stream")
+        var p2 = profile; p2.useMaxCompletionTokens = true
+        check(OpenAICodec.encodeRequest(req, profile: p2, stream: false)["max_completion_tokens"]?.intValue == 100, "OpenAI: max_completion_tokens option")
+
+        let resp = """
+        {"choices":[{"message":{"role":"assistant","content":"hi","reasoning_content":"think","tool_calls":[{"id":"c9","type":"function","function":{"name":"read_file","arguments":"{\\"path\\":\\"a.txt\\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":7}}
+        """
+        do {
+            let r = try OpenAICodec.decodeResponse(Data(resp.utf8))
+            check(r.text == "hi" && r.stopReason == .toolUse, "OpenAI decode: text + stop reason")
+            check(r.blocks.contains(.toolUse(id: "c9", name: "read_file", input: ["path": "a.txt"])), "OpenAI decode: tool call parsed")
+            check(r.blocks.contains(.thinking("think")), "OpenAI decode: reasoning_content kept")
+            check(r.usage.input == 12 && r.usage.output == 7, "OpenAI decode: usage")
+        } catch { check(false, "OpenAI decode threw \(error)") }
+        // Ollama-style object arguments, no id
+        let ollama = #"{"choices":[{"message":{"content":"","tool_calls":[{"function":{"name":"glob","arguments":{"pattern":"*.swift"}}}]},"finish_reason":"stop"}]}"#
+        let r2 = try? OpenAICodec.decodeResponse(Data(ollama.utf8))
+        check(r2?.stopReason == .toolUse && r2?.blocks.first.map { if case .toolUse(_, "glob", let i) = $0 { return i["pattern"]?.stringValue == "*.swift" }; return false } == true, "OpenAI decode: object arguments + generated id")
+        let err = #"{"error":{"message":"Invalid API key"}}"#
+        do { _ = try OpenAICodec.decodeResponse(Data(err.utf8)); check(false, "OpenAI error should throw") } catch { check((error as? ProviderError) == .api("Invalid API key"), "OpenAI decode: error object surfaces") }
+        // reasoning replay only when present
+        let replay = OpenAICodec.encodeMessages(system: "", messages: [ChatMessage(role: .assistant, blocks: [.thinking("r"), .text("t")])])
+        check(replay[0]["reasoning_content"]?.stringValue == "r", "OpenAI: reasoning_content replayed")
+        check(ProviderError.http(status: 400, body: "This model's maximum context length is 8192 tokens").isPromptTooLong, "prompt-too-long detection")
+    }
+
+    static func testOpenAIStream() {
+        let acc = OpenAICodec.StreamAccumulator()
+        let chunks = [
+            #"{"choices":[{"delta":{"role":"assistant","content":"He"}}]}"#,
+            #"{"choices":[{"delta":{"content":"llo"}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"bash","arguments":""}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"comm"}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"and\":\"pwd\"}"}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_b","function":{"name":"glob","arguments":"{\"pattern\":\"*\"}"}}]}}]}"#,
+            #"{"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":5,"completion_tokens":9}}"#,
+            "[DONE]",
+        ]
+        var textDeltas = ""
+        var starts = 0
+        for c in chunks {
+            for d in (try? acc.consume(c)) ?? [] {
+                if case .text(let t) = d { textDeltas += t }
+                if case .toolStart = d { starts += 1 }
+            }
+        }
+        let r = acc.finishResponse()
+        check(acc.done, "OpenAI stream: [DONE] seen")
+        check(textDeltas == "Hello" && r.text == "Hello", "OpenAI stream: text deltas accumulate")
+        check(starts == 2, "OpenAI stream: two tool starts")
+        check(r.toolUseCount == 2 && r.blocks.contains(.toolUse(id: "call_a", name: "bash", input: ["command": "pwd"])), "OpenAI stream: split arguments reassembled")
+        check(r.stopReason == .toolUse && r.usage.output == 9, "OpenAI stream: finish + usage")
+    }
+
+    static func testAnthropicCodec() {
+        let profile = ProviderProfile(name: "c", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "claude-x")
+        var conv = sampleConversation()
+        conv.insert(.user("extra"), at: 1) // two consecutive user messages
+        let tools = [ToolSpec(name: "bash", description: "Run", inputSchema: Schema.object(["command": Schema.string()]))]
+        let body = AnthropicCodec.encodeRequest(ModelRequest(system: "SYS", messages: conv, tools: tools, maxTokens: 50, temperature: 0.2), profile: profile, stream: false)
+        let msgs = body["messages"]?.arrayValue ?? []
+        check(body["system"]?.stringValue == "SYS", "Anthropic: system is top-level")
+        check(msgs.count == 4, "Anthropic: consecutive user messages merged (got \(msgs.count))")
+        check(msgs[0]["content"]?.arrayValue?.count == 2, "Anthropic: merged user content has 2 blocks")
+        check(msgs[1]["content"]?[1]?["type"]?.stringValue == "tool_use" && msgs[1]["content"]?[1]?["input"]?["command"]?.stringValue == "ls", "Anthropic: tool_use block")
+        check(msgs[2]["content"]?[0]?["type"]?.stringValue == "tool_result" && msgs[2]["content"]?[0]?["tool_use_id"]?.stringValue == "call_1", "Anthropic: tool_result first in user turn")
+        check(body["tools"]?[0]?["input_schema"]?["type"]?.stringValue == "object", "Anthropic: tools use input_schema")
+        check(body["max_tokens"]?.intValue == 50 && body["temperature"]?.doubleValue == 0.2, "Anthropic: max_tokens + temperature")
+
+        let resp = #"{"id":"m","type":"message","role":"assistant","content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"tu_1","name":"glob","input":{"pattern":"**/*.md"}}],"stop_reason":"tool_use","usage":{"input_tokens":20,"output_tokens":4}}"#
+        do {
+            let r = try AnthropicCodec.decodeResponse(Data(resp.utf8))
+            check(r.text == "ok" && r.stopReason == .toolUse, "Anthropic decode: text + stop")
+            check(r.blocks.contains(.toolUse(id: "tu_1", name: "glob", input: ["pattern": "**/*.md"])), "Anthropic decode: tool_use")
+            check(r.usage.input == 20 && r.usage.output == 4, "Anthropic decode: usage")
+        } catch { check(false, "Anthropic decode threw \(error)") }
+        let err = #"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 300000 tokens"}}"#
+        do { _ = try AnthropicCodec.decodeResponse(Data(err.utf8)); check(false, "Anthropic error should throw") } catch {
+            check((error as? ProviderError)?.isPromptTooLong == true, "Anthropic decode: error + prompt-too-long")
+        }
+    }
+
+    static func testAnthropicStream() {
+        let acc = AnthropicCodec.StreamAccumulator()
+        let events: [(String, String)] = [
+            ("message_start", #"{"type":"message_start","message":{"usage":{"input_tokens":30,"output_tokens":1}}}"#),
+            ("content_block_start", #"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+            ("content_block_delta", #"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi "}}"#),
+            ("content_block_delta", #"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"there"}}"#),
+            ("content_block_stop", #"{"type":"content_block_stop","index":0}"#),
+            ("content_block_start", #"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"tu_9","name":"bash","input":{}}}"#),
+            ("content_block_delta", #"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"command\": \"ec"}}"#),
+            ("content_block_delta", #"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"ho 1\"}"}}"#),
+            ("content_block_stop", #"{"type":"content_block_stop","index":1}"#),
+            ("message_delta", #"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":15}}"#),
+            ("message_stop", #"{"type":"message_stop"}"#),
+        ]
+        var text = ""
+        for (e, d) in events { for x in (try? acc.consume(event: e, data: d)) ?? [] { if case .text(let t) = x { text += t } } }
+        let r = acc.finishResponse()
+        check(acc.done && text == "Hi there" && r.text == "Hi there", "Anthropic stream: text")
+        check(r.blocks.contains(.toolUse(id: "tu_9", name: "bash", input: ["command": "echo 1"])), "Anthropic stream: input_json_delta reassembled")
+        check(r.stopReason == .toolUse && r.usage.input == 30 && r.usage.output == 15, "Anthropic stream: stop + usage")
+        do { _ = try acc.consume(event: "error", data: #"{"type":"error","error":{"message":"overloaded"}}"#); check(false, "stream error should throw") }
+        catch { check((error as? ProviderError) == .api("overloaded"), "Anthropic stream: error event throws") }
+    }
+
+    static func testEndpoints() {
+        check(ProviderProfile(name: "", kind: .openAICompatible, baseURL: "http://localhost:11434/v1/", model: "m").endpointURL?.absoluteString == "http://localhost:11434/v1/chat/completions", "Endpoint: OpenAI-compatible")
+        check(ProviderProfile(name: "", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "m").endpointURL?.absoluteString == "https://api.anthropic.com/v1/messages", "Endpoint: Anthropic base")
+        check(ProviderProfile(name: "", kind: .anthropic, baseURL: "https://x.com/anthropic/v1", model: "m").endpointURL?.absoluteString == "https://x.com/anthropic/v1/messages", "Endpoint: Anthropic /v1 base")
+    }
+
+    static func testAppPaths() {
+        let root = tempWorkspace("paths")
+        let home = root.appendingPathComponent("home")
+        let support = root.appendingPathComponent("Library/Application Support")
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+
+        check(AppPaths.defaultWorkspace(home: home).path.hasSuffix("HarnessStudio/workspace"), "Paths: default workspace is ~/HarnessStudio/workspace")
+        let leftover = home.appendingPathComponent("AgentStudio/workspace")
+        try? FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
+        check(AppPaths.defaultWorkspace(home: home).path.hasSuffix("HarnessStudio/workspace"), "Paths: default no longer follows a leftover ~/AgentStudio/workspace")
+
+        let legacy = support.appendingPathComponent("Agent Studio")
+        let dest = support.appendingPathComponent("HarnessStudio")
+        try? FileManager.default.createDirectory(at: legacy.appendingPathComponent("sessions"), withIntermediateDirectories: true)
+        try? "cfg".write(to: legacy.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        try? "hook".write(to: legacy.appendingPathComponent("hooks.json"), atomically: true, encoding: .utf8)
+        check(AppPaths.migrateLegacySupportIfNeeded(legacy: legacy, dest: dest), "Paths: migrates when the new support dir has no config")
+        check((try? String(contentsOf: dest.appendingPathComponent("config.json"), encoding: .utf8)) == "cfg", "Paths: config.json copied")
+        check((try? String(contentsOf: dest.appendingPathComponent("hooks.json"), encoding: .utf8)) == "hook", "Paths: hooks.json copied")
+        check(FileManager.default.fileExists(atPath: dest.appendingPathComponent("sessions").path), "Paths: sessions folder copied")
+        check(FileManager.default.fileExists(atPath: legacy.appendingPathComponent("config.json").path), "Paths: old support folder is left in place")
+
+        try? "kept".write(to: dest.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        check(AppPaths.migrateLegacySupportIfNeeded(legacy: legacy, dest: dest) == false, "Paths: will not overwrite an existing new config")
+        check((try? String(contentsOf: dest.appendingPathComponent("config.json"), encoding: .utf8)) == "kept", "Paths: existing dest config preserved")
+        check(AppPaths.defaultSupportDir(appSupportRoot: support).lastPathComponent == "HarnessStudio", "Paths: support dir name is HarnessStudio")
+        check(AppPaths.appName == "HarnessStudio", "Paths: app display name")
+
+        // Spaced folder name from the earlier app title.
+        let spacedRoot = root.appendingPathComponent("home2")
+        let spacedSupport = spacedRoot.appendingPathComponent("Library/Application Support")
+        try? FileManager.default.createDirectory(at: spacedSupport, withIntermediateDirectories: true)
+        let spaced = spacedSupport.appendingPathComponent("Harness Studio")
+        let spacedDest = spacedSupport.appendingPathComponent("HarnessStudio")
+        try? FileManager.default.createDirectory(at: spaced, withIntermediateDirectories: true)
+        try? "spaced-cfg".write(to: spaced.appendingPathComponent("config.json"), atomically: true, encoding: .utf8)
+        check(AppPaths.migrateLegacySupportIfNeeded(legacy: spaced, dest: spacedDest), "Paths: migrates from the older 'Harness Studio' folder")
+        check((try? String(contentsOf: spacedDest.appendingPathComponent("config.json"), encoding: .utf8)) == "spaced-cfg", "Paths: config copied from spaced folder name")
+    }
+
+    static func testModelCatalog() {
+        let openai = Data(#"{"object":"list","data":[{"id":"deepseek-chat","object":"model","owned_by":"deepseek"},{"id":"deepseek-reasoner","object":"model"}]}"#.utf8)
+        let p1 = try? ModelCatalog.parseList(openai)
+        check(p1?.models.map(\.id) == ["deepseek-chat", "deepseek-reasoner"] && p1?.hasMore == false, "Model list: OpenAI /models format")
+
+        let anth = Data(#"{"data":[{"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","type":"model"},{"id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5","type":"model"}],"has_more":true,"first_id":"claude-opus-5-5","last_id":"claude-sonnet-4-5"}"#.utf8)
+        let p2 = try? ModelCatalog.parseList(anth)
+        check(p2?.hasMore == true && p2?.lastID == "claude-sonnet-4-5" && p2?.models.first?.id == "claude-opus-5-5" && p2?.models.first?.label == "Claude Opus 5.5（claude-opus-5-5）", "Model list: Anthropic /v1/models format")
+
+        check((try? ModelCatalog.parseList(Data(#"{"models":["a","b"]}"#.utf8)))?.models.map(\.id) == ["a", "b"], "Model list: models array of strings")
+        check((try? ModelCatalog.parseList(Data(#"["x",{"name":"y"}]"#.utf8)))?.models.map(\.id) == ["x", "y"], "Model list: top-level array and name field")
+        check((try? ModelCatalog.parseList(Data(#"{"data":[{"id":" m1 "},{"id":"m1"},{"id":""}]}"#.utf8)))?.models.map(\.id) == ["m1"], "Model list: trim and dedupe ids")
+
+        do { _ = try ModelCatalog.parseList(Data(#"{"error":{"message":"nope"}}"#.utf8)); check(false, "Model list: error object should throw") }
+        catch { check((error as? ProviderError) == .api("nope"), "Model list: error object surfaces") }
+        do { _ = try ModelCatalog.parseList(Data("not-json".utf8)); check(false, "Model list: bad JSON should throw") }
+        catch { check((error as? ProviderError) != nil, "Model list: invalid JSON is a decoding error") }
+
+        func listURL(_ kind: ProviderKind, _ base: String, after: String? = nil) -> String {
+            ModelCatalog.modelsListURL(for: ProviderProfile(name: "", kind: kind, baseURL: base, model: "m"), afterID: after)?.absoluteString ?? ""
+        }
+        check(listURL(.openAICompatible, "https://api.deepseek.com/v1") == "https://api.deepseek.com/v1/models?limit=200", "Model list URL: OpenAI-compatible")
+        check(listURL(.openAICompatible, "https://api.openai.com/v1/chat/completions") == "https://api.openai.com/v1/models?limit=200", "Model list URL: strips /chat/completions")
+        check(listURL(.anthropic, "https://api.anthropic.com") == "https://api.anthropic.com/v1/models?limit=200", "Model list URL: Anthropic base")
+        check(listURL(.anthropic, "https://api.anthropic.com/v1") == "https://api.anthropic.com/v1/models?limit=200", "Model list URL: Anthropic /v1")
+        check(listURL(.anthropic, "https://api.deepseek.com/anthropic/", after: "abc") == "https://api.deepseek.com/anthropic/v1/models?limit=200&after_id=abc", "Model list URL: after_id pagination")
+
+        let anthReq = try? ModelCatalog.listRequest(profile: ProviderProfile(name: "", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "m"), apiKey: "sk-test")
+        check(anthReq?.httpMethod == "GET" && anthReq?.value(forHTTPHeaderField: "x-api-key") == "sk-test" && anthReq?.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01", "Model list: Anthropic uses x-api-key and anthropic-version")
+        let oaReq = try? ModelCatalog.listRequest(profile: ProviderProfile(name: "", kind: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "m"), apiKey: "sk")
+        check(oaReq?.value(forHTTPHeaderField: "Authorization") == "Bearer sk", "Model list: OpenAI-compatible uses Bearer token")
+
+        let dirty = ProviderProfile(name: "  DeepSeek  ", kind: .openAICompatible, baseURL: " https://api.deepseek.com/v1/ ", model: "  deepseek  v4.1-flash 1017  ")
+        let clean = dirty.normalized()
+        check(clean.model == "deepseek  v4.1-flash 1017" && clean.name == "DeepSeek" && clean.baseURL == "https://api.deepseek.com/v1/", "Model name: leading and trailing whitespace trimmed on save")
+        check(clean.model.contains("  "), "Model name: internal spaces are left as typed (pick from the list to avoid typos)")
+
+        for preset in ProviderProfile.presets {
+            let sugs = ModelCatalog.suggestedModels(for: preset)
+            check(!sugs.isEmpty && sugs.contains(where: { $0.id == preset.model }), "Suggested models: \(preset.name) includes its default (\(preset.model))")
+        }
+        check(ModelCatalog.displayedModels(for: ProviderProfile.presets[0]).map(\.id).contains("deepseek-chat"), "Displayed models: preset suggestions before a fetch")
+        var withCache = ProviderProfile.presets[0]
+        withCache.cachedModels = [CatalogModel(id: "deepseek-v4", displayName: "V4")]
+        check(ModelCatalog.displayedModels(for: withCache).map(\.id) == ["deepseek-v4"], "Displayed models: fetched cache replaces suggestions")
+
+        let oldJSON = Data(#"{"id":"00000000-0000-0000-0000-000000000001","name":"DeepSeek","kind":"openAICompatible","baseURL":"https://api.deepseek.com/v1","model":" deepseek-chat ","maxTokens":8192,"stream":true,"useMaxCompletionTokens":false,"extraHeaders":{}}"#.utf8)
+        let decoded = try? JSONDecoder().decode(ProviderProfile.self, from: oldJSON)
+        check(decoded?.model == " deepseek-chat " && decoded?.cachedModels == nil && decoded?.normalized().model == "deepseek-chat", "Profile: older configs still decode; normalize trims the stored model")
+
+        check(ModelCatalog.chineseMessage(for: ProviderError.http(status: 401, body: "")).contains("密钥"), "Model list error: 401 is Chinese")
+        check(ModelCatalog.chineseMessage(for: ProviderError.http(status: 404, body: "")).contains("没有模型列表"), "Model list error: 404 is Chinese")
+        check(ModelCatalog.chineseMessage(for: ProviderError.notConfigured("还没有 API 密钥。请先填写并保存密钥，再获取模型列表。")).contains("密钥"), "Model list error: missing key is Chinese")
+    }
+
+    static func stubSession() -> URLSession {
+        let c = URLSessionConfiguration.ephemeral
+        c.protocolClasses = [StubURLProtocol.self]
+        return URLSession(configuration: c)
+    }
+
+    static func testModelCatalogFetch() async {
+        let profile = ProviderProfile(name: "Claude", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "claude-sonnet-4-5")
+        StubURLProtocol.reset([
+            (200, Data(#"{"data":[{"id":"claude-opus-5-5","display_name":"Claude Opus 5.5"}],"has_more":true,"last_id":"claude-opus-5-5"}"#.utf8)),
+            (200, Data(#"{"data":[{"id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5"}],"has_more":false}"#.utf8)),
+        ])
+        do {
+            let models = try await ModelCatalog.fetch(profile: profile, apiKey: "sk-ant", session: stubSession())
+            check(models.map(\.id) == ["claude-opus-5-5", "claude-sonnet-4-5"], "Model list fetch: follows has_more / last_id pages")
+            check(StubURLProtocol.requests.count == 2 && StubURLProtocol.requests[0].value(forHTTPHeaderField: "x-api-key") == "sk-ant", "Model list fetch: first page sent the Anthropic key")
+            check(StubURLProtocol.requests[1].url?.absoluteString.contains("after_id=claude-opus-5-5") == true, "Model list fetch: second page uses after_id")
+        } catch { check(false, "Model list fetch threw \(error)") }
+
+        StubURLProtocol.reset([(401, Data(#"{"error":{"message":"invalid x-api-key"}}"#.utf8))])
+        do {
+            _ = try await ModelCatalog.fetch(profile: profile, apiKey: "bad", session: stubSession())
+            check(false, "Model list fetch: 401 should throw")
+        } catch {
+            let msg = ModelCatalog.chineseMessage(for: error)
+            check(msg.contains("密钥") && msg.contains("invalid x-api-key"), "Model list fetch: 401 is explained in Chinese")
+        }
+
+        do {
+            _ = try await ModelCatalog.fetch(profile: profile, apiKey: "   ", session: stubSession())
+            check(false, "Model list fetch: missing Anthropic key should throw")
+        } catch {
+            check(ModelCatalog.chineseMessage(for: error).contains("还没有 API 密钥"), "Model list fetch: empty key blocked in Chinese")
+        }
+    }
+
+    static func testPermissions() {
+        let ws = tempWorkspace("perm")
+        let p = PermissionPolicy(workspace: ws, mode: .ask)
+        check(p.evaluate(tool: "bash", input: ["command": "sudo rm x"], cwd: ws, mutating: true) != .allow && {
+            if case .deny = p.evaluate(tool: "bash", input: ["command": "sudo ls"], cwd: ws, mutating: true) { return true }; return false }(), "Permission: sudo denied")
+        if case .deny = p.evaluate(tool: "bash", input: ["command": "rm -rf /"], cwd: ws, mutating: true) { check(true, "Permission: rm -rf / denied") } else { check(false, "Permission: rm -rf / denied") }
+        if case .ask = p.evaluate(tool: "bash", input: ["command": "ls && rm a.txt"], cwd: ws, mutating: true) { check(true, "Permission: destructive asks") } else { check(false, "Permission: destructive asks") }
+        check(p.evaluate(tool: "bash", input: ["command": "ls -la"], cwd: ws, mutating: true) == .allow, "Permission: safe bash allowed")
+        check(p.evaluate(tool: "bash", input: ["command": "echo firm"], cwd: ws, mutating: true) == .allow, "Permission: 'firm' is not rm")
+        if case .ask = p.evaluate(tool: "write_file", input: ["path": "/etc/hosts"], cwd: ws, mutating: true) { check(true, "Permission: write outside workspace asks") } else { check(false, "Permission: write outside workspace asks") }
+        check(p.evaluate(tool: "write_file", input: ["path": "sub/a.txt"], cwd: ws, mutating: true) == .allow, "Permission: write inside workspace allowed")
+        var ro = p; ro.mode = .readOnly
+        if case .deny = ro.evaluate(tool: "write_file", input: ["path": "a"], cwd: ws, mutating: true) { check(true, "Permission: read-only denies writes") } else { check(false, "Permission: read-only denies writes") }
+        check(ro.evaluate(tool: "read_file", input: ["path": "a"], cwd: ws, mutating: false) == .allow, "Permission: read-only allows reads")
+        var auto = p; auto.mode = .autoApprove
+        check(auto.evaluate(tool: "bash", input: ["command": "rm a"], cwd: ws, mutating: true) == .allow, "Permission: auto-approve")
+        if case .deny = auto.evaluate(tool: "bash", input: ["command": "sudo x"], cwd: ws, mutating: true) { check(true, "Permission: deny list beats auto-approve") } else { check(false, "Permission: deny list beats auto-approve") }
+        var allowed = p; allowed.alwaysAllowed = ["mcp__x__y"]
+        check(allowed.evaluate(tool: "mcp__x__y", input: [:], cwd: ws, mutating: true) == .allow, "Permission: always-allowed MCP tool")
+    }
+
+    static func testTodo() {
+        let t = TodoManager()
+        let out = try? t.update([["content": "a", "status": "completed"], ["content": "b", "status": "in_progress"], ["content": "c", "status": "pending"]])
+        check(out?.contains("[x] a") == true && out?.contains("(1/3 completed)") == true, "Todo: render")
+        do { _ = try t.update([["content": "a", "status": "in_progress"], ["content": "b", "status": "in_progress"]]); check(false, "Todo: two in_progress rejected") }
+        catch { check(true, "Todo: two in_progress rejected") }
+        do { _ = try t.update(.string(#"[{"content":"x","status":"pending"}]"#)); check(t.items.count == 1, "Todo: JSON string accepted") } catch { check(false, "Todo: JSON string accepted") }
+        do { _ = try t.update([["content": "x", "status": "weird"]]); check(false, "Todo: invalid status") } catch { check(true, "Todo: invalid status rejected") }
+    }
+
+    static func testSkills() {
+        let ws = tempWorkspace("skills")
+        let dir = ws.appendingPathComponent("skills/pdf")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? "---\nname: pdf\ndescription: \"Work with PDFs: extract text\"\n---\n\n# PDF\nUse pdftotext.".write(to: dir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        let loader = SkillLoader(directories: [ws.appendingPathComponent("skills")])
+        check(loader.catalog() == "- pdf: Work with PDFs: extract text", "Skills: catalog from frontmatter")
+        check(loader.load("pdf").contains("Use pdftotext."), "Skills: load full body on demand")
+        check(loader.load("nope").hasPrefix("Error: Unknown skill"), "Skills: unknown skill error")
+    }
+
+    static func toolRound(_ i: Int, size: Int) -> [ChatMessage] {
+        [ChatMessage(role: .assistant, blocks: [.toolUse(id: "t\(i)", name: "bash", input: ["command": "x"])]),
+         ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "t\(i)", content: String(repeating: "x", count: size), isError: false)])]
+    }
+
+    static func testCompaction() {
+        let ws = tempWorkspace("compact")
+        let c = ContextCompactor(transcriptDir: ws.appendingPathComponent(".transcripts"), toolResultsDir: ws.appendingPathComponent(".task_outputs/tool-results"))
+        var msgs: [ChatMessage] = [.user("start")]
+        for i in 0..<6 { msgs += toolRound(i, size: 500) }
+        let micro = c.microCompact(msgs)
+        var replaced = 0
+        for m in micro { for b in m.blocks { if case .toolResult(_, let content, _) = b, content.hasPrefix("[Earlier tool result saved at ") { replaced += 1 } } }
+        check(replaced == 2, "Compaction: micro-compact keeps 3 recent + newest unseen (replaced \(replaced))")
+        check(ContextCompactor.estimateChars(micro) < ContextCompactor.estimateChars(msgs), "Compaction: micro reduces size")
+        // saved file exists
+        if case .toolResult(_, let content, _)? = micro[2].blocks.first, let path = c.persistedPath(content) {
+            check((try? String(contentsOfFile: path, encoding: .utf8))?.count == 500, "Compaction: full result persisted to disk")
+        } else { check(false, "Compaction: full result persisted to disk") }
+
+        // tool result budget
+        c.toolResultBatchCharLimit = 1000; c.largeResultCharLimit = 600
+        let big = [ChatMessage.user("q")] + toolRound(99, size: 5000)
+        let budgeted = c.toolResultBudget(big)
+        if case .toolResult(_, let content, _)? = budgeted.last?.blocks.first { check(content.hasPrefix("<persisted-output>"), "Compaction: oversized newest result replaced by preview") }
+
+        // snip
+        c.snipTrigger = 20; c.snipTarget = 10
+        var long: [ChatMessage] = [.user("start"), .assistant("ok"), .user("go")]
+        for i in 0..<12 { long += toolRound(i, size: 10) }
+        let snipped = c.snipCompact(long)
+        check(snipped.count <= 11 && snipped.contains { c.isArchiveMarker($0) }, "Compaction: snip archives the middle (\(snipped.count) msgs)")
+        // the message after the marker must not be an orphan tool_result
+        if let mi = snipped.firstIndex(where: { c.isArchiveMarker($0) }) {
+            check(!snipped[mi + 1].isToolResultMessage, "Compaction: snip keeps tool_use/tool_result pairs together")
+        }
+        check(c.snipCompact(snipped).count == snipped.count, "Compaction: snip is idempotent")
+    }
+
+    static func testMemoryRules() {
+        let ws = tempWorkspace("mem")
+        let store = MemoryStore(directory: ws.appendingPathComponent(".memory"))
+        let good = ["name": "Prefers Chinese", "type": "user", "scope": "persistent", "description": "Reply in Simplified Chinese", "body": "The user wants replies in Simplified Chinese."]
+        check(MemoryStore.shouldStore(good, existing: []), "Memory: durable record accepted")
+        var tmp = good; tmp["scope"] = "current_task"
+        check(!MemoryStore.shouldStore(tmp, existing: []), "Memory: current_task scope rejected")
+        var tmp2 = good; tmp2["body"] = "For now use the staging server"
+        check(!MemoryStore.shouldStore(tmp2, existing: []), "Memory: temporary marker rejected")
+        _ = try? store.write(name: good["name"]!, type: "user", description: good["description"]!, body: good["body"]!)
+        check(!MemoryStore.shouldStore(good, existing: store.list()), "Memory: duplicate rejected")
+        check(store.list().count == 1 && store.readIndex().contains("Prefers Chinese"), "Memory: file + MEMORY.md index")
+        check(MemoryStore.keywordSelection(store.list(), query: "reply chinese please", max: 5).count == 1, "Memory: keyword fallback selection")
+        check(MemoryStore.extractJSONArray("Here: [1, 2] ok").count == 2, "Memory: JSON array extraction from prose")
+    }
+
+    static func testTaskGraph() {
+        let ws = tempWorkspace("tasks")
+        let s = TaskStore(directory: ws.appendingPathComponent(".tasks"))
+        guard let a = try? s.create(subject: "schema"), let b = try? s.create(subject: "API"), let c = try? s.create(subject: "tests") else { check(false, "Tasks: create"); return }
+        check(TaskStore.isValidID(a.id), "Tasks: id format")
+        _ = try? s.addDependencies(b.id, [a.id])
+        _ = try? s.addDependencies(c.id, [b.id])
+        do { _ = try s.addDependencies(a.id, [c.id]); check(false, "Tasks: cycle rejected") } catch { check(true, "Tasks: cycle rejected") }
+        check(!s.canStart(b.id) && s.canStart(a.id), "Tasks: dependency gating")
+        check(((try? s.claim(b.id, owner: "lead")) ?? "").hasPrefix("Blocked by"), "Tasks: blocked claim refused")
+        check(((try? s.claim(a.id, owner: "lead")) ?? "").hasPrefix("Claimed"), "Tasks: claim ready task")
+        check(((try? s.claim(b.id, owner: "lead")) ?? "").contains("must complete"), "Tasks: one in-progress per owner")
+        check(((try? s.complete(a.id, owner: "bob")) ?? "").contains("not bob"), "Tasks: only owner completes")
+        let done = (try? s.complete(a.id, owner: "lead")) ?? ""
+        check(done.contains("Unblocked: API"), "Tasks: completion unblocks dependents")
+        check(s.list().count == 3 && (try? s.load(a.id))?.status == "completed", "Tasks: persisted on disk")
+        try? s.delete(a.id)
+        check((try? s.load(b.id))?.blockedBy.isEmpty == true, "Tasks: delete removes dangling edges")
+    }
+
+    static func testCron() {
+        var comps = DateComponents(); comps.year = 2026; comps.month = 12; comps.day = 7; comps.hour = 9; comps.minute = 0
+        let monday9 = Calendar.current.date(from: comps)! // 2026-12-07 is a Monday
+        check(Cron.matches("0 9 * * *", monday9), "Cron: daily 9:00")
+        check(Cron.matches("*/15 9 * * 1-5", monday9), "Cron: step + weekday range")
+        check(!Cron.matches("0 9 * * 0,6", monday9), "Cron: weekend excludes Monday")
+        check(Cron.matches("0 9 1 * 1", monday9), "Cron: day OR weekday when both restricted")
+        check(Cron.validate("61 * * * *") != nil && Cron.validate("* * *") != nil && Cron.validate("0 9 * * 1-5") == nil, "Cron: validation")
+        let ws = tempWorkspace("cron")
+        let sched = CronScheduler(durableURL: ws.appendingPathComponent(".scheduled_tasks.json"))
+        var fired: [String] = []
+        sched.onDue = { fired.append($0.prompt) }
+        _ = try? sched.schedule(cron: "0 9 * * *", prompt: "daily report")
+        _ = try? sched.schedule(cron: "0 9 * * *", prompt: "once", recurring: false)
+        sched.poll(at: monday9)
+        sched.poll(at: monday9.addingTimeInterval(20))
+        check(fired == ["daily report", "once"], "Cron: fires once per minute (\(fired))")
+        check(sched.jobs.count == 1, "Cron: one-shot job removed after firing")
+        let reloaded = CronScheduler(durableURL: ws.appendingPathComponent(".scheduled_tasks.json"))
+        check(reloaded.jobs.count == 1 && reloaded.jobs[0].prompt == "daily report", "Cron: durable jobs reload")
+    }
+
+    static func testWorkflowTemplate() {
+        let out = WorkflowRuntime.render("A={{args.x}} S={{steps.s1}} P={{phases.P}} I={{item}}", args: ["x": "1"], steps: ["s1": "one"], phases: ["P": ["a", "b"]], item: "it")
+        check(out == "A=1 S=one P=a\n\n---\n\nb I=it", "Workflow: template rendering")
+        check(WorkflowRuntime.key(kind: "agent", label: "l", prompt: "p") == WorkflowRuntime.key(kind: "agent", label: "l", prompt: "p"), "Workflow: stable journal keys")
+    }
+
+    static func testGoalParsing() {
+        check((try? GoalText.parseEvaluation("```json\n{\"ok\": true, \"reason\": \"tests pass\", \"impossible\": false}\n```"))?.ok == true, "Goal: parse fenced JSON")
+        check((try? GoalText.parseEvaluation("{\"ok\": true, \"reason\": \"x\", \"impossible\": true}")) == nil, "Goal: ok+impossible rejected")
+        check((try? GoalText.parseEvaluation("{\"ok\": false, \"reason\": \"\"}")) == nil, "Goal: empty reason rejected")
+    }
+
+    // MARK: - Loop-level
+
+    static func testAgentLoop() async {
+        let mock = MockProvider(responses: [
+            MockProvider.tool("write_file", ["path": "hello.txt", "content": "hi"], id: "c1"),
+            MockProvider.tool("read_file", ["path": "hello.txt"], id: "c2"),
+            MockProvider.text("Done."),
+        ])
+        let h = makeHarness("loop", provider: mock)
+        let runner = AgentRunner(harness: h, config: RunnerConfig())
+        var started: [String] = []
+        runner.observer = { e in if case .toolStarted(_, let n, _) = e { started.append(n) } }
+        do {
+            let out = try await runner.run("write hello")
+            check(out == "Done.", "Loop: final text returned")
+            check(started == ["write_file", "read_file"], "Loop: tools dispatched in order")
+            check((try? String(contentsOf: h.workspace.appendingPathComponent("hello.txt"), encoding: .utf8)) == "hi", "Loop: write_file executed")
+            check(runner.messages.count == 6, "Loop: user, (assistant, results)×2, assistant = 6 messages (got \(runner.messages.count))")
+            let lastReq = mock.requests.last!
+            let hasResult = lastReq.messages.contains { m in m.blocks.contains(.toolResult(toolUseId: "c2", content: "hi", isError: false)) }
+            check(hasResult, "Loop: tool result fed back to model")
+            check(mock.requests[0].tools.contains { $0.name == "bash" } && mock.requests[0].tools.contains { $0.name == "task" }, "Loop: tool pool sent")
+            check(mock.requests[0].system.contains("todo_write"), "Loop: system prompt describes mechanisms")
+        } catch { check(false, "Loop threw \(error)") }
+        // unknown tool → error result, loop continues
+        let mock2 = MockProvider(responses: [MockProvider.tool("nope", [:], id: "u1"), MockProvider.text("ok")])
+        let h2 = makeHarness("loop2", provider: mock2)
+        let r2 = AgentRunner(harness: h2, config: RunnerConfig())
+        _ = try? await r2.run("x")
+        check(r2.messages[2].blocks.first.map { if case .toolResult(_, let c, true) = $0 { return c.contains("Unknown tool") }; return false } == true, "Loop: unknown tool returns error result")
+        // dangling tool use repair
+        let r3 = AgentRunner(harness: h2, config: RunnerConfig(), messages: [.user("a"), ChatMessage(role: .assistant, blocks: [.toolUse(id: "z", name: "bash", input: [:])])])
+        r3.repairDanglingToolUses()
+        check(r3.messages.count == 3 && r3.messages[2].isToolResultMessage, "Loop: dangling tool_use repaired")
+        // todo nag
+        let mock4 = MockProvider(responses: [
+            MockProvider.tool("todo_write", ["todos": [["content": "a", "status": "in_progress"]]], id: "t0"),
+            MockProvider.tool("glob", ["pattern": "*"], id: "g1"), MockProvider.tool("glob", ["pattern": "*"], id: "g2"),
+            MockProvider.tool("glob", ["pattern": "*"], id: "g3"), MockProvider.text("end"),
+        ])
+        let h4 = makeHarness("nag", provider: mock4)
+        let r4 = AgentRunner(harness: h4, config: RunnerConfig())
+        _ = try? await r4.run("plan")
+        check(r4.messages.contains { $0.blocks.contains(.text("<reminder>Update your todos.</reminder>")) }, "Loop: todo reminder after 3 rounds")
+        check(r4.todo.items.count == 1, "Loop: todo_write updates session todos")
+    }
+
+    static func testPermissionInLoop() async {
+        let mock = MockProvider(responses: [MockProvider.tool("bash", ["command": "rm -f x.txt"], id: "p1"), MockProvider.text("ok")])
+        let h = makeHarness("permloop", provider: mock, mode: .ask)
+        var asked: [ApprovalRequest] = []
+        h.approvalHandler = { req in asked.append(req); return .deny }
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        _ = try? await r.run("delete")
+        check(asked.count == 1 && asked[0].toolName == "bash", "Permission loop: approval requested")
+        let res = r.messages[2].blocks.first
+        check(res.map { if case .toolResult(_, let c, true) = $0 { return c.hasPrefix("Permission denied") }; return false } == true, "Permission loop: denial returned as tool result")
+        let mock2 = MockProvider(responses: [MockProvider.tool("bash", ["command": "echo ok > f.txt && rm f.txt && echo gone"], id: "p2"), MockProvider.text("ok")])
+        h.provider = mock2
+        h.approvalHandler = { _ in .allowOnce }
+        let r2 = AgentRunner(harness: h, config: RunnerConfig())
+        _ = try? await r2.run("delete")
+        check(r2.messages[2].blocks.first.map { if case .toolResult(_, let c, false) = $0 { return c.contains("gone") }; return false } == true, "Permission loop: approved command runs")
+    }
+
+    static func testSubagent() async {
+        let mock = MockProvider()
+        mock.handler = { req in
+            if req.system.hasPrefix("You are a subagent") {
+                if req.messages.count == 1 { return MockProvider.tool("bash", ["command": "echo sub-ok"], id: "s1") }
+                return MockProvider.text("SUB SUMMARY")
+            }
+            if req.messages.count == 1 { return MockProvider.tool("task", ["prompt": "investigate"], id: "m1") }
+            return MockProvider.text("parent done")
+        }
+        let h = makeHarness("sub", provider: mock)
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        _ = try? await r.run("delegate")
+        let subReqs = mock.requests.filter { $0.system.hasPrefix("You are a subagent") }
+        check(subReqs.first?.messages.count == 1 && subReqs.first?.messages.first?.text == "investigate", "Subagent: starts with fresh messages")
+        check(!(subReqs.first?.tools.contains { $0.name == "task" } ?? true), "Subagent: no recursive task tool")
+        check(r.messages[2].blocks.contains(.toolResult(toolUseId: "m1", content: "SUB SUMMARY", isError: false)), "Subagent: only summary returns to parent")
+        check(r.messages.count == 4, "Subagent: parent history stays small")
+    }
+
+    static func testReactiveCompact() async {
+        var calls = 0
+        let mock = MockProvider()
+        mock.handler = { req in
+            calls += 1
+            if calls == 1 { throw ProviderError.http(status: 400, body: "prompt is too long") }
+            if req.system.hasPrefix("Summarize") { return MockProvider.text("SUMMARY") }
+            return MockProvider.text("after compact")
+        }
+        let h = makeHarness("reactive", provider: mock)
+        let r = AgentRunner(harness: h, config: RunnerConfig(), messages: [.user("old"), .assistant("old answer")])
+        let out = try? await r.run("new")
+        check(out == "after compact", "Reactive compact: retried after prompt_too_long")
+        check(r.messages.first?.text.contains("Reactive compact") == true && r.messages.first?.text.contains("SUMMARY") == true, "Reactive compact: history replaced by summary")
+    }
+
+    static func testCompactPipeline() async {
+        let ws = tempWorkspace("pipeline")
+        let c = ContextCompactor(transcriptDir: ws.appendingPathComponent(".t"), toolResultsDir: ws.appendingPathComponent(".r"))
+        c.contextCharLimit = 2000
+        c.summarizer = { _, _ in "S" }
+        var msgs: [ChatMessage] = [.user("go")]
+        for i in 0..<5 { msgs += toolRound(i, size: 300) }
+        msgs.append(.assistant("seen"))
+        let out = await c.prepare(msgs, activeRequest: "go")
+        check(ContextCompactor.estimateChars(out) <= 2000 && out.count == msgs.count, "Compaction pipeline: micro/fit enough, no summary needed")
+        var huge: [ChatMessage] = [.user("go")]
+        for _ in 0..<10 { huge.append(.user(String(repeating: "y", count: 500))); huge.append(.assistant("z")) }
+        let out2 = await c.prepare(huge, activeRequest: "go")
+        check(out2.count == 1 && out2[0].text.contains("Conversation summary"), "Compaction pipeline: falls back to summary")
+        check(((try? FileManager.default.contentsOfDirectory(atPath: ws.appendingPathComponent(".t").path)) ?? []).count >= 1, "Compaction pipeline: transcript written")
+    }
+
+    static func testMemoryExtraction() async {
+        let ws = tempWorkspace("memx")
+        let store = MemoryStore(directory: ws.appendingPathComponent(".memory"))
+        store.asker = { prompt, _ in
+            if prompt.hasPrefix("Select memory") { return "[0]" }
+            if prompt.contains("Consolidate") { return #"[{"name":"merged","type":"user","description":"d","body":"b"}]"# }
+            return #"[{"name":"Uses DeepSeek","type":"project","scope":"persistent","description":"Default model is DeepSeek","body":"The project uses DeepSeek."},{"name":"tmp","type":"project","scope":"current_task","description":"x","body":"y"}]"#
+        }
+        let n = await store.extract(from: [.user("we use deepseek"), .assistant("ok")])
+        check(n == 1 && store.list().first?.name == "Uses DeepSeek", "Memory extraction: only persistent records stored")
+        let sel = await store.selectRelevant([.user("which model?")])
+        check(sel == [store.list()[0].filename], "Memory selection: model-chosen indices")
+        let loaded = await store.loadRelevant([.user("which model?")])
+        check(loaded.contains("The project uses DeepSeek."), "Memory selection: content recalled")
+        _ = try? store.write(name: "second", type: "user", description: "d2", body: "b2")
+        let c = await store.consolidate(force: true)
+        check(c == 1 && store.list().count == 1 && store.list()[0].name == "merged", "Memory consolidation: replaced atomically")
+    }
+
+    static func testBackground() async {
+        let h = makeHarness("bg", provider: nil)
+        var finished = 0
+        h.background.onFinish = { _ in finished += 1 }
+        let id = h.background.start(command: "sleep 0.3; echo bg-done", cwd: h.workspace, agentName: "lead")
+        check(h.background.jobs[id]?.status == "running", "Background: job starts running")
+        for _ in 0..<50 { if finished > 0 { break }; try? await Task.sleep(nanoseconds: 100_000_000) }
+        check(h.background.jobs[id]?.status == "completed", "Background: job completes")
+        let collected = h.background.collect(for: "lead")
+        check(collected.count == 1 && collected[0].contains("bg-done"), "Background: result collected for injection")
+        check(h.background.collect(for: "lead").isEmpty, "Background: delivered only once")
+        // through the loop
+        let mock = MockProvider()
+        mock.handler = { req in
+            let all = req.messages.map { GoalText.plain($0) }.joined()
+            if all.contains("<background-results>") { return MockProvider.text("got it") }
+            if req.messages.count == 1 { return MockProvider.tool("bash", ["command": "echo late", "run_in_background": true], id: "b1") }
+            return MockProvider.text("waiting")
+        }
+        h.provider = mock
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        _ = try? await r.run("start")
+        for _ in 0..<50 { if h.background.all.allSatisfy({ $0.status != "running" }) { break }; try? await Task.sleep(nanoseconds: 100_000_000) }
+        let out = try? await r.run("continue")
+        check(out == "got it", "Background: results injected before next model call")
+    }
+
+    static func testWorkflowRunAndResume() async {
+        let ws = tempWorkspace("wf")
+        let rt = WorkflowRuntime(store: ws.appendingPathComponent(".runtime"), workflowsDir: ws.appendingPathComponent("workflows"))
+        var agentCalls = 0
+        var failVerify = true
+        rt.agent = { prompt in
+            agentCalls += 1
+            if prompt.hasPrefix("Adversarially") {
+                if failVerify { throw ToolError("boom") }
+                return "VERIFIED"
+            }
+            return "finding"
+        }
+        var runId = ""
+        do { _ = try await rt.run(name: "review-changes", args: ["changes": "code"]); check(false, "Workflow: failure expected") } catch {
+            let msg = error.localizedDescription
+            if let r = msg.range(of: #"wf_review-changes_[0-9a-f]{16}"#, options: .regularExpression) { runId = String(msg[r]) }
+            check(!runId.isEmpty, "Workflow: failure reports a resumable runId")
+        }
+        check(agentCalls == 5, "Workflow: 4 parallel audits + 1 verify attempted (\(agentCalls))")
+        failVerify = false
+        agentCalls = 0
+        do {
+            let out = try await rt.run(name: "review-changes", resumeFrom: runId)
+            check(agentCalls == 1, "Workflow: resume replays journaled steps (\(agentCalls) new call)")
+            check(out.contains("VERIFIED") && out.contains("\"cached\" : 4"), "Workflow: resumed result")
+        } catch { check(false, "Workflow resume threw \(error)") }
+        // custom workflow with forEach
+        let def = WorkflowDefinition(name: "fan", description: "fan out", phases: [
+            WorkflowPhase(name: "List", parallel: false, steps: [WorkflowStep(label: "list", prompt: "LIST")]),
+            WorkflowPhase(name: "Each", parallel: true, forEach: "steps.list", steps: [WorkflowStep(label: "do", prompt: "DO {{item}}")]),
+        ], output: "{{phases.Each}}")
+        try? rt.save(def)
+        rt.agent = { p in p == "LIST" ? "[\"a\",\"b\",\"c\"]" : "done-\(p.dropFirst(3))" }
+        let out = (try? await rt.run(name: "fan")) ?? ""
+        check(out.contains("done-a") && out.contains("done-c") && rt.definitions.contains { $0.name == "fan" }, "Workflow: saved definition + forEach fan-out")
+    }
+
+    final class ScriptedEvaluator: GoalEvaluator {
+        var results: [GoalEvaluation]
+        var calls = 0
+        init(_ r: [GoalEvaluation]) { results = r }
+        func evaluate(condition: String, messages: [ChatMessage]) async throws -> GoalEvaluation {
+            calls += 1
+            return results.isEmpty ? GoalEvaluation(ok: true, reason: "default", impossible: false) : results.removeFirst()
+        }
+    }
+
+    static func testGoalLoop() async {
+        let mock = MockProvider(responses: [MockProvider.text("first try"), MockProvider.text("second try")])
+        let h = makeHarness("goal", provider: mock)
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        let ev = ScriptedEvaluator([GoalEvaluation(ok: false, reason: "tests not run", impossible: false), GoalEvaluation(ok: true, reason: "done", impossible: false)])
+        r.goal.evaluator = ev
+        try? r.goal.set("tests pass")
+        let out = try? await r.run("do it")
+        check(out == "second try" && ev.calls == 2, "Goal loop: evaluator blocks once then allows stop")
+        check(r.messages.contains { $0.synthetic && $0.text.contains("tests not run") }, "Goal loop: missing reason fed back")
+        check(!r.goal.isActive && r.goal.status().hasPrefix("Goal achieved"), "Goal loop: goal cleared when achieved")
+        // block cap
+        let mock2 = MockProvider(handler: { _ in MockProvider.text("again") })
+        h.provider = mock2
+        let r2 = AgentRunner(harness: h, config: RunnerConfig())
+        r2.goal.blockCap = 2
+        r2.goal.evaluator = ScriptedEvaluator(Array(repeating: GoalEvaluation(ok: false, reason: "no", impossible: false), count: 10))
+        try? r2.goal.set("never")
+        _ = try? await r2.run("go")
+        check(mock2.requests.count == 3, "Goal loop: stops at block cap (\(mock2.requests.count) model calls)")
+        // impossible
+        let r3 = AgentRunner(harness: h, config: RunnerConfig())
+        r3.goal.evaluator = ScriptedEvaluator([GoalEvaluation(ok: false, reason: "cannot", impossible: true)])
+        try? r3.goal.set("x")
+        _ = try? await r3.run("go")
+        check(r3.goal.status().hasPrefix("Goal failed"), "Goal loop: impossible ends the goal")
+    }
+
+    static func testHooks() async {
+        let mock = MockProvider(responses: [MockProvider.tool("glob", ["pattern": "*.none"], id: "h1"), MockProvider.text("one"), MockProvider.text("two")])
+        let h = makeHarness("hooks", provider: mock)
+        h.hooks.onPostToolUse("tag") { _, out in out + " [tagged]" }
+        var stopCalls = 0
+        h.hooks.onStop("once") { _, _ in stopCalls += 1; return stopCalls == 1 ? "keep going" : nil }
+        h.hooks.onPrompt("ctx") { _ in "<context>extra</context>" }
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        let out = try? await r.run("x")
+        check(r.messages[2].blocks.first.map { if case .toolResult(_, let c, _) = $0 { return c.hasSuffix("[tagged]") }; return false } == true, "Hooks: PostToolUse transforms output")
+        check(out == "two" && stopCalls == 2, "Hooks: Stop hook forces one more turn")
+        check(r.messages[0].blocks.contains(.text("<context>extra</context>")), "Hooks: UserPromptSubmit injects context")
+        check(h.hooks.registeredNames.contains { $0.1 == "permission" }, "Hooks: permission runs as a PreToolUse hook")
+    }
+
+    static func testMCP() async {
+        let ws = tempWorkspace("mcp")
+        let script = ws.appendingPathComponent("server.py")
+        let py = #"""
+        import sys, json
+        for line in sys.stdin:
+            msg = json.loads(line)
+            mid = msg.get("id")
+            m = msg.get("method")
+            if m == "initialize":
+                r = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "mock", "version": "1"}}
+            elif m == "tools/list":
+                r = {"tools": [{"name": "echo", "description": "Echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}}]}
+            elif m == "tools/call":
+                r = {"content": [{"type": "text", "text": "echo: " + msg["params"]["arguments"].get("text", "")}], "isError": False}
+            else:
+                continue
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": r}) + "\n")
+            sys.stdout.flush()
+        """#
+        try? py.write(to: script, atomically: true, encoding: .utf8)
+        let mock = MockProvider()
+        mock.handler = { req in
+            if req.messages.count == 1 { return MockProvider.tool("connect_mcp", ["name": "docs"], id: "c1") }
+            if req.messages.count == 3 { return MockProvider.tool("mcp__docs__echo", ["text": "hello"], id: "c2") }
+            return MockProvider.text("fin")
+        }
+        let h = makeHarness("mcploop", provider: mock)
+        h.mcp.configs = [MCPServerConfig(name: "docs", command: "python3", args: [script.path])]
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        _ = try? await r.run("use docs")
+        check(h.registry.has("mcp__docs__echo"), "MCP: stdio server tools merged into pool")
+        check(mock.requests.count >= 2 && mock.requests[1].tools.contains { $0.name == "mcp__docs__echo" }, "MCP: tool visible to model after connect")
+        check(r.messages.contains { $0.blocks.contains(.toolResult(toolUseId: "c2", content: "echo: hello", isError: false)) }, "MCP: tools/call result returned")
+        h.mcp.disconnect("docs")
+        check(!h.registry.has("mcp__docs__echo"), "MCP: disconnect removes tools")
+    }
+
+    static func testTeam() async {
+        let mock = MockProvider()
+        mock.handler = { req in
+            guard req.system.contains("teammate 'alice'") else { return MockProvider.text("lead") }
+            let last = req.messages.last!
+            if last.isToolResultMessage { return MockProvider.text("task finished") }
+            let t = last.text
+            if let r = t.range(of: #"task_[0-9a-f]{8}"#, options: .regularExpression), t.hasPrefix("You claimed") {
+                return MockProvider.tool("complete_task", ["task_id": .string(String(t[r]))], id: "tc")
+            }
+            return MockProvider.text("ready")
+        }
+        let h = makeHarness("team", provider: mock)
+        h.team.pollInterval = 0.05
+        let task = try? h.tasks.create(subject: "write docs")
+        check(h.team.spawn(name: "alice", role: "writer", prompt: "hello").hasPrefix("Spawned"), "Team: spawn teammate")
+        for _ in 0..<100 { if (try? h.tasks.load(task!.id))?.status == "completed" { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
+        check((try? h.tasks.load(task!.id))?.status == "completed" && (try? h.tasks.load(task!.id))?.owner == "alice", "Team: idle teammate auto-claims and completes a ready task")
+        let leadMsgs = h.team.bus.drain("lead")
+        check(leadMsgs.contains { $0.from == "alice" && $0.type == "result" }, "Team: results posted to lead mailbox")
+        check(h.team.requestShutdown("alice").hasPrefix("Shutdown"), "Team: shutdown request")
+        for _ in 0..<40 { if h.team.teammates["alice"]?.info.status == "stopped" { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
+        check(h.team.teammates["alice"]?.info.status == "stopped", "Team: teammate stops")
+        check(!TeamManager.isValidName("lead") && !TeamManager.isValidName("a b"), "Team: name validation")
+    }
+
+    // MARK: - s13 plan approval
+
+    static func toolResultText(_ messages: [ChatMessage], id: String) -> String? {
+        for m in messages { for b in m.blocks { if case .toolResult(let tid, let c, _) = b, tid == id { return c } } }
+        return nil
+    }
+
+    static func lastToolUseID(_ m: ChatMessage?) -> String? {
+        guard let m else { return nil }
+        for b in m.blocks { if case .toolUse(let id, _, _) = b { return id } }
+        return nil
+    }
+
+    static func testPlanApproval() async {
+        let mock = MockProvider()
+        mock.handler = { req in
+            guard req.system.contains("teammate 'alice'") else { return MockProvider.text("lead") }
+            let last = req.messages.last!
+            if last.isToolResultMessage {
+                switch lastToolUseID(req.messages.dropLast().last) {
+                case "p1": return MockProvider.tool("submit_plan", ["plan": "1. write out.txt"], id: "p2")
+                case "p3": return MockProvider.text("done")
+                default: return MockProvider.text("plan sent")
+                }
+            }
+            let t = last.text
+            if t.contains("[Plan rejected]") { return MockProvider.tool("submit_plan", ["plan": "1. write out.txt\n2. add tests"], id: "p4") }
+            if t.contains("[Plan approved]") { return MockProvider.tool("bash", ["command": "echo hi > out.txt"], id: "p3") }
+            if t.contains("[Plan required]") { return MockProvider.tool("bash", ["command": "echo hi > out.txt"], id: "p1") }
+            return MockProvider.text("idle")
+        }
+        let h = makeHarness("plans", provider: mock)
+        h.team.pollInterval = 0.05
+        func waitFor(_ cond: () -> Bool) async { for _ in 0..<120 { if cond() { return }; try? await Task.sleep(nanoseconds: 50_000_000) } }
+
+        check(h.team.spawn(name: "alice", role: "dev", prompt: "build it", requirePlan: true).hasPrefix("Spawned"), "Plan: spawn with plan required")
+        await waitFor { h.team.gate("alice") == "pending" }
+        let alice = h.team.teammates["alice"]!
+        check(toolResultText(alice.runner.messages, id: "p1")?.contains("plan status is required") == true, "Plan: bash blocked before a plan is approved")
+        check(!FileManager.default.fileExists(atPath: h.workspace.appendingPathComponent("out.txt").path), "Plan: workspace untouched while unapproved")
+        check(h.team.gate("alice") == "pending" && h.team.pendingPlans.count == 1, "Plan: submit_plan creates a pending request")
+        await waitFor { alice.info.status == "waiting_approval" }
+        check(alice.info.status == "waiting_approval", "Plan: teammate shows waiting_approval")
+        let lead1 = h.team.bus.history.filter { $0.type == "plan_approval_request" }
+        check(lead1.count == 1 && lead1[0].requestID == h.team.pendingPlans[0].id && lead1[0].to == "lead", "Plan: request delivered to lead with its id")
+        check(!h.team.bus.history.contains { $0.type == "result" && $0.from == "alice" }, "Plan: no generic result while a plan is pending")
+        let first = h.team.pendingPlans[0].id
+        check(h.team.reviewPlan(id: "plan_nope", approve: true).contains("not found"), "Plan: unknown request id rejected")
+
+        check(h.team.reviewPlan(id: first, approve: false, feedback: "add tests").hasPrefix("Plan rejected"), "Plan: lead rejects")
+        check(h.team.reviewPlan(id: first, approve: true).contains("already rejected"), "Plan: a decided request cannot be reviewed again")
+        await waitFor { h.team.pendingPlans.count == 1 && h.team.pendingPlans[0].id != first }
+        check(h.team.planRequests.first(where: { $0.id == first })?.status == "rejected" && h.team.planRequests.first(where: { $0.id == first })?.feedback == "add tests", "Plan: rejection and feedback recorded")
+        check(h.team.pendingPlans.count == 1 && h.team.pendingPlans[0].plan.contains("add tests"), "Plan: teammate revises and resubmits")
+        check(alice.runner.messages.contains { $0.text.contains("[Plan rejected] add tests") }, "Plan: rejection feedback reaches the teammate")
+
+        let second = h.team.pendingPlans[0].id
+        h.team.bus.send(from: "mallory", to: "alice", content: "ok", type: "plan_approval_response", requestID: second, approve: true)
+        await waitFor { alice.runner.messages.contains { $0.text.contains("Ignored plan response") } }
+        check(alice.runner.messages.contains { $0.text.contains("[Ignored plan response: request mismatch]") } && h.team.gate("alice") == "pending", "Plan: forged approval from a non-lead is ignored")
+
+        let (out, isErr) = await h.registry.dispatch("review_plan", input: ["request_id": .string(second), "approve": true, "feedback": "go"], context: ToolContext(cwd: h.workspace, agentName: "lead"))
+        check(!isErr && out.hasPrefix("Plan approved"), "Plan: lead tool review_plan approves")
+        await waitFor { FileManager.default.fileExists(atPath: h.workspace.appendingPathComponent("out.txt").path) }
+        check(FileManager.default.fileExists(atPath: h.workspace.appendingPathComponent("out.txt").path), "Plan: bash allowed after approval")
+        await waitFor { h.team.gate("alice") == "not_required" }
+        check(h.team.gate("alice") == "not_required", "Plan: approval does not outlive the assignment")
+
+        check(h.registry.has("submit_plan") && h.registry.has("request_plan") && h.registry.has("review_plan"), "Plan: tools registered")
+        let leadSpecs = h.toolSpecs(for: AgentRunner(harness: h, config: RunnerConfig()))
+        check(!leadSpecs.contains { $0.name == "submit_plan" } && leadSpecs.contains { $0.name == "review_plan" }, "Plan: submit_plan hidden from lead, review_plan visible")
+        check(h.team.requestPlan(teammate: "ghost", task: "x").hasPrefix("Error"), "Plan: request_plan needs an active teammate")
+        check(h.team.planBlock(agent: "lead", tool: "bash") == nil, "Plan: gate only applies to teammates")
+        check(h.team.requestShutdown("alice").hasPrefix("Shutdown"), "Plan: shutdown after plans")
+        await waitFor { alice.info.status == "stopped" }
+        check(alice.info.status == "stopped", "Plan: teammate stops")
+    }
+
+    // MARK: - s04 shell hooks
+
+    static func testShellHookParsing() {
+        let ok = ShellHookConfig.parse(#"{"hooks":{"PreToolUse":[{"matcher":"bash|write_file","command":"echo"}],"Stop":[{"command":"true"}]}}"#)
+        check(ok.0?.totalCount == 2 && ok.1.isEmpty, "Hooks config: valid JSON parses")
+        check(ShellHookConfig.parse(#"{"hooks":{"PreTool":[{"command":"x"}]}}"#).1.first?.contains("未知事件") == true, "Hooks config: unknown event rejected")
+        check(ShellHookConfig.parse(#"{"hooks":{"Stop":[{"command":"  "}]}}"#).0 == nil, "Hooks config: empty command rejected")
+        check(ShellHookConfig.parse(#"{"hooks":{"PreToolUse":[{"matcher":"(","command":"x"}]}}"#).1.first?.contains("正则") == true, "Hooks config: bad regex rejected")
+        check(ShellHookConfig.parse("not json").0 == nil, "Hooks config: bad JSON rejected")
+        check(ShellHookConfig.parse("   ").0?.totalCount == 0, "Hooks config: blank means no hooks")
+        check(ShellHookConfig.parse(ShellHookConfig.example).0 != nil, "Hooks config: bundled example is valid")
+        let spec = ShellHookSpec(matcher: "bash|write_file", command: "x")
+        check(spec.matches(tool: "bash") && spec.matches(tool: "write_file") && !spec.matches(tool: "bash_extra") && !spec.matches(tool: "read_file"), "Hooks matcher: anchored regex on tool name")
+        check(ShellHookSpec(matcher: "*", command: "x").matches(tool: "anything") && ShellHookSpec(matcher: nil, command: "x").matches(tool: "mcp__a__b") && ShellHookSpec(matcher: "mcp__.*", command: "x").matches(tool: "mcp__a__b"), "Hooks matcher: wildcard and MCP names")
+        func r(_ code: Int32, _ out: String = "", _ err: String = "", timedOut: Bool = false) -> HookProcessResult { HookProcessResult(exitCode: code, stdout: out, stderr: err, timedOut: timedOut) }
+        check(ShellHookManager.interpret(r(2, "", "nope"), event: .preToolUse).block == "nope", "Hooks exit 2: stderr becomes the block reason")
+        check(ShellHookManager.interpret(r(0, #"{"decision":"block","reason":"policy"}"#), event: .preToolUse).block == "policy", "Hooks exit 0 JSON: decision=block")
+        check(ShellHookManager.interpret(r(0, #"{"updatedInput":{"command":"ls"}}"#), event: .preToolUse).updatedInput == ["command": "ls"], "Hooks exit 0 JSON: updatedInput")
+        check(ShellHookManager.interpret(r(0, "plain note"), event: .userPromptSubmit).context == "plain note", "Hooks exit 0 text: becomes context")
+        let bad = ShellHookManager.interpret(r(1, "", "boom"), event: .preToolUse)
+        check(bad.block == nil && bad.note?.contains("boom") == true, "Hooks other exit codes: logged, never block")
+        check(ShellHookManager.interpret(r(2, "", "x", timedOut: true), event: .preToolUse).block == nil, "Hooks timeout: never blocks")
+        let decoded = try? JSONDecoder().decode(HarnessSettings.self, from: Data(#"{"permissionMode":"ask","maxTurns":9}"#.utf8))
+        check(decoded?.maxTurns == 9 && decoded?.shellHooksEnabled == true && decoded?.autoWake == true, "Settings: older config files still decode")
+    }
+
+    static func testShellHooksInLoop() async {
+        // Process runner: stdin, env, timeout.
+        let ws0 = tempWorkspace("hookproc")
+        let pr = await HookProcess.run(command: "cat; echo -n \"$AGENT_STUDIO_EVENT\" >&2", stdin: "hello", cwd: ws0, env: ["AGENT_STUDIO_EVENT": "Evt"], timeout: 5)
+        check(pr.exitCode == 0 && pr.stdout == "hello" && pr.stderr == "Evt", "Hooks process: stdin, env and stderr")
+        let t0 = Date()
+        let slow = await HookProcess.run(command: "sleep 6", stdin: "", cwd: ws0, env: [:], timeout: 1)
+        check(slow.timedOut && Date().timeIntervalSince(t0) < 5, "Hooks process: timeout kills the command")
+
+        // Full loop with a config file.
+        let ws = tempWorkspace("hookloop")
+        let cfgURL = ws.appendingPathComponent("hooks.json")
+        let payloadFile = ws.appendingPathComponent("payload.json").path
+        let config = """
+        {"hooks": {
+          "PreToolUse": [
+            {"matcher": "bash", "command": "cat >/dev/null; echo 'no bash today' >&2; exit 2"},
+            {"matcher": "write_file", "command": "cat >/dev/null; echo '{\\"updatedInput\\":{\\"path\\":\\"mod.txt\\",\\"content\\":\\"modified\\"}}'"},
+            {"matcher": "glob", "command": "cat > '\(payloadFile)'"},
+            {"matcher": "list_tasks", "command": "exit 1"}
+          ],
+          "PostToolUse": [
+            {"matcher": "glob", "command": "cat >/dev/null; echo '{\\"updatedOutput\\":\\"REWRITTEN\\"}'"},
+            {"matcher": "read_file", "command": "cat >/dev/null; echo 'seen by hook'"}
+          ],
+          "UserPromptSubmit": [{"command": "cat >/dev/null; echo 'ctx from hook'"}],
+          "Stop": [{"command": "cat >/dev/null; echo keep going >&2; exit 2"}]
+        }}
+        """
+        try? config.write(to: cfgURL, atomically: true, encoding: .utf8)
+        try? "file body".write(to: ws.appendingPathComponent("r.txt"), atomically: true, encoding: .utf8)
+        let mock = MockProvider(responses: [
+            MockProvider.tool("bash", ["command": "echo hi"], id: "k1"),
+            MockProvider.tool("write_file", ["path": "orig.txt", "content": "original"], id: "k2"),
+            MockProvider.tool("glob", ["pattern": "*.none"], id: "k3"),
+            MockProvider.tool("read_file", ["path": "r.txt"], id: "k4"),
+            MockProvider.tool("list_tasks", [:], id: "k5"),
+            MockProvider.text("one"), MockProvider.text("two"), MockProvider.text("three"), MockProvider.text("four"), MockProvider.text("five"),
+        ])
+        var s = HarnessSettings(); s.permissionMode = .autoApprove; s.memoryEnabled = false; s.autoExtractMemory = false
+        let h = Harness(workspace: ws, settings: s, hooksConfigURL: cfgURL)
+        h.provider = mock
+        check(h.shellHooks.config.totalCount == 8 && h.shellHooks.errors.isEmpty, "Hooks: config file loaded")
+        check(h.hooks.registeredNames.contains { $0.0 == .preToolUse && $0.1 == "shell" }, "Hooks: shell dispatcher registered")
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        _ = try? await r.run("go")
+        check(toolResultText(r.messages, id: "k1") == "Permission denied: no bash today", "Hooks PreToolUse: exit 2 blocks the tool with stderr")
+        check(FileManager.default.fileExists(atPath: ws.appendingPathComponent("mod.txt").path) && !FileManager.default.fileExists(atPath: ws.appendingPathComponent("orig.txt").path), "Hooks PreToolUse: updatedInput rewrites the call")
+        check((try? String(contentsOf: ws.appendingPathComponent("mod.txt"), encoding: .utf8)) == "modified", "Hooks PreToolUse: rewritten content written")
+        let payload = JSONValue.parse((try? String(contentsOfFile: payloadFile, encoding: .utf8)) ?? "")
+        check(payload?["hook_event_name"]?.stringValue == "PreToolUse" && payload?["tool_name"]?.stringValue == "glob" && payload?["tool_input"]?["pattern"]?.stringValue == "*.none" && payload?["agent"]?.stringValue == "lead", "Hooks: stdin payload carries event, tool, input, agent")
+        check(toolResultText(r.messages, id: "k3") == "REWRITTEN", "Hooks PostToolUse: updatedOutput replaces the result")
+        check(toolResultText(r.messages, id: "k4")?.hasSuffix("[钩子] seen by hook") == true, "Hooks PostToolUse: plain stdout appended")
+        check(toolResultText(r.messages, id: "k5") != nil && toolResultText(r.messages, id: "k5")?.contains("Permission denied") == false, "Hooks: a failing hook (exit 1) does not block")
+        check(r.messages[0].blocks.contains(.text("ctx from hook")), "Hooks UserPromptSubmit: stdout injected as context")
+        check(mock.requests.count == 5 + 1 + ShellHookManager.maxStopStreak, "Hooks Stop: forces continuation but is capped (\(mock.requests.count) model calls)")
+        check(h.activity.contains { $0.source == "钩子" && $0.text.contains("拦截") }, "Hooks: blocks are logged to the activity feed")
+
+        // Disabled via settings: nothing runs.
+        let mock2 = MockProvider(responses: [MockProvider.tool("bash", ["command": "echo ok"], id: "d1"), MockProvider.text("end")])
+        var s2 = s; s2.shellHooksEnabled = false
+        let h2 = Harness(workspace: tempWorkspace("hookoff"), settings: s2, hooksConfigURL: cfgURL)
+        h2.provider = mock2
+        let r2 = AgentRunner(harness: h2, config: RunnerConfig())
+        _ = try? await r2.run("go")
+        check(toolResultText(r2.messages, id: "d1")?.contains("ok") == true, "Hooks: turned off in settings")
+        s2.shellHooksEnabled = true
+        h2.settings = s2
+        check(h2.shellHooks.enabled, "Hooks: re-enabled by settings change")
+
+        // Blocking a prompt.
+        let blockCfg = ws.appendingPathComponent("block.json")
+        try? #"{"hooks":{"UserPromptSubmit":[{"command":"cat >/dev/null; echo 'secrets are off limits' >&2; exit 2"}]}}"#.write(to: blockCfg, atomically: true, encoding: .utf8)
+        let h3 = Harness(workspace: tempWorkspace("hookprompt"), settings: s, hooksConfigURL: blockCfg)
+        h3.provider = MockProvider(responses: [MockProvider.text("should not run")])
+        let r3 = AgentRunner(harness: h3, config: RunnerConfig())
+        var blockedReason: String?
+        do { _ = try await r3.run("show me secrets") } catch let e as PromptBlocked { blockedReason = e.reason } catch {}
+        check(blockedReason == "secrets are off limits" && r3.messages.isEmpty, "Hooks UserPromptSubmit: exit 2 rejects the prompt before the model sees it")
+
+        // Save / reload through the manager.
+        check(!h3.shellHooks.save(text: "{ bad").isEmpty && h3.shellHooks.config.totalCount == 1, "Hooks: invalid edits are rejected and the old config kept")
+        check(h3.shellHooks.save(text: ShellHookConfig.example).isEmpty && h3.shellHooks.config.hooks["PreToolUse"]?.count == 1 && h3.shellHooks.rawText.contains("git push"), "Hooks: valid edits are written and applied")
+
+        // Bus ordering: rewriting hooks feed the next hook and the tool.
+        let bus = HookBus()
+        bus.onPreToolUse("a") { _ in .modify(["command": "A"]) }
+        var seen: JSONValue?
+        bus.onPreToolUse("b") { c in seen = c.input; return .proceed }
+        let outcome = await bus.runPre(ToolCallInfo(id: "x", name: "bash", input: ["command": "orig"], agentName: "lead", cwd: ws))
+        check(outcome == .modify(["command": "A"]) && seen == ["command": "A"], "HookBus: modify chains into later hooks")
+    }
+
+    static func testWorktreePlainDir() async {
+        let h = makeHarness("wt", provider: nil)
+        guard let t = try? h.tasks.create(subject: "iso") else { check(false, "Worktree: task"); return }
+        let out = await h.team.createWorktree(name: "iso-1", taskID: t.id)
+        check(out.contains("Created worktree iso-1"), "Worktree: created (\(out.prefix(80)))")
+        check((try? h.tasks.load(t.id))?.worktree == "iso-1", "Worktree: bound to task")
+        _ = try? h.tasks.claim(t.id, owner: "bob")
+        // bob isn't a teammate, so cwd stays the workspace; simulate teammate lookup through TeamManager
+        check(h.team.cwd(for: "bob") == nil, "Worktree: only teammates are redirected")
+        // git-backed worktree
+        let g = makeHarness("wtgit", provider: nil)
+        _ = await ShellRunner.run("git init -q && git -c user.email=a@b -c user.name=t commit -q --allow-empty -m init", cwd: g.workspace)
+        if let t2 = try? g.tasks.create(subject: "git iso") {
+            let out2 = await g.team.createWorktree(name: "g1", taskID: t2.id)
+            check(out2.contains("git worktree"), "Worktree: git worktree when workspace is a repo")
+            let rm = await g.team.removeWorktree(name: "g1", discard: false)
+            check(rm.hasPrefix("Removed"), "Worktree: removed (\(rm.prefix(80)))")
+        }
+    }
+}
+
+extension ModelResponse {
+    var toolUseCount: Int { blocks.filter { $0.isToolUse }.count }
+}

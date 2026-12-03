@@ -1,0 +1,246 @@
+import Foundation
+
+extension Harness {
+    func registerBuiltinTools() {
+        let r = registry
+
+        // s01/s02 core tools
+        r.register("bash", "Run a shell command (zsh). Set run_in_background=true for slow commands; the result is delivered later.",
+                   schema: Schema.object(["command": Schema.string(), "run_in_background": Schema.boolean("Run without waiting"),
+                                          "timeout": Schema.integer("Seconds, default 120")], required: ["command"]),
+                   category: .core, mutating: true) { [weak self] input, ctx in
+            guard let self else { return "Error: harness gone" }
+            guard let cmd = input["command"]?.stringValue, !cmd.isEmpty else { return "Error: command is required" }
+            if input["run_in_background"]?.boolValue == true {
+                let id = self.background.start(command: cmd, cwd: ctx.cwd, agentName: self.rootAgent(ctx.agentName))
+                return "Started background job \(id). Its result will be delivered automatically; use check_background to poll."
+            }
+            let timeout = TimeInterval(min(max(input["timeout"]?.intValue ?? 120, 1), 1800))
+            return ShellRunner.format(await ShellRunner.run(cmd, cwd: ctx.cwd, timeout: timeout), timeout: timeout)
+        }
+
+        r.register("read_file", "Read file contents (optionally a line window).",
+                   schema: Schema.object(["path": Schema.string(), "limit": Schema.integer("Max lines"), "offset": Schema.integer("1-based start line")], required: ["path"])) { input, ctx in
+            guard let p = input["path"]?.stringValue else { return "Error: path is required" }
+            let url = PathTools.resolve(p, cwd: ctx.cwd)
+            guard let data = FileManager.default.contents(atPath: url.path) else { return "Error: cannot read \(p)" }
+            let text = String(decoding: data, as: UTF8.self)
+            var lines = text.components(separatedBy: "\n")
+            let offset = max((input["offset"]?.intValue ?? 1) - 1, 0)
+            if offset > 0 { lines = Array(lines.dropFirst(offset)) }
+            if let limit = input["limit"]?.intValue, limit > 0, limit < lines.count {
+                let more = lines.count - limit
+                lines = Array(lines.prefix(limit)) + ["... (\(more) more lines)"]
+            }
+            let out = lines.joined(separator: "\n")
+            return out.count > 100_000 ? String(out.prefix(100_000)) + "\n…(truncated)" : out
+        }
+
+        r.register("write_file", "Write content to a file (creates parent directories).",
+                   schema: Schema.object(["path": Schema.string(), "content": Schema.string()], required: ["path", "content"]),
+                   mutating: true) { input, ctx in
+            guard let p = input["path"]?.stringValue, let content = input["content"]?.stringValue else { return "Error: path and content are required" }
+            let url = PathTools.resolve(p, cwd: ctx.cwd)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            return "Wrote \(content.utf8.count) bytes to \(p)"
+        }
+
+        r.register("edit_file", "Replace exact text in a file once.",
+                   schema: Schema.object(["path": Schema.string(), "old_text": Schema.string(), "new_text": Schema.string()], required: ["path", "old_text", "new_text"]),
+                   mutating: true) { input, ctx in
+            guard let p = input["path"]?.stringValue, let old = input["old_text"]?.stringValue, let new = input["new_text"]?.stringValue else {
+                return "Error: path, old_text and new_text are required"
+            }
+            let url = PathTools.resolve(p, cwd: ctx.cwd)
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "Error: cannot read \(p)" }
+            guard let range = text.range(of: old) else { return "Error: text not found in \(p)" }
+            try text.replacingCharacters(in: range, with: new).write(to: url, atomically: true, encoding: .utf8)
+            return "Edited \(p)"
+        }
+
+        r.register("glob", "Find files matching a glob pattern; ** matches recursively.",
+                   schema: Schema.object(["pattern": Schema.string()], required: ["pattern"])) { input, ctx in
+            guard let pattern = input["pattern"]?.stringValue else { return "Error: pattern is required" }
+            let matches = PathTools.glob(pattern, root: ctx.cwd)
+            if matches.isEmpty { return "(no matches)" }
+            var shown = Array(matches.prefix(200))
+            if matches.count > 200 { shown.append("... (more matches omitted; narrow the pattern)") }
+            return shown.joined(separator: "\n")
+        }
+
+        // s05 planning
+        let todoItem = Schema.object(["content": Schema.string(), "status": Schema.enumString(["pending", "in_progress", "completed"])], required: ["content", "status"])
+        r.register("todo_write", "Replace the session todo list. Keep exactly one item in_progress while working.",
+                   schema: Schema.object(["todos": Schema.array(of: todoItem)], required: ["todos"]), category: .planning) { [weak self] input, ctx in
+            guard let runner = self?.runner(for: ctx) else { return "Error: no session" }
+            return try runner.todo.update(input["todos"] ?? .array([]))
+        }
+
+        // s06 subagent
+        r.register("task", "Run a subagent with fresh conversation context and return its final text.",
+                   schema: Schema.object(["prompt": Schema.string("Full instructions for the subagent"), "description": Schema.string("Short label")], required: ["prompt"]),
+                   category: .agents) { [weak self] input, ctx in
+            guard let self else { return "Error: harness gone" }
+            guard let prompt = input["prompt"]?.stringValue, !prompt.isEmpty else { return "Error: prompt is required" }
+            return try await self.runSubagent(prompt: prompt, parent: ctx)
+        }
+
+        // s07 skills
+        r.register("load_skill", "Load the full instructions of a skill by name.",
+                   schema: Schema.object(["name": Schema.string()], required: ["name"]), category: .skills) { [weak self] input, _ in
+            guard let self else { return "Error" }
+            self.skills.scan()
+            return self.skills.load(input["name"]?.stringValue ?? "")
+        }
+
+        // s08 compaction
+        r.register("compact", "Summarize the conversation so far to free context. Use when the history is long.",
+                   schema: Schema.object([:]), category: .core) { [weak self] _, ctx in
+            guard let runner = self?.runner(for: ctx) else { return "Error: no session" }
+            runner.compactRequested = true
+            return "Compaction scheduled after this tool batch."
+        }
+
+        // s09 memory (explicit save; selection/extraction are automatic)
+        r.register("save_memory", "Save a durable memory for future sessions (user preference, feedback, project fact, or reference).",
+                   schema: Schema.object(["name": Schema.string(), "type": Schema.enumString(MemoryStore.types), "description": Schema.string("One line"),
+                                          "body": Schema.string()], required: ["name", "type", "description", "body"]),
+                   category: .memory, mutating: true) { [weak self] input, _ in
+            guard let self else { return "Error" }
+            let url = try self.memory.write(name: input["name"]?.stringValue ?? "", type: input["type"]?.stringValue ?? "",
+                                            description: input["description"]?.stringValue ?? "", body: input["body"]?.stringValue ?? "")
+            return "Saved memory \(url.lastPathComponent)"
+        }
+
+        // s10 task graph
+        r.register("create_task", "Create a task and return its runtime-generated ID.",
+                   schema: Schema.object(["subject": Schema.string(), "description": Schema.string()], required: ["subject"]),
+                   category: .tasks, mutating: true) { [weak self] input, _ in
+            guard let self else { return "Error" }
+            let t = try self.tasks.create(subject: input["subject"]?.stringValue ?? "", description: input["description"]?.stringValue ?? "")
+            return "Created \(t.id) (\(t.subject))"
+        }
+        r.register("update_task", "Add dependencies using IDs returned by create_task.",
+                   schema: Schema.object(["task_id": Schema.string(), "addBlockedBy": Schema.array(of: Schema.string())], required: ["task_id", "addBlockedBy"]),
+                   category: .tasks, mutating: true) { [weak self] input, _ in
+            guard let self else { return "Error" }
+            let deps = (input["addBlockedBy"]?.arrayValue ?? []).compactMap { $0.stringValue }
+            return self.tasks.render(try self.tasks.addDependencies(input["task_id"]?.stringValue ?? "", deps))
+        }
+        r.register("list_tasks", "List tasks with status, owner, and dependencies.", schema: Schema.object([:]), category: .tasks) { [weak self] _, _ in
+            self?.tasks.renderAll() ?? ""
+        }
+        r.register("get_task", "Get a task by ID.", schema: Schema.object(["task_id": Schema.string()], required: ["task_id"]), category: .tasks) { [weak self] input, _ in
+            try self?.tasks.detail(input["task_id"]?.stringValue ?? "") ?? ""
+        }
+        r.register("claim_task", "Claim a pending task whose dependencies are complete.",
+                   schema: Schema.object(["task_id": Schema.string()], required: ["task_id"]), category: .tasks, mutating: true) { [weak self] input, ctx in
+            guard let self else { return "Error" }
+            return try self.tasks.claim(input["task_id"]?.stringValue ?? "", owner: self.rootAgent(ctx.agentName))
+        }
+        r.register("complete_task", "Complete the task claimed by this agent.",
+                   schema: Schema.object(["task_id": Schema.string()], required: ["task_id"]), category: .tasks, mutating: true) { [weak self] input, ctx in
+            guard let self else { return "Error" }
+            return try self.tasks.complete(input["task_id"]?.stringValue ?? "", owner: self.rootAgent(ctx.agentName))
+        }
+
+        // s11 background
+        r.register("check_background", "Show background jobs, or one job's output by id.",
+                   schema: Schema.object(["id": Schema.string()]), category: .background) { [weak self] input, _ in
+            self?.background.describe(input["id"]?.stringValue) ?? ""
+        }
+
+        // s12 cron
+        r.register("schedule_cron", "Schedule a prompt with a 5-field cron expression (minute hour day month weekday, local time).",
+                   schema: Schema.object(["cron": Schema.string(), "prompt": Schema.string(), "recurring": Schema.boolean("Default true"),
+                                          "durable": Schema.boolean("Persist across restarts, default true")], required: ["cron", "prompt"]),
+                   category: .schedule, mutating: true) { [weak self] input, _ in
+            guard let self else { return "Error" }
+            let j = try self.cron.schedule(cron: input["cron"]?.stringValue ?? "", prompt: input["prompt"]?.stringValue ?? "",
+                                           recurring: input["recurring"]?.boolValue ?? true, durable: input["durable"]?.boolValue ?? true)
+            return "Scheduled \(j.id): [\(j.cron)] \(j.prompt.prefix(60))"
+        }
+        r.register("list_crons", "List scheduled cron jobs.", schema: Schema.object([:]), category: .schedule) { [weak self] _, _ in
+            self?.cron.render() ?? ""
+        }
+        r.register("cancel_cron", "Cancel a cron job by ID.", schema: Schema.object(["id": Schema.string()], required: ["id"]),
+                   category: .schedule, mutating: true) { [weak self] input, _ in
+            self?.cron.cancel(input["id"]?.stringValue ?? "") ?? ""
+        }
+
+        // s13 teams
+        r.register("spawn_teammate", "Create a persistent teammate that works through ready tasks and reports back.",
+                   schema: Schema.object(["name": Schema.string(), "role": Schema.string(), "prompt": Schema.string("First instructions"),
+                                          "require_plan": Schema.boolean("Teammate must submit a plan and get approval before changing files or running commands")], required: ["name", "role", "prompt"]),
+                   category: .team, mutating: true) { [weak self] input, _ in
+            guard let self else { return "Error" }
+            return self.team.spawn(name: input["name"]?.stringValue ?? "", role: input["role"]?.stringValue ?? "", prompt: input["prompt"]?.stringValue ?? "",
+                                   requirePlan: input["require_plan"]?.boolValue ?? false)
+        }
+        r.register("request_plan", "Ask a teammate to submit a plan for a task and wait for your approval before changing anything.",
+                   schema: Schema.object(["teammate": Schema.string(), "task": Schema.string("What to plan")], required: ["teammate", "task"]),
+                   category: .team, mutating: true) { [weak self] input, _ in
+            self?.team.requestPlan(teammate: input["teammate"]?.stringValue ?? "", task: input["task"]?.stringValue ?? "") ?? ""
+        }
+        r.register("review_plan", "Approve or reject a plan submitted by a teammate (see request_id in <team-events>).",
+                   schema: Schema.object(["request_id": Schema.string(), "approve": Schema.boolean(), "feedback": Schema.string("Optional note for the teammate")], required: ["request_id", "approve"]),
+                   category: .team, mutating: true) { [weak self] input, _ in
+            self?.team.reviewPlan(id: input["request_id"]?.stringValue ?? "", approve: input["approve"]?.boolValue ?? false, feedback: input["feedback"]?.stringValue ?? "") ?? ""
+        }
+        r.register("submit_plan", "Teammates only: submit your plan to the lead for approval, then stop and wait.",
+                   schema: Schema.object(["plan": Schema.string("The plan: steps, files you will touch, risks")], required: ["plan"]),
+                   category: .team) { [weak self] input, ctx in
+            self?.team.submitPlan(from: ctx.agentName, plan: input["plan"]?.stringValue ?? "") ?? ""
+        }
+        r.register("list_teammates", "List teammates and their status.", schema: Schema.object([:]), category: .team) { [weak self] _, _ in
+            self?.team.render() ?? ""
+        }
+        r.register("send_message", "Send a message to a teammate (or to 'lead').",
+                   schema: Schema.object(["to": Schema.string(), "content": Schema.string()], required: ["to", "content"]), category: .team) { [weak self] input, ctx in
+            guard let self else { return "Error" }
+            let to = input["to"]?.stringValue ?? ""
+            guard to == "lead" || self.team.teammates[to] != nil else { return "Error: unknown recipient \(to)" }
+            self.team.bus.send(from: self.rootAgent(ctx.agentName), to: to, content: input["content"]?.stringValue ?? "")
+            return "Sent to \(to)"
+        }
+        r.register("request_shutdown", "Ask a teammate to stop.", schema: Schema.object(["teammate": Schema.string()], required: ["teammate"]),
+                   category: .team, mutating: true) { [weak self] input, _ in
+            self?.team.requestShutdown(input["teammate"]?.stringValue ?? "") ?? ""
+        }
+        r.register("create_worktree", "Create an isolated working directory (git worktree when possible) bound to a pending task.",
+                   schema: Schema.object(["name": Schema.string(), "task_id": Schema.string()], required: ["name", "task_id"]),
+                   category: .team, mutating: true) { [weak self] input, _ in
+            guard let self else { return "Error" }
+            return await self.team.createWorktree(name: input["name"]?.stringValue ?? "", taskID: input["task_id"]?.stringValue ?? "")
+        }
+        r.register("remove_worktree", "Remove a task worktree.",
+                   schema: Schema.object(["name": Schema.string(), "discard_changes": Schema.boolean()], required: ["name"]),
+                   category: .team, mutating: true) { [weak self] input, _ in
+            guard let self else { return "Error" }
+            return await self.team.removeWorktree(name: input["name"]?.stringValue ?? "", discard: input["discard_changes"]?.boolValue ?? false)
+        }
+
+        // s14 MCP
+        r.register("connect_mcp", "Connect a configured MCP server; its tools join the tool pool as mcp__<server>__<tool>.",
+                   schema: Schema.object(["name": Schema.string()], required: ["name"]), category: .mcp, mutating: true) { [weak self] input, _ in
+            guard let self else { return "Error" }
+            return await self.mcp.connect(input["name"]?.stringValue ?? "")
+        }
+
+        // s16 workflows
+        r.register("Workflow", "Run a saved workflow by name. Pass input in args. Use resume_from_run_id to resume a failed run.",
+                   schema: Schema.object(["name": Schema.string(), "args": Schema.object([:]), "resume_from_run_id": Schema.string()], required: ["name"]),
+                   category: .workflow, mutating: true) { [weak self] input, _ in
+            guard let self else { return "Error" }
+            return try await self.workflows.run(name: input["name"]?.stringValue ?? "", args: input["args"] ?? .object([:]),
+                                                resumeFrom: input["resume_from_run_id"]?.stringValue)
+        }
+    }
+
+    /// Runner lookup for session-scoped tools (todo, compact).
+    func runner(for ctx: ToolContext) -> AgentRunner? {
+        guard let id = ctx.sessionID else { return nil }
+        return runners.first { $0.value?.id == id }?.value
+    }
+}

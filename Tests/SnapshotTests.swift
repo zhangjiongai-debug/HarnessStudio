@@ -1,0 +1,111 @@
+import AppKit
+import SwiftUI
+
+// Offscreen UI snapshots driven by a scripted mock model (development check only).
+
+@MainActor
+func writePNG(_ rep: NSBitmapImageRep, to path: String) {
+    guard let png = rep.representation(using: .png, properties: [:]) else { print("png failed"); return }
+    try? png.write(to: URL(fileURLWithPath: path))
+    print("wrote \(path) \(rep.pixelsWide)x\(rep.pixelsHigh)")
+}
+
+@MainActor
+func snapshot<V: View>(_ view: V, size: CGSize, path: String) {
+    let hosting = NSHostingView(rootView: view)
+    hosting.frame = NSRect(x: 0, y: 0, width: size.width, height: size.height)
+    let window = NSWindow(contentRect: hosting.frame, styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+    window.contentView = hosting
+    window.setFrameOrigin(NSPoint(x: -20000, y: -20000))
+    window.orderFront(nil)
+    for _ in 0..<4 {
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    }
+    // Prefer a compositor capture of our own window (no Screen Recording permission needed for own windows).
+    typealias CaptureFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+    if let h = dlopen(nil, RTLD_NOW), let sym = dlsym(h, "CGWindowListCreateImage") {
+        let fn = unsafeBitCast(sym, to: CaptureFn.self)
+        // .optionIncludingWindow = 1<<3, .boundsIgnoreFraming = 1<<0, .bestResolution = 1<<3
+        if let img = fn(.null, 1 << 3, UInt32(window.windowNumber), (1 << 0) | (1 << 3))?.takeRetainedValue(), img.width > 10 {
+            writePNG(NSBitmapImageRep(cgImage: img), to: path)
+            window.orderOut(nil)
+            return
+        }
+    }
+    guard let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) else { print("no rep"); return }
+    hosting.cacheDisplay(in: hosting.bounds, to: rep)
+    writePNG(rep, to: path)
+}
+
+@main
+struct SnapshotTests {
+    @MainActor
+    static func main() async {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        app.finishLaunching()
+
+        let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("agent-studio-snap-\(UUID().uuidString.prefix(6))")
+        let support = root.appendingPathComponent("support")
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        var cfg = AppConfig()
+        cfg.profiles = [ProviderProfile.presets[0], ProviderProfile.presets[6]]
+        cfg.selectedProfileID = cfg.profiles[0].id
+        cfg.workspacePath = root.appendingPathComponent("workspace").path
+        cfg.settings.permissionMode = .autoApprove
+        cfg.settings.autoExtractMemory = false
+        try? JSONEncoder().encode(cfg).write(to: support.appendingPathComponent("config.json"))
+
+        let model = AppModel(supportDir: support)
+        let ws = model.harness.workspace
+        try? FileManager.default.createDirectory(at: ws.appendingPathComponent("skills/pdf"), withIntermediateDirectories: true)
+        try? "---\nname: pdf\ndescription: 处理 PDF：提取文字、合并\n---\n# PDF".write(to: ws.appendingPathComponent("skills/pdf/SKILL.md"), atomically: true, encoding: .utf8)
+        model.harness.skills.scan()
+        _ = try? model.harness.memory.write(name: "回复语言", type: "user", description: "用户希望用简体中文回复", body: "所有回复使用简体中文。")
+
+        let mock = MockProvider(responses: [
+            MockProvider.text("[0]"),  // memory selection call
+            MockProvider.tool("todo_write", ["todos": [["content": "查看项目结构", "status": "completed"], ["content": "拆分任务", "status": "in_progress"], ["content": "实现并测试", "status": "pending"]]], id: "t1", text: "先列个计划。"),
+            MockProvider.tool("bash", ["command": "ls -la"], id: "b1"),
+            MockProvider.tool("create_task", ["subject": "设计数据模型"], id: "c1"),
+            MockProvider.tool("create_task", ["subject": "实现 API"], id: "c2"),
+            MockProvider.text("计划已建立：\n\n1. **设计数据模型**\n2. 实现 `API`\n\n```swift\nlet x = 1\n```\n完成后我会运行测试。"),
+        ])
+        model.providerOverride = mock
+        model.applyProvider()
+        let session = model.selectedSession!
+        session.send("帮我规划一个小项目")
+        for _ in 0..<100 { if !session.isRunning { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
+        let tasks = model.harness.tasks.list()
+        if tasks.count == 2 { _ = try? model.harness.tasks.addDependencies(tasks[1].id, [tasks[0].id]) }
+
+        let size = CGSize(width: 1440, height: 900)
+        model.inspectorTab = .plan
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/agent-studio-main.png")
+        model.inspectorTab = .tasks
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/agent-studio-tasks.png")
+        model.inspectorTab = .memory
+        snapshot(ContentView().environmentObject(model).environment(\.colorScheme, .dark), size: size, path: "/tmp/agent-studio-memory-dark.png")
+        snapshot(SettingsView().environmentObject(model).frame(width: 760, height: 560), size: CGSize(width: 760, height: 560), path: "/tmp/agent-studio-settings.png")
+        // Teammate plan approval + hooks settings.
+        mock.handler = { req in
+            guard req.system.contains("teammate 'alice'") else { return MockProvider.text("ok") }
+            if req.messages.last?.isToolResultMessage == true { return MockProvider.text("计划已提交，等待审批。") }
+            return MockProvider.tool("submit_plan", ["plan": "1. 新建 api/ 目录并搭好路由\n2. 实现 /tasks 的增删改查\n3. 写 3 个单元测试并运行\n风险：会改动 package.json"], id: "sp1")
+        }
+        model.harness.team.pollInterval = 0.1
+        _ = model.harness.team.spawn(name: "alice", role: "后端开发", prompt: "实现 API", requirePlan: true)
+        for _ in 0..<100 { if model.harness.team.gate("alice") == "pending" { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
+        model.inspectorTab = .team
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/agent-studio-team.png")
+        _ = model.harness.shellHooks.save(text: ShellHookConfig.example)
+        snapshot(HooksSettingsView().environmentObject(model).frame(width: 760, height: 620), size: CGSize(width: 760, height: 620), path: "/tmp/agent-studio-hooks.png")
+        _ = model.harness.team.requestShutdown("alice")
+        for _ in 0..<60 { if model.harness.team.teammates["alice"]?.info.status == "stopped" { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
+        print("messages: \(session.record.messages.count), todos: \(session.record.todos.count), tasks: \(model.harness.tasks.list().count)")
+        model.harness.shutdown()
+        try? FileManager.default.removeItem(at: root)
+        exit(0)
+    }
+}

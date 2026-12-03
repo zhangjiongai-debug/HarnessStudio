@@ -1,0 +1,340 @@
+import AppKit
+import SwiftUI
+
+struct SettingsView: View {
+    var body: some View {
+        TabView {
+            ModelSettingsView().tabItem { Label("模型", systemImage: "cpu") }
+            GeneralSettingsView().tabItem { Label("通用", systemImage: "gearshape") }
+            HooksSettingsView().tabItem { Label("钩子", systemImage: "link") }
+        }
+        .padding(16)
+    }
+}
+
+struct ModelSettingsView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var selection: UUID?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                List(selection: $selection) {
+                    ForEach(model.config.profiles) { p in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                Text(p.name)
+                                Text(p.kind == .anthropic ? "Anthropic" : "OpenAI 兼容").font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if p.id == model.config.selectedProfileID { Image(systemName: "checkmark").foregroundStyle(.tint) }
+                        }.tag(p.id)
+                    }
+                }
+                HStack {
+                    Menu {
+                        ForEach(ProviderProfile.presets, id: \.name) { preset in
+                            Button(preset.name) { add(preset) }
+                        }
+                        Divider()
+                        Button("自定义 OpenAI 兼容") { add(ProviderProfile(name: "自定义", kind: .openAICompatible, baseURL: "https://", model: "")) }
+                        Button("自定义 Anthropic") { add(ProviderProfile(name: "自定义 Claude", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "")) }
+                    } label: { Image(systemName: "plus") }
+                    .menuStyle(.borderlessButton).frame(width: 30)
+                    Button {
+                        guard let id = selection else { return }
+                        KeychainStore.delete(account: id.uuidString)
+                        model.config.profiles.removeAll { $0.id == id }
+                        if model.config.selectedProfileID == id { model.config.selectedProfileID = model.config.profiles.first?.id }
+                        model.saveConfig(); model.applyProvider()
+                        selection = model.config.profiles.first?.id
+                    } label: { Image(systemName: "minus") }
+                    .buttonStyle(.borderless)
+                    .disabled(selection == nil)
+                    Spacer()
+                }
+                .padding(6)
+            }
+            .frame(width: 220)
+            Divider()
+            if let id = selection, let idx = model.config.profiles.firstIndex(where: { $0.id == id }) {
+                ProfileEditor(profile: model.config.profiles[idx]) { updated in
+                    model.config.profiles[idx] = updated
+                    model.saveConfig()
+                    model.applyProvider()
+                }
+                .id(id)
+            } else {
+                Text("选择左侧的模型配置，或点 + 从预设添加").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .onAppear { selection = selection ?? model.config.selectedProfileID }
+    }
+
+    private func add(_ preset: ProviderProfile) {
+        var p = preset
+        p.id = UUID()
+        model.config.profiles.append(p)
+        model.saveConfig()
+        selection = p.id
+    }
+}
+
+struct ProfileEditor: View {
+    @EnvironmentObject var model: AppModel
+    @State var profile: ProviderProfile
+    var onSave: (ProviderProfile) -> Void
+    @State private var apiKey = ""
+    @State private var keySaved = false
+    @State private var testing = false
+    @State private var testResult = ""
+    @State private var useTemperature = false
+    @State private var temperature = 0.7
+    @State private var headersText = ""
+    @State private var fetchingModels = false
+    @State private var modelListMessage = ""
+
+    private var modelOptions: [CatalogModel] { ModelCatalog.displayedModels(for: profile) }
+
+    private var modelListHint: String {
+        let n = modelOptions.count
+        if let at = profile.cachedModelsAt, profile.cachedModels?.isEmpty == false {
+            let f = DateFormatter(); f.locale = Locale(identifier: "zh_CN"); f.dateFormat = "M月d日 HH:mm"
+            return "已缓存 \(n) 个模型（\(f.string(from: at)) 获取）。可从右侧列表选择，也可直接输入；保存时会去掉首尾空格。"
+        }
+        if n > 0 {
+            return "已预填 \(n) 个常用模型。点「获取模型列表」可拉取账号下的完整列表。也可直接输入；保存时会去掉首尾空格。"
+        }
+        return "点「获取模型列表」拉取该接口上的模型，或直接输入模型名。保存时会去掉首尾空格。"
+    }
+
+    var body: some View {
+        Form {
+            TextField("名称", text: $profile.name)
+            Picker("接口类型", selection: $profile.kind) {
+                ForEach(ProviderKind.allCases) { Text($0.displayName).tag($0) }
+            }
+            TextField("Base URL", text: $profile.baseURL).font(.callout.monospaced())
+            Text("请求地址：\(profile.endpointURL?.absoluteString ?? "无效")").font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                TextField("模型名", text: $profile.model)
+                    .font(.callout.monospaced())
+                    .help("可从列表选择，也可直接输入。保存时会去掉首尾空格。")
+                    .onSubmit { profile.model = profile.model.trimmingCharacters(in: .whitespacesAndNewlines) }
+                Menu {
+                    if modelOptions.isEmpty {
+                        Text("暂无列表。可手动输入，或点击「获取模型列表」。")
+                    }
+                    ForEach(modelOptions) { m in
+                        Button(m.label) { profile.model = m.id }
+                    }
+                } label: {
+                    Image(systemName: "chevron.up.chevron.down")
+                }
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(modelOptions.isEmpty)
+                .help("从列表中选择")
+                Button(fetchingModels ? "获取中…" : "获取模型列表") { fetchModels() }
+                    .disabled(fetchingModels)
+            }
+            if !modelListMessage.isEmpty {
+                Text(modelListMessage)
+                    .font(.caption)
+                    .textSelection(.enabled)
+                    .foregroundStyle(modelListMessage.hasPrefix("✓") ? .green : .red)
+            } else {
+                Text(modelListHint).font(.caption).foregroundStyle(.secondary)
+            }
+            HStack {
+                SecureField("API 密钥（存入钥匙串）", text: $apiKey)
+                Button(keySaved ? "已保存" : "保存密钥") {
+                    KeychainStore.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), account: profile.id.uuidString)
+                    keySaved = true
+                    model.applyProvider()
+                }
+            }
+            Toggle("流式输出（SSE）", isOn: $profile.stream)
+            if profile.kind == .openAICompatible {
+                Toggle("使用 max_completion_tokens（新版 OpenAI 模型）", isOn: $profile.useMaxCompletionTokens)
+            }
+            HStack {
+                Toggle("指定温度", isOn: $useTemperature)
+                if useTemperature { Slider(value: $temperature, in: 0...2, step: 0.1); Text(String(format: "%.1f", temperature)).frame(width: 30) }
+            }
+            VStack(alignment: .leading) {
+                Text("额外请求头（每行 Header: 值）").font(.caption)
+                TextEditor(text: $headersText).font(.caption.monospaced()).frame(height: 44)
+            }
+            HStack {
+                Button("保存配置") { onSave(collect()) }.keyboardShortcut("s", modifiers: .command)
+                Button("设为当前模型") { onSave(collect()); model.selectProfile(profile.id) }
+                Button(testing ? "测试中…" : "测试连接") { test() }.disabled(testing)
+            }
+            if !testResult.isEmpty {
+                Text(testResult).font(.caption).textSelection(.enabled).foregroundStyle(testResult.hasPrefix("✓") ? .green : .red)
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            apiKey = KeychainStore.load(account: profile.id.uuidString) ?? ""
+            keySaved = !apiKey.isEmpty
+            useTemperature = profile.temperature != nil
+            temperature = profile.temperature ?? 0.7
+            headersText = profile.extraHeaders.map { "\($0.key): \($0.value)" }.sorted().joined(separator: "\n")
+        }
+        .onChange(of: apiKey) { keySaved = false }
+    }
+
+    private func collect() -> ProviderProfile {
+        var p = profile
+        p.temperature = useTemperature ? temperature : nil
+        var h: [String: String] = [:]
+        for line in headersText.components(separatedBy: "\n") {
+            let parts = line.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2, !parts[0].isEmpty { h[parts[0]] = parts[1] }
+        }
+        p.extraHeaders = h
+        return p.normalized()
+    }
+
+    private func test() {
+        testing = true
+        testResult = ""
+        let p = collect()
+        let provider = HTTPModelProvider(profile: p, apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+        Task {
+            do {
+                let tool = ToolSpec(name: "ping", description: "Reply tool", inputSchema: Schema.object(["ok": Schema.boolean()]))
+                let r = try await provider.complete(ModelRequest(system: "Reply with the single word OK.", messages: [.user("ping")], tools: [tool], maxTokens: 32, temperature: nil), onDelta: nil)
+                testResult = "✓ 连接成功：\(r.text.isEmpty ? (r.blocks.contains { $0.isToolUse } ? "(调用了工具)" : "(空回复)") : String(r.text.prefix(80)))  · tokens \(r.usage.input)/\(r.usage.output)"
+            } catch {
+                testResult = "✗ \(error.localizedDescription)"
+            }
+            testing = false
+        }
+    }
+
+    private func fetchModels() {
+        fetchingModels = true
+        modelListMessage = ""
+        profile.model = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let p = collect()
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stored = KeychainStore.load(account: profile.id.uuidString) ?? ""
+        let apiKeyToUse = key.isEmpty ? stored : key
+        Task {
+            do {
+                let models = try await ModelCatalog.fetch(profile: p, apiKey: apiKeyToUse)
+                profile.cachedModels = models
+                profile.cachedModelsAt = Date()
+                profile.model = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                onSave(collect())
+                modelListMessage = "✓ 已获取 \(models.count) 个模型"
+            } catch {
+                modelListMessage = "✗ " + ModelCatalog.chineseMessage(for: error)
+            }
+            fetchingModels = false
+        }
+    }
+}
+
+struct GeneralSettingsView: View {
+    @EnvironmentObject var model: AppModel
+
+    private func binding<T>(_ kp: WritableKeyPath<HarnessSettings, T>) -> Binding<T> {
+        Binding(get: { model.config.settings[keyPath: kp] }, set: { var s = model.config.settings; s[keyPath: kp] = $0; model.updateSettings(s) })
+    }
+
+    var body: some View {
+        Form {
+            Section("工作区") {
+                HStack {
+                    Text(model.config.workspacePath).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Button("选择…") { pickWorkspace() }
+                    Button("打开") { model.revealWorkspace() }
+                }
+                Text("任务图、记忆、技能、工作流、定时任务都存放在工作区里（.tasks/、.memory/、skills/ 等）").font(.caption).foregroundStyle(.secondary)
+            }
+            Section("权限") {
+                Picker("模式", selection: binding(\.permissionMode)) { ForEach(PermissionMode.allCases) { Text($0.displayName).tag($0) } }
+            }
+            Section("运行") {
+                Stepper("最大轮数：\(model.config.settings.maxTurns)", value: binding(\.maxTurns), in: 5...500, step: 5)
+                Stepper("单次输出上限：\(model.config.settings.maxTokens) tokens", value: binding(\.maxTokens), in: 512...64000, step: 512)
+                Stepper("上下文压缩阈值：\(model.config.settings.contextCharLimit / 1000)k 字符", value: binding(\.contextCharLimit), in: 20_000...1_000_000, step: 10_000)
+                Toggle("后台任务/团队消息完成后自动唤醒智能体", isOn: binding(\.autoWake))
+            }
+            Section("记忆") {
+                Toggle("启用记忆", isOn: binding(\.memoryEnabled))
+                Toggle("每轮结束后自动提取记忆（会多一次模型调用）", isOn: binding(\.autoExtractMemory))
+            }
+            Section("目标评估") {
+                Picker("评估器模型", selection: Binding(get: { model.config.evaluatorProfileID }, set: { model.config.evaluatorProfileID = $0; model.saveConfig(); model.applyProvider() })) {
+                    Text("与当前模型相同").tag(UUID?.none)
+                    ForEach(model.config.profiles) { Text($0.name).tag(UUID?.some($0.id)) }
+                }
+                Stepper("连续阻止上限：\(model.config.settings.goalBlockCap)", value: binding(\.goalBlockCap), in: 1...50)
+            }
+            Section("数据") {
+                Button("打开配置目录") { NSWorkspace.shared.open(model.supportDir) }
+                Text("会话保存在 ~/Library/Application Support/HarnessStudio/sessions；API 密钥只存在钥匙串里。").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func pickWorkspace() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = URL(fileURLWithPath: model.config.workspacePath)
+        if panel.runModal() == .OK, let url = panel.url { model.setWorkspace(url) }
+    }
+}
+
+
+struct HooksSettingsView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var text = ""
+    @State private var problems: [String] = []
+    @State private var saved = false
+
+    var body: some View {
+        let _ = model.stateVersion
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("启用 shell 钩子", isOn: Binding(get: { model.config.settings.shellHooksEnabled },
+                                                   set: { var s = model.config.settings; s.shellHooksEnabled = $0; model.updateSettings(s) }))
+            Text("在 PreToolUse / PostToolUse / UserPromptSubmit / Stop 四个时机运行你自己的 shell 命令。配置文件：\(model.hooksURL.path)（保存在工作区之外，智能体改不到）。")
+                .font(.caption).foregroundStyle(.secondary)
+            Text("钩子从 stdin 收到一份 JSON（hook_event_name、tool_name、tool_input、tool_output、prompt、agent、cwd），还有环境变量 AGENT_STUDIO_EVENT / _TOOL / _AGENT / _WORKSPACE。\n退出码 0 = 继续（stdout 可以是 JSON：decision=block + reason、updatedInput、updatedOutput、additionalContext；纯文本会作为上下文注入或追加到工具输出）；退出码 2 = 拦截（stderr 为原因）；其他退出码或超时只记录日志、不拦截。matcher 是匹配工具名的正则，* 或留空表示全部。")
+                .font(.caption).foregroundStyle(.secondary)
+            TextEditor(text: $text)
+                .font(.system(.callout, design: .monospaced))
+                .frame(minHeight: 220)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.3)))
+                .onChange(of: text) { _, _ in saved = false }
+            if !problems.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(problems, id: \.self) { Text("✗ \($0)").font(.caption).foregroundStyle(.red) }
+                }
+            } else if saved {
+                Text("✓ 已保存并生效（共 \(model.harness.shellHooks.config.totalCount) 个钩子）").font(.caption).foregroundStyle(.green)
+            }
+            if !model.harness.shellHooks.errors.isEmpty {
+                Text("当前配置文件有问题，钩子未加载：" + model.harness.shellHooks.errors.joined(separator: "；")).font(.caption).foregroundStyle(.orange)
+            }
+            HStack {
+                Button("保存并生效") { problems = model.harness.shellHooks.save(text: text); saved = problems.isEmpty; model.bump() }
+                Button("重新加载") { model.harness.shellHooks.load(); text = model.harness.shellHooks.rawText; problems = []; saved = false }
+                Button("插入示例") { text = ShellHookConfig.example; saved = false }
+                Spacer()
+                Text("当前已加载 \(model.harness.shellHooks.config.totalCount) 个").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding()
+        .onAppear { text = model.harness.shellHooks.rawText }
+    }
+}

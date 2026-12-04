@@ -474,6 +474,20 @@ struct CoreTests {
         check(loader.catalog() == "- pdf: Work with PDFs: extract text", "Skills: catalog from frontmatter")
         check(loader.load("pdf").contains("Use pdftotext."), "Skills: load full body on demand")
         check(loader.load("nope").hasPrefix("Error: Unknown skill"), "Skills: unknown skill error")
+
+        // Hot-reload on disk changes when generating systemPrompt
+        let h = makeHarness("skills-hot-reload", provider: nil)
+        let runner = AgentRunner(harness: h, config: RunnerConfig())
+        check(!h.systemPrompt(for: runner).contains("Skills available:"), "Skills hot-reload: initially empty")
+        let hotDir = h.workspace.appendingPathComponent("skills/cad")
+        try? FileManager.default.createDirectory(at: hotDir, withIntermediateDirectories: true)
+        let hotFile = hotDir.appendingPathComponent("SKILL.md")
+        try? "---\nname: cad\ndescription: Model 3D parts\n---\nUse MCP.".write(to: hotFile, atomically: true, encoding: .utf8)
+        check(h.systemPrompt(for: runner).contains("- cad: Model 3D parts"), "Skills hot-reload: newly written SKILL.md appears in systemPrompt")
+        try? "---\nname: cad\ndescription: Edit 3D solids via MCP\n---\nUse MCP.".write(to: hotFile, atomically: true, encoding: .utf8)
+        check(h.systemPrompt(for: runner).contains("- cad: Edit 3D solids via MCP"), "Skills hot-reload: edited SKILL.md updates systemPrompt")
+        try? FileManager.default.removeItem(at: hotDir)
+        check(!h.systemPrompt(for: runner).contains("Skills available:"), "Skills hot-reload: deleted SKILL.md disappears from systemPrompt")
     }
 
     static func testSkillDocument() {

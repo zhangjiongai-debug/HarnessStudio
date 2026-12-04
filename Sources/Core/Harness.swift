@@ -220,6 +220,7 @@ final class Harness {
             parts.append("You are a teammate agent working in \(runner.cwd.path). Environment: \(Self.environmentLine).")
         }
         if !cfg.extraSystem.isEmpty { parts.append(cfg.extraSystem) }
+        skills.scan()
         if !skills.all.isEmpty {
             parts.append("Skills available:\n\(skills.catalog())\nUse load_skill to read the full instructions when a skill applies.")
         }

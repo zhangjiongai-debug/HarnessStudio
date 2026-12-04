@@ -1183,9 +1183,9 @@ struct CoreTests {
     }
 
     static func testSidebarToggleLayout() {
-        check(!SidebarToggleLayout.showReopenControl(sidebarHidden: false), "Sidebar: reopen control hidden while the sidebar is visible")
-        check(SidebarToggleLayout.showReopenControl(sidebarHidden: true), "Sidebar: reopen control shown when the sidebar is collapsed")
         check(SidebarToggleLayout.accessibilityID == "harnessstudio.sidebar-toggle", "Sidebar: accessibility id is stable")
+        check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
+        check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
     }
 }
 

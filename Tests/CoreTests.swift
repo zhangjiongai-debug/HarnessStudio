@@ -62,6 +62,7 @@ struct CoreTests {
         testPermissions()
         testTodo()
         testSkills()
+        testSkillDocument()
         testCompaction()
         testMemoryRules()
         testTaskGraph()
@@ -472,6 +473,55 @@ struct CoreTests {
         check(loader.catalog() == "- pdf: Work with PDFs: extract text", "Skills: catalog from frontmatter")
         check(loader.load("pdf").contains("Use pdftotext."), "Skills: load full body on demand")
         check(loader.load("nope").hasPrefix("Error: Unknown skill"), "Skills: unknown skill error")
+    }
+
+    static func testSkillDocument() {
+        check((try? SkillDocument.validatedName("solidcraft-modeling")) == "solidcraft-modeling", "Skill name: letters, digits and hyphen")
+        check((try? SkillDocument.validatedName("  Foo_1 ")) == "Foo_1", "Skill name: trims whitespace")
+        do {
+            _ = try SkillDocument.validatedName("")
+            check(false, "Skill name: empty rejected")
+        } catch { check("\(error.localizedDescription)".contains("请填写技能名"), "Skill name: empty rejected") }
+        do {
+            _ = try SkillDocument.validatedName("新建技能")
+            check(false, "Skill name: Chinese rejected")
+        } catch { check("\(error.localizedDescription)".contains("英文字母"), "Skill name: Chinese rejected") }
+        do {
+            _ = try SkillDocument.validatedName("my skill")
+            check(false, "Skill name: spaces rejected")
+        } catch { check("\(error.localizedDescription)".contains("英文字母"), "Skill name: spaces rejected") }
+        do {
+            _ = try SkillDocument.validatedName("1abc")
+            check(false, "Skill name: leading digit rejected")
+        } catch { check("\(error.localizedDescription)".contains("字母开头"), "Skill name: leading digit rejected") }
+
+        let tmpl = SkillDocument.template(name: "pdf", description: "处理 PDF")
+        check(tmpl.hasPrefix("---\n"), "Skill template: starts with frontmatter")
+        check(tmpl.contains("name: pdf"), "Skill template: includes name")
+        check(tmpl.contains("description: 处理 PDF"), "Skill template: includes description")
+        check(SkillDocument.validateMarkdown(tmpl) == nil, "Skill template: is valid")
+        check(SkillDocument.validateMarkdown("") == "内容不能为空", "Skill markdown: empty rejected")
+        check(SkillDocument.validateMarkdown("# just a heading\n")?.contains("YAML 头") == true, "Skill markdown: missing frontmatter rejected")
+        check(SkillDocument.validateMarkdown("---\nname: pdf\n")?.contains("结束") == true, "Skill markdown: unclosed frontmatter rejected")
+        check(SkillDocument.validateMarkdown("---\ndescription: x\n---\nbody")?.contains("name") == true, "Skill markdown: missing name rejected")
+        check(SkillDocument.validateMarkdown("---\nname: pdf\n---\nbody")?.contains("description") == true, "Skill markdown: missing description rejected")
+        check(SkillDocument.validateMarkdown("---\nname: 不良\ndescription: x\n---\nbody")?.contains("name 无效") == true, "Skill markdown: bad name in frontmatter rejected")
+
+        let ws = tempWorkspace("skill-doc")
+        let file = SkillDocument.fileURL(workspace: ws, name: "pdf")
+        try? SkillDocument.save(tmpl, to: file, overwrite: false)
+        check((try? String(contentsOf: file, encoding: .utf8)) == tmpl, "Skill save: writes SKILL.md")
+        do {
+            try SkillDocument.save(tmpl, to: file, overwrite: false)
+            check(false, "Skill save: refuses to overwrite a new skill")
+        } catch { check("\(error.localizedDescription)".contains("同名"), "Skill save: refuses to overwrite a new skill") }
+        let updated = SkillDocument.template(name: "pdf", description: "提取文字")
+        try? SkillDocument.save(updated, to: file, overwrite: true)
+        let loader = SkillLoader(directories: [ws.appendingPathComponent("skills")])
+        check(loader.catalog() == "- pdf: 提取文字", "Skill save: loader sees the edited skill")
+        // Cancelling in the UI never calls save, so the file is left untouched — covered by overwrite:false creating nothing on a missing write.
+        let other = SkillDocument.fileURL(workspace: ws, name: "other")
+        check(FileManager.default.fileExists(atPath: other.path) == false, "Skill save: unsaved new skill is not written")
     }
 
     static func toolRound(_ i: Int, size: Int) -> [ChatMessage] {

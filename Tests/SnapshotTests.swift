@@ -101,6 +101,10 @@ struct SnapshotTests {
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-team.png")
         _ = model.harness.shellHooks.save(text: ShellHookConfig.example)
         snapshot(HooksSettingsView().environmentObject(model).frame(width: 760, height: 620), size: CGSize(width: 760, height: 620), path: "/tmp/harnessstudio-hooks.png")
+        let skillURL = SkillDocument.fileURL(workspace: ws, name: "pdf")
+        let skillText = (try? String(contentsOf: skillURL, encoding: .utf8)) ?? SkillDocument.template(name: "pdf", description: "处理 PDF：提取文字、合并")
+        let skillSession = SkillEditorSession(isNew: false, directoryName: "pdf", fileURL: skillURL, initialText: skillText)
+        snapshot(SkillEditorView(session: skillSession, onSaved: {}).frame(width: 680, height: 520), size: CGSize(width: 680, height: 520), path: "/tmp/harnessstudio-skill-editor.png")
         _ = model.harness.team.requestShutdown("alice")
         for _ in 0..<60 { if model.harness.team.teammates["alice"]?.info.status == "stopped" { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
         print("messages: \(session.record.messages.count), todos: \(session.record.todos.count), tasks: \(model.harness.tasks.list().count)")

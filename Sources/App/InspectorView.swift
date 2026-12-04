@@ -282,10 +282,28 @@ struct MemoryPanel: View {
 
 // MARK: - Skills (s07)
 
+struct SkillEditorSession: Identifiable, Equatable {
+    let id: UUID
+    let isNew: Bool
+    let directoryName: String
+    let fileURL: URL
+    let initialText: String
+
+    init(isNew: Bool, directoryName: String, fileURL: URL, initialText: String) {
+        self.id = UUID()
+        self.isNew = isNew
+        self.directoryName = directoryName
+        self.fileURL = fileURL
+        self.initialText = initialText
+    }
+}
+
 struct SkillsPanel: View {
     @EnvironmentObject var model: AppModel
     @State private var expanded: String?
     @State private var newName = ""
+    @State private var nameError: String?
+    @State private var editor: SkillEditorSession?
 
     var body: some View {
         let _ = model.stateVersion
@@ -300,15 +318,21 @@ struct SkillsPanel: View {
                 }
                 HStack {
                     TextField("新技能名（英文）", text: $newName)
-                    Button("新建") { createSkill(); loader.scan(); model.bump() }.disabled(newName.isEmpty)
+                        .onChange(of: newName) { _, _ in nameError = nil }
+                    Button("新建") { startNewSkill() }.disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
-                if loader.all.isEmpty { Text("没有技能。在 skills/<名称>/SKILL.md 中添加（带 name/description 头）。").font(.callout).foregroundStyle(.secondary) }
+                if let nameError {
+                    Text(nameError).font(.caption).foregroundStyle(.red)
+                }
+                if loader.all.isEmpty { Text("没有技能。点「新建」在应用内编写 skills/<名称>/SKILL.md（需带 name/description 头）。").font(.callout).foregroundStyle(.secondary) }
                 ForEach(loader.all) { s in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(s.name).bold()
                             Spacer()
-                            Button { NSWorkspace.shared.open(URL(fileURLWithPath: s.path)) } label: { Image(systemName: "square.and.pencil") }.buttonStyle(.borderless)
+                            Button { editor = editSession(s) } label: { Image(systemName: "square.and.pencil") }
+                                .buttonStyle(.borderless)
+                                .help("在应用内编辑")
                         }
                         Text(s.description).font(.caption).foregroundStyle(.secondary)
                         if expanded == s.name {
@@ -321,6 +345,12 @@ struct SkillsPanel: View {
                 }
             }.padding(12)
         }
+        .sheet(item: $editor) { session in
+            SkillEditorView(session: session) {
+                loader.scan()
+                model.bump()
+            }
+        }
     }
 
     private func open(_ url: URL) {
@@ -328,16 +358,94 @@ struct SkillsPanel: View {
         NSWorkspace.shared.open(url)
     }
 
-    private func createSkill() {
-        let safe = MCPNames.normalize(newName)
-        let dir = model.harness.workspace.appendingPathComponent("skills/\(safe)")
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = dir.appendingPathComponent("SKILL.md")
-        if !FileManager.default.fileExists(atPath: file.path) {
-            try? "---\nname: \(safe)\ndescription: 一句话说明何时使用这个技能\n---\n\n# \(safe)\n\n在这里写详细步骤。\n".write(to: file, atomically: true, encoding: .utf8)
+    private func startNewSkill() {
+        nameError = nil
+        let name: String
+        do { name = try SkillDocument.validatedName(newName) } catch {
+            nameError = error.localizedDescription
+            return
         }
-        NSWorkspace.shared.open(file)
+        let file = SkillDocument.fileURL(workspace: model.harness.workspace, name: name)
+        if FileManager.default.fileExists(atPath: file.path) {
+            nameError = SkillDocumentError.alreadyExists.errorDescription
+            return
+        }
+        editor = SkillEditorSession(isNew: true, directoryName: name, fileURL: file, initialText: SkillDocument.template(name: name))
         newName = ""
+    }
+
+    private func editSession(_ s: SkillInfo) -> SkillEditorSession {
+        let url = URL(fileURLWithPath: s.path)
+        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? s.content
+        return SkillEditorSession(isNew: false, directoryName: url.deletingLastPathComponent().lastPathComponent, fileURL: url, initialText: text)
+    }
+}
+
+struct SkillEditorView: View {
+    @Environment(\.dismiss) private var dismiss
+    let session: SkillEditorSession
+    var onSaved: () -> Void
+
+    @State private var text: String
+    @State private var error: String?
+    @State private var confirmDiscard = false
+
+    init(session: SkillEditorSession, onSaved: @escaping () -> Void) {
+        self.session = session
+        self.onSaved = onSaved
+        _text = State(initialValue: session.initialText)
+    }
+
+    private var isDirty: Bool { text != session.initialText }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(session.isNew ? "新建技能「\(session.directoryName)」" : "编辑技能「\(session.directoryName)」")
+                .font(.headline)
+            Text("在下面编辑完整的 SKILL.md，包括开头的 YAML 头信息。保存后会立刻出现在技能列表里。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Text(session.fileURL.path)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+            TextEditor(text: $text)
+                .font(.system(size: 13, design: .monospaced))
+                .padding(4)
+                .background(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.35)))
+                .frame(minWidth: 620, minHeight: 340)
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("取消") { requestClose() }
+                Button("保存") { save() }
+                    .keyboardShortcut("s", modifiers: .command)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 680, minHeight: 500)
+        .interactiveDismissDisabled(isDirty)
+        .confirmationDialog("有未保存的更改，要放弃吗？", isPresented: $confirmDiscard, titleVisibility: .visible) {
+            Button("放弃更改", role: .destructive) { dismiss() }
+            Button("继续编辑", role: .cancel) {}
+        }
+    }
+
+    private func requestClose() {
+        if isDirty { confirmDiscard = true } else { dismiss() }
+    }
+
+    private func save() {
+        error = nil
+        do {
+            try SkillDocument.save(text, to: session.fileURL, overwrite: !session.isNew)
+            onSaved()
+            dismiss()
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 }
 

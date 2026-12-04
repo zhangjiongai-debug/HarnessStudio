@@ -6,7 +6,7 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            SidebarView(columnVisibility: $columnVisibility)
+            SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 360)
         } detail: {
             if let session = model.selectedSession {
@@ -21,14 +21,27 @@ struct ContentView: View {
                 .inspectorColumnWidth(min: 320, ideal: 400, max: 620)
         }
         .toolbar { windowToolbar }
+        .modifier(HideDefaultSidebarToggle())
         .onReceive(NotificationCenter.default.publisher(for: .harnessToggleSidebar)) { _ in
-            withAnimation(.easeInOut(duration: 0.18)) {
-                columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
-            }
+            toggleSidebar()
         }
         .alert("提示", isPresented: Binding(get: { model.lastError != nil }, set: { if !$0 { model.lastError = nil } })) {
             Button("好") { model.lastError = nil }
         } message: { Text(model.lastError ?? "") }
+    }
+
+    private func toggleSidebar() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+        }
+    }
+
+    private var sidebarToggleButton: some View {
+        Button(action: toggleSidebar) {
+            ToolbarHoverIcon(title: "侧边栏", systemImage: "sidebar.left")
+        }
+        .buttonStyle(.plain)
+        .help("显示/隐藏侧边栏（⌃⌘S）")
     }
 
     private var settingsToolbarLink: some View {
@@ -53,20 +66,15 @@ struct ContentView: View {
     private var windowToolbar: some ToolbarContent {
         // macOS 26+ paints a shared glass plate behind toolbar items even at rest.
         if #available(macOS 26.0, *) {
-            if columnVisibility == .detailOnly {
-                // Collapsed sidebar: the in-sidebar button is gone, offer the toggle here.
-                ToolbarItem(placement: .navigation) { SidebarToggleButton(columnVisibility: $columnVisibility) }
-                    .sharedBackgroundVisibility(.hidden)
-            }
+            ToolbarItem(placement: .navigation) { sidebarToggleButton }
+                .sharedBackgroundVisibility(.hidden)
             ToolbarItemGroup(placement: .primaryAction) {
                 settingsToolbarLink
                 inspectorToolbarButton
             }
             .sharedBackgroundVisibility(.hidden)
         } else if #available(macOS 15.0, *) {
-            if columnVisibility == .detailOnly {
-                ToolbarItem(placement: .navigation) { SidebarToggleButton(columnVisibility: $columnVisibility) }
-            }
+            ToolbarItem(placement: .navigation) { sidebarToggleButton }
             ToolbarItemGroup(placement: .primaryAction) {
                 settingsToolbarLink
                 inspectorToolbarButton
@@ -80,8 +88,7 @@ struct ContentView: View {
     }
 }
 
-/// The system sidebar toggle always paints a glass plate behind the symbol, even with the
-/// pointer away. Drop it and put our own hover-only button at the top of the sidebar instead.
+/// The system sidebar toggle keeps its own glass plate. Replace it on macOS 15+.
 private struct HideDefaultSidebarToggle: ViewModifier {
     func body(content: Content) -> some View {
         if #available(macOS 15.0, *) {
@@ -92,28 +99,8 @@ private struct HideDefaultSidebarToggle: ViewModifier {
     }
 }
 
-/// Sidebar visibility toggle shared by the in-sidebar button and the collapsed fallback.
-struct SidebarToggleButton: View {
-    @Binding var columnVisibility: NavigationSplitViewVisibility
-
-    var body: some View {
-        Button(action: toggle) {
-            ToolbarHoverIcon(title: "侧边栏", systemImage: "sidebar.left")
-        }
-        .buttonStyle(.plain)
-        .help("显示/隐藏侧边栏（⌃⌘S）")
-    }
-
-    private func toggle() {
-        withAnimation(.easeInOut(duration: 0.18)) {
-            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
-        }
-    }
-}
-
 struct SidebarView: View {
     @EnvironmentObject var model: AppModel
-    @Binding var columnVisibility: NavigationSplitViewVisibility
     @State private var renaming: UUID?
     @State private var renameText = ""
 
@@ -164,22 +151,6 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
-        .toolbar {
-            // Sidebar column header: our hover-only toggle replaces the system one, which
-            // always paints a glass plate behind the symbol. AppKit centres a lone sidebar
-            // toolbar item, so this lands next to the traffic lights.
-            if #available(macOS 26.0, *) {
-                ToolbarItem(placement: .primaryAction) {
-                    SidebarToggleButton(columnVisibility: $columnVisibility)
-                }
-                .sharedBackgroundVisibility(.hidden)
-            } else {
-                ToolbarItem(placement: .primaryAction) {
-                    SidebarToggleButton(columnVisibility: $columnVisibility)
-                }
-            }
-        }
-        .modifier(HideDefaultSidebarToggle())
         .safeAreaInset(edge: .bottom) {
             VStack(alignment: .leading, spacing: 4) {
                 Divider()

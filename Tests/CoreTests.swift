@@ -86,6 +86,7 @@ struct CoreTests {
         await testShellHooksInLoop()
         await testWorktreePlainDir()
         testMainWindowPolicy()
+        testSidebarToggleLayout()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -1179,6 +1180,12 @@ struct CoreTests {
         check(!MainWindowPolicy.shouldCreateWindow(existingCount: 1, openInFlight: false), "Reopen: reuses an existing window")
         check(!MainWindowPolicy.shouldCreateWindow(existingCount: 0, openInFlight: true), "Reopen: a second Dock click while opening does not create another window")
         check(!MainWindowPolicy.shouldCreateWindow(existingCount: 2, openInFlight: false), "Reopen: never creates when any main window already exists")
+    }
+
+    static func testSidebarToggleLayout() {
+        check(!SidebarToggleLayout.showReopenControl(sidebarHidden: false), "Sidebar: reopen control hidden while the sidebar is visible")
+        check(SidebarToggleLayout.showReopenControl(sidebarHidden: true), "Sidebar: reopen control shown when the sidebar is collapsed")
+        check(SidebarToggleLayout.accessibilityID == "harnessstudio.sidebar-toggle", "Sidebar: accessibility id is stable")
     }
 }
 

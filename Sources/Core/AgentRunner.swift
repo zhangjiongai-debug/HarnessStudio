@@ -20,7 +20,10 @@ struct RunnerConfig {
     var onlyTools: Set<String>? = nil
     var extraSystem: String = ""
     var useMemory: Bool = true
+    var autoExtractMemory: Bool = true
     var stream: Bool = true
+    var rootSessionID: UUID? = nil
+    var rootAgentName: String? = nil
 }
 
 enum RunnerRole { case main, subagent, teammate }
@@ -29,7 +32,7 @@ enum RunnerRole { case main, subagent, teammate }
 /// with every other mechanism plugged in at fixed points.
 @MainActor
 final class AgentRunner {
-    let id = UUID()
+    let id: UUID
     var config: RunnerConfig
     unowned let harness: Harness
     var messages: [ChatMessage]
@@ -42,7 +45,8 @@ final class AgentRunner {
     var compactRequested = false
     private var roundsSinceTodo = 0
 
-    init(harness: Harness, config: RunnerConfig, messages: [ChatMessage] = []) {
+    init(id: UUID = UUID(), harness: Harness, config: RunnerConfig, messages: [ChatMessage] = []) {
+        self.id = id
         self.harness = harness
         self.config = config
         self.messages = messages
@@ -54,7 +58,12 @@ final class AgentRunner {
 
     var name: String { config.name }
     var cwd: URL { cwdOverride ?? harness.cwd(for: config.name) }
-    var context: ToolContext { ToolContext(cwd: cwd, agentName: config.name, depth: config.role == .subagent ? 1 : 0, sessionID: id) }
+    var effectiveRootSessionID: UUID? { config.rootSessionID ?? (config.role == .main ? id : nil) }
+    var effectiveRootAgentName: String { config.rootAgentName ?? config.name }
+    var context: ToolContext {
+        ToolContext(cwd: cwd, agentName: config.name, depth: config.role == .subagent ? 1 : 0,
+                    sessionID: id, rootSessionID: effectiveRootSessionID, rootAgentName: effectiveRootAgentName)
+    }
 
     func emit(_ e: AgentEvent) { observer?(e) }
 
@@ -187,7 +196,7 @@ final class AgentRunner {
                     results.append(.toolResult(toolUseId: id, content: "Error: cancelled by user", isError: true))
                     continue
                 }
-                let info = ToolCallInfo(id: id, name: name, input: input, agentName: config.name, cwd: cwd)
+                let info = ToolCallInfo(id: id, name: name, input: input, agentName: config.name, cwd: cwd, sessionID: effectiveRootSessionID)
                 emit(.toolStarted(id: id, name: name, input: input))
                 let pre = await harness.hooks.runPre(info)
                 var output: String
@@ -219,7 +228,7 @@ final class AgentRunner {
             }
         }
 
-        if config.role == .main && harness.settings.memoryEnabled && harness.settings.autoExtractMemory {
+        if config.role == .main && config.autoExtractMemory && harness.settings.memoryEnabled && harness.settings.autoExtractMemory {
             let snapshot = messages
             let memory = harness.memory
             Task { @MainActor in

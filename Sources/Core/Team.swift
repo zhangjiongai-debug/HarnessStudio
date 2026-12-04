@@ -87,6 +87,8 @@ final class TeamManager {
     var idleTimeout: TimeInterval = 600
     var pollInterval: TimeInterval = 2
     var onChange: (() -> Void)?
+    /// Session that owns the team lead mailbox when multiple sessions exist in one workspace.
+    var leadSessionID: UUID? = nil
     /// s13 plan approval: per-teammate gate (not_required | required | pending | approved | rejected).
     private(set) var planGates: [String: String] = [:]
     private(set) var planRequests: [PlanRequest] = []

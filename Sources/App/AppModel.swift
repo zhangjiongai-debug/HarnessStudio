@@ -7,13 +7,43 @@ struct AppConfig: Codable {
     var selectedProfileID: UUID?
     var evaluatorProfileID: UUID?
     var settings = HarnessSettings()
-    var workspacePath: String = AppPaths.defaultWorkspace.path
+    var workspacePath: String = WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path) {
+        didSet {
+            let norm = WorkspaceRegistry.normalize(workspacePath)
+            if workspacePath != norm { workspacePath = norm; return }
+            let defaultNorm = WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path)
+            if workspaces == [defaultNorm] && norm != defaultNorm {
+                workspaces = [norm]
+            } else if !workspaces.contains(norm) {
+                workspaces.append(norm)
+            }
+        }
+    }
+    var workspaces: [String] = [WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path)]
     var mcpServers: [MCPServerConfig] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppConfig()
+        profiles = try c.decodeIfPresent([ProviderProfile].self, forKey: .profiles) ?? d.profiles
+        selectedProfileID = try c.decodeIfPresent(UUID.self, forKey: .selectedProfileID)
+        evaluatorProfileID = try c.decodeIfPresent(UUID.self, forKey: .evaluatorProfileID)
+        settings = try c.decodeIfPresent(HarnessSettings.self, forKey: .settings) ?? d.settings
+        let rawActive = try c.decodeIfPresent(String.self, forKey: .workspacePath) ?? d.workspacePath
+        let rawList = try c.decodeIfPresent([String].self, forKey: .workspaces) ?? [rawActive]
+        let clean = WorkspaceRegistry.sanitize(workspaces: rawList, active: rawActive)
+        workspaces = clean.workspaces
+        workspacePath = clean.active
+        mcpServers = try c.decodeIfPresent([MCPServerConfig].self, forKey: .mcpServers) ?? d.mcpServers
+    }
 }
 
 struct SessionRecord: Codable, Identifiable {
     var id = UUID()
     var title: String = "新会话"
+    var workspacePath: String? = nil
     var createdAt = Date()
     var updatedAt = Date()
     var messages: [ChatMessage] = []
@@ -83,14 +113,30 @@ final class AppModel: ObservableObject {
 
     @Published var config: AppConfig
     @Published var sessions: [SessionController] = []
-    @Published var selectedSessionID: UUID?
+    @Published var selectedSessionID: UUID? {
+        didSet {
+            guard !isSwitchingWorkspace,
+                  let id = selectedSessionID,
+                  let s = sessions.first(where: { $0.id == id }),
+                  s.workspacePath != config.workspacePath else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.selectedSessionID == id, self.config.workspacePath != s.workspacePath else { return }
+                self.config.workspacePath = s.workspacePath
+                _ = self.harness(for: s.workspacePath)
+                self.saveConfig()
+            }
+        }
+    }
     @Published var pendingApprovals: [PendingApproval] = []
-    @Published var activity: [ActivityEntry] = []
     @Published var inspectorTab: InspectorTab = .plan
     @Published var showInspector = true
     @Published var stateVersion = 0
     @Published var lastError: String?
-    private(set) var harness: Harness!
+    private(set) var harnesses: [String: Harness] = [:]
+    private var isSwitchingWorkspace = false
+
+    var harness: Harness { harness(for: config.workspacePath) }
+    var activity: [ActivityEntry] { harness.activity }
 
     var configURL: URL { supportDir.appendingPathComponent("config.json") }
     var sessionsDir: URL { supportDir.appendingPathComponent("sessions", isDirectory: true) }
@@ -114,12 +160,18 @@ final class AppModel: ObservableObject {
             config.profiles = [ProviderProfile.presets[0], ProviderProfile.presets[6]]
             config.selectedProfileID = config.profiles.first?.id
         }
+        let clean = WorkspaceRegistry.sanitize(workspaces: config.workspaces, active: config.workspacePath)
+        config.workspaces = clean.workspaces
+        config.workspacePath = clean.active
         try? FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: globalSkillsDir, withIntermediateDirectories: true)
-        rebuildHarness()
+        _ = harness(for: config.workspacePath)
+        for ws in config.workspaces where ws != config.workspacePath && WorkspaceRegistry.hasDurableCrons(at: ws) {
+            _ = harness(for: ws)
+        }
         loadSessions()
-        if sessions.isEmpty { newSession() }
-        selectedSessionID = selectedSessionID ?? sessions.first?.id
+        if currentWorkspaceSessions.isEmpty { newSession(in: config.workspacePath) }
+        selectedSessionID = selectedSessionID ?? currentWorkspaceSessions.first?.id
     }
 
     // MARK: Config
@@ -140,8 +192,12 @@ final class AppModel: ObservableObject {
     var providerOverride: ModelProvider?
 
     func applyProvider() {
-        harness.provider = providerOverride ?? makeProvider(selectedProfile)
-        harness.evaluatorProvider = config.evaluatorProfileID.flatMap { id in makeProvider(config.profiles.first { $0.id == id }) }
+        for h in harnesses.values { applyProvider(to: h) }
+    }
+
+    private func applyProvider(to h: Harness) {
+        h.provider = providerOverride ?? makeProvider(selectedProfile)
+        h.evaluatorProvider = config.evaluatorProfileID.flatMap { id in makeProvider(config.profiles.first { $0.id == id }) }
     }
 
     func selectProfile(_ id: UUID) {
@@ -152,54 +208,147 @@ final class AppModel: ObservableObject {
 
     func updateSettings(_ s: HarnessSettings) {
         config.settings = s
-        harness.settings = s
+        for h in harnesses.values { h.settings = s }
         saveConfig()
         bump()
     }
 
-    func setWorkspace(_ url: URL) {
-        guard url.path != config.workspacePath else { return }
-        guard !sessions.contains(where: { $0.isRunning }) else { lastError = "有会话正在运行，请先停止"; return }
-        config.workspacePath = url.path
-        saveConfig()
-        rebuildHarness()
-        for s in sessions { s.attach(harness: harness) }
+    func saveShellHooks(_ text: String) -> [String] {
+        let problems = harness.shellHooks.save(text: text)
+        if problems.isEmpty {
+            for h in harnesses.values where h !== harness { h.shellHooks.load() }
+        }
+        bump()
+        return problems
     }
 
-    func setMCPServers(_ servers: [MCPServerConfig]) {
-        config.mcpServers = servers
-        harness.mcp.configs = servers
-        saveConfig()
+    func reloadShellHooks() {
+        for h in harnesses.values { h.shellHooks.load() }
         bump()
     }
 
-    func bump() { stateVersion &+= 1 }
+    // MARK: Multi-workspace management
 
-    func rebuildHarness() {
-        harness?.shutdown()
-        let ws = URL(fileURLWithPath: config.workspacePath)
+    @discardableResult
+    func harness(for workspacePath: String) -> Harness {
+        let norm = WorkspaceRegistry.normalize(workspacePath)
+        if let existing = harnesses[norm] { return existing }
+        let ws = URL(fileURLWithPath: norm)
         let h = Harness(workspace: ws, settings: config.settings, extraSkillDirs: [globalSkillsDir], hooksConfigURL: hooksURL)
         h.mcp.configs = config.mcpServers
         h.approvalHandler = { [weak self] req in
             guard let self else { return .deny }
             return await self.requestApproval(req)
         }
-        h.onActivity = { [weak self] e in
-            guard let self else { return }
-            self.activity.append(e)
-            if self.activity.count > 1000 { self.activity.removeFirst(self.activity.count - 1000) }
-        }
+        h.onActivity = { [weak self] _ in self?.bump() }
         h.onStateChange = { [weak self] in self?.bump() }
-        h.onWake = { [weak self] reason in self?.handleWake(reason) }
-        harness = h
-        applyProvider()
+        h.onWake = { [weak self, weak h] reason in
+            guard let self, let h else { return }
+            self.handleWake(from: h, reason)
+        }
+        harnesses[norm] = h
+        applyProvider(to: h)
         h.cron.start()
-        activity = []
         for cfg in config.mcpServers where cfg.autoConnect {
             Task { await h.mcp.connect(cfg.name) }
         }
         bump()
+        return h
     }
+
+    func addWorkspace(_ url: URL, select: Bool = true) {
+        let norm = WorkspaceRegistry.normalize(url.path)
+        if !config.workspaces.contains(norm) {
+            config.workspaces.append(norm)
+        }
+        _ = harness(for: norm)
+        restoreArchivedSessionsIfNeeded(for: norm)
+        if select {
+            selectWorkspace(norm)
+        } else {
+            saveConfig()
+            bump()
+        }
+    }
+
+    func selectWorkspace(_ path: String) {
+        let norm = WorkspaceRegistry.normalize(path)
+        isSwitchingWorkspace = true
+        defer { isSwitchingWorkspace = false }
+        if !config.workspaces.contains(norm) {
+            config.workspaces.append(norm)
+        }
+        _ = harness(for: norm)
+        restoreArchivedSessionsIfNeeded(for: norm)
+        let targetSession = sessions(in: norm).first ?? newSession(in: norm, select: false)
+        selectedSessionID = nil
+        config.workspacePath = norm
+        selectedSessionID = targetSession.id
+        saveConfig()
+        bump()
+    }
+
+    /// Kept as an alias so existing callers switch or register a workspace without shutting down other workspaces.
+    func setWorkspace(_ url: URL) {
+        addWorkspace(url, select: true)
+    }
+
+    func removeWorkspace(_ path: String) {
+        let norm = WorkspaceRegistry.normalize(path)
+        guard config.workspaces.count > 1 else {
+            lastError = "至少需要保留一个工作区"
+            return
+        }
+        guard !isWorkspaceRunning(norm) else {
+            lastError = "该工作区有会话或任务正在运行，请先停止"
+            return
+        }
+        guard let updated = WorkspaceRegistry.removing(norm, from: config.workspaces, active: config.workspacePath) else { return }
+        for s in sessions(in: norm) { s.save() }
+        sessions.removeAll { $0.workspacePath == norm }
+        denyApprovals(inWorkspace: norm)
+        harnesses[norm]?.shutdown()
+        harnesses.removeValue(forKey: norm)
+        config.workspaces = updated.workspaces
+        config.workspacePath = updated.active
+        saveConfig()
+        _ = harness(for: config.workspacePath)
+        if currentWorkspaceSessions.isEmpty {
+            newSession(in: config.workspacePath, select: true)
+        } else if selectedSession == nil {
+            selectedSessionID = currentWorkspaceSessions.first?.id
+        }
+        bump()
+    }
+
+    func isWorkspaceRunning(_ path: String) -> Bool {
+        let norm = WorkspaceRegistry.normalize(path)
+        if sessions(in: norm).contains(where: { $0.isRunning }) { return true }
+        if let h = harnesses[norm], h.isBusy { return true }
+        return false
+    }
+
+    func workspaceCronCount(_ path: String) -> Int {
+        let norm = WorkspaceRegistry.normalize(path)
+        if let h = harnesses[norm] { return h.cron.jobs.count }
+        let url = URL(fileURLWithPath: norm).appendingPathComponent(".scheduled_tasks.json")
+        guard let data = try? Data(contentsOf: url) else { return 0 }
+        let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601
+        return ((try? d.decode([CronJob].self, from: data)) ?? []).count
+    }
+
+    func shutdownAll() {
+        for h in harnesses.values { h.shutdown() }
+    }
+
+    func setMCPServers(_ servers: [MCPServerConfig]) {
+        config.mcpServers = servers
+        for h in harnesses.values { h.mcp.configs = servers }
+        saveConfig()
+        bump()
+    }
+
+    func bump() { stateVersion &+= 1 }
 
     // MARK: Approvals
 
@@ -222,30 +371,97 @@ final class AppModel: ObservableObject {
         for p in all { p.continuation.resume(returning: .deny) }
     }
 
+    func denyApprovals(forSession sessionID: UUID) {
+        let matching = pendingApprovals.filter { $0.request.sessionID == sessionID }
+        pendingApprovals.removeAll { $0.request.sessionID == sessionID }
+        for p in matching { p.continuation.resume(returning: .deny) }
+    }
+
+    func denyApprovals(inWorkspace workspacePath: String) {
+        let norm = WorkspaceRegistry.normalize(workspacePath)
+        let matching = pendingApprovals.filter { WorkspaceRegistry.normalize($0.request.workspacePath) == norm }
+        pendingApprovals.removeAll { WorkspaceRegistry.normalize($0.request.workspacePath) == norm }
+        for p in matching { p.continuation.resume(returning: .deny) }
+    }
+
     // MARK: Sessions
 
     var selectedSession: SessionController? { sessions.first { $0.id == selectedSessionID } }
 
+    var currentWorkspaceSessions: [SessionController] {
+        sessions(in: config.workspacePath)
+    }
+
+    func sessions(in workspacePath: String) -> [SessionController] {
+        let norm = WorkspaceRegistry.normalize(workspacePath)
+        return sessions.filter { $0.workspacePath == norm }
+    }
+
     func loadSessions() {
         let d = JSONDecoder()
         let files = (try? FileManager.default.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil)) ?? []
-        let records = files.filter { $0.pathExtension == "json" }.compactMap { try? d.decode(SessionRecord.self, from: Data(contentsOf: $0)) }
-        sessions = records.sorted { $0.updatedAt > $1.updatedAt }.map { SessionController(record: $0, app: self) }
+        let registered = Set(config.workspaces)
+        var loaded: [SessionController] = []
+        for f in files where f.pathExtension == "json" {
+            guard var r = try? d.decode(SessionRecord.self, from: Data(contentsOf: f)) else { continue }
+            let migrated = r.workspacePath == nil
+            let ws = WorkspaceRegistry.normalize(r.workspacePath ?? config.workspacePath)
+            r.workspacePath = ws
+            guard registered.contains(ws) else { continue }
+            let controller = SessionController(record: r, app: self)
+            if migrated { controller.save() }
+            loaded.append(controller)
+        }
+        sessions = loaded.sorted { $0.record.updatedAt > $1.record.updatedAt }
+    }
+
+    private func restoreArchivedSessionsIfNeeded(for workspacePath: String) {
+        let norm = WorkspaceRegistry.normalize(workspacePath)
+        let existingIDs = Set(sessions.map(\.id))
+        let d = JSONDecoder()
+        let files = (try? FileManager.default.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil)) ?? []
+        var restored: [SessionController] = []
+        for f in files where f.pathExtension == "json" {
+            guard var r = try? d.decode(SessionRecord.self, from: Data(contentsOf: f)),
+                  !existingIDs.contains(r.id),
+                  let rawWS = r.workspacePath,
+                  WorkspaceRegistry.normalize(rawWS) == norm else { continue }
+            r.workspacePath = norm
+            restored.append(SessionController(record: r, app: self))
+        }
+        if !restored.isEmpty {
+            sessions = (sessions + restored).sorted { $0.record.updatedAt > $1.record.updatedAt }
+        }
     }
 
     @discardableResult
-    func newSession(title: String = "新会话") -> SessionController {
+    func newSession(title: String = "新会话", in workspacePath: String? = nil, select: Bool = true) -> SessionController {
+        let ws = WorkspaceRegistry.normalize(workspacePath ?? config.workspacePath)
+        if !config.workspaces.contains(ws) {
+            config.workspaces.append(ws)
+            saveConfig()
+        }
+        _ = harness(for: ws)
         var r = SessionRecord()
         r.title = title
+        r.workspacePath = ws
         let s = SessionController(record: r, app: self)
         sessions.insert(s, at: 0)
-        selectedSessionID = s.id
+        if select {
+            if config.workspacePath != ws {
+                config.workspacePath = ws
+                saveConfig()
+            }
+            selectedSessionID = s.id
+        }
         s.save()
+        bump()
         return s
     }
 
     func deleteSession(_ id: UUID) {
         guard let s = sessions.first(where: { $0.id == id }) else { return }
+        let ws = s.workspacePath
         s.stop()
         try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent("\(id.uuidString).json"))
         sessions.removeAll { $0.id == id }
@@ -254,32 +470,72 @@ final class AppModel: ObservableObject {
         where PathTools.isInside(URL(fileURLWithPath: path), root: attachmentsDir) {
             try? FileManager.default.removeItem(atPath: path)
         }
-        if selectedSessionID == id { selectedSessionID = sessions.first?.id }
-        if sessions.isEmpty { newSession() }
+        let remainingInWS = sessions(in: ws)
+        if remainingInWS.isEmpty {
+            let replacement = newSession(in: ws, select: ws == config.workspacePath)
+            if selectedSessionID == id { selectedSessionID = replacement.id }
+        } else if selectedSessionID == id {
+            selectedSessionID = remainingInWS.first?.id
+        }
+        bump()
     }
 
     func duplicateSession(_ id: UUID) {
         guard let s = sessions.first(where: { $0.id == id }) else { return }
         var r = s.record
         r.id = UUID(); r.title = s.record.title + " 副本"; r.createdAt = Date(); r.updatedAt = Date()
+        r.workspacePath = s.workspacePath
         let c = SessionController(record: r, app: self)
         sessions.insert(c, at: 0)
         selectedSessionID = c.id
         c.save()
+        bump()
     }
 
-    private func handleWake(_ reason: WakeReason) {
+    private func handleWake(from sourceHarness: Harness, _ reason: WakeReason) {
+        let ws = WorkspaceRegistry.normalize(sourceHarness.workspace.path)
         switch reason {
         case .cron(let job):
-            let target = selectedSession ?? newSession(title: "定时任务")
+            // Note: .isolated cron jobs run directly inside Harness.runIsolatedCron; only .session jobs wake a chat session.
+            let target: SessionController
+            if let sid = job.sessionID, let bound = sessions.first(where: { $0.id == sid }) {
+                target = bound
+            } else if let dedicated = sessions(in: ws).first(where: { $0.record.title == "定时任务" }) {
+                target = dedicated
+            } else {
+                target = newSession(title: "定时任务", in: ws, select: false)
+            }
             target.enqueue("[Scheduled \(job.id)] \(job.prompt)")
-        case .background, .team:
-            guard let target = selectedSession else { return }
-            if !target.isRunning { target.continueRun() }
+        case .background(_, let sessionID):
+            if let sid = sessionID {
+                guard let target = sessions.first(where: { $0.id == sid }) else { return }
+                if !target.isRunning { target.continueRun() }
+            } else if let target = sessions(in: ws).first, !target.isRunning {
+                target.continueRun()
+            }
+        case .team(_, let sessionID):
+            if let sid = sessionID, let target = sessions.first(where: { $0.id == sid }) {
+                if !target.isRunning { target.continueRun() }
+            } else if let target = sessions(in: ws).first, !target.isRunning {
+                target.continueRun()
+            }
         }
     }
 
-    func revealWorkspace() { NSWorkspace.shared.open(URL(fileURLWithPath: config.workspacePath)) }
+    func revealWorkspace(_ path: String? = nil) {
+        NSWorkspace.shared.open(URL(fileURLWithPath: path ?? config.workspacePath))
+    }
+
+    func pickAndAddWorkspace() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = URL(fileURLWithPath: config.workspacePath)
+        if panel.runModal() == .OK, let url = panel.url {
+            addWorkspace(url, select: true)
+        }
+    }
 }
 
 /// One chat session: its messages, its runner and live streaming state.
@@ -298,12 +554,18 @@ final class SessionController: ObservableObject, Identifiable {
     struct LiveTool: Equatable { var name: String; var input: String; var output: String?; var isError = false }
 
     let id: UUID
+    var workspacePath: String { WorkspaceRegistry.normalize(record.workspacePath ?? app.config.workspacePath) }
+    var sessionHarness: Harness { app.harness(for: workspacePath) }
 
     init(record: SessionRecord, app: AppModel) {
-        self.id = record.id
-        self.record = record
+        var normalizedRecord = record
+        let ws = WorkspaceRegistry.normalize(record.workspacePath ?? app.config.workspacePath)
+        normalizedRecord.workspacePath = ws
+        self.id = normalizedRecord.id
+        self.record = normalizedRecord
         self.app = app
-        runner = AgentRunner(harness: app.harness, config: RunnerConfig(), messages: record.messages)
+        let h = app.harness(for: ws)
+        runner = AgentRunner(id: normalizedRecord.id, harness: h, config: RunnerConfig(), messages: normalizedRecord.messages)
         configureRunner()
     }
 
@@ -320,7 +582,8 @@ final class SessionController: ObservableObject, Identifiable {
     }
 
     func attach(harness: Harness) {
-        runner = AgentRunner(harness: harness, config: RunnerConfig(), messages: record.messages)
+        record.workspacePath = WorkspaceRegistry.normalize(harness.workspace.path)
+        runner = AgentRunner(id: id, harness: harness, config: RunnerConfig(), messages: record.messages)
         configureRunner()
     }
 
@@ -412,7 +675,7 @@ final class SessionController: ObservableObject, Identifiable {
     func stop() {
         queued = []
         runTask?.cancel()
-        app.denyAllApprovals()
+        app.denyApprovals(forSession: id)
     }
 
     /// Slash commands: /goal <condition>, /goal clear, /goal, /compact, /clear, /memory
@@ -437,7 +700,7 @@ final class SessionController: ObservableObject, Identifiable {
         case "/compact":
             guard !isRunning else { return true }
             Task { @MainActor in
-                let ms = await app.harness.compactor.compactHistory(runner.messages, activeRequest: runner.activeRequest, label: "Manual compact")
+                let ms = await sessionHarness.compactor.compactHistory(runner.messages, activeRequest: runner.activeRequest, label: "Manual compact")
                 runner.messages = ms
                 record.messages = ms
                 record.notices.append(ChatNotice(text: "已手动压缩上下文"))

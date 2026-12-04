@@ -143,7 +143,7 @@ struct HarnessStudioApp: App {
                 .background(MainWindowOpenHook())
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     for s in model.sessions { s.save() }
-                    model.harness.shutdown()
+                    model.shutdownAll()
                 }
         }
         .defaultSize(width: 1440, height: 900)
@@ -155,6 +155,9 @@ struct HarnessStudioApp: App {
                 Button("新建会话") { model.newSession() }.keyboardShortcut("n", modifiers: .command)
                 Button("复制当前会话") { if let id = model.selectedSessionID { model.duplicateSession(id) } }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
+                Divider()
+                Button("添加工作区…") { model.pickAndAddWorkspace() }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
             }
             CommandMenu("智能体") {
                 Button("停止当前会话") { model.selectedSession?.stop() }.keyboardShortcut(".", modifiers: .command)

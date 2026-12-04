@@ -68,8 +68,8 @@ Sparkle 的 **EdDSA 私钥只存在仓库的 GitHub Actions 密钥 `SPARKLE_PRIV
 | s08 | 上下文压缩 | 大结果落盘预览 → 归档中段 → 旧结果微压缩 → 再压 → 摘要；`compact` 工具；prompt 过长时被动压缩并重试 |
 | s09 | 记忆 | `.memory/`：调用前模型挑选相关记忆（失败用关键词），回合后提取持久记忆，超过阈值自动整合（失败回滚） |
 | s10 | 任务图 | `.tasks/task_xxxxxxxx.json`，依赖、环检测、认领/完成、解锁 |
-| s11 | 后台任务 | `bash(run_in_background)`，完成后在下一次模型调用前注入 `<background-results>`，可自动唤醒 |
-| s12 | 定时 | 5 段 cron，持久化 `.scheduled_tasks.json`，到点把提示送进会话 |
+| s11 | 后台任务 | `bash(run_in_background)`，按发起会话隔离投递 `<background-results>`，完成后精准唤醒原会话 |
+| s12 | 定时 | 5 段 cron，持久化 `.scheduled_tasks.json`；支持 `isolated`（默认独立新上下文运行，记录 `.runtime/cron_runs.json`）与 `session`（回投绑定会话）双模式 |
 | s13 | 团队 | 常驻队友、邮箱、自动认领可开始的任务、任务绑定工作树（git worktree，非仓库时用独立目录）、停止请求、计划审批协议（`request_plan` / `submit_plan` / `review_plan`，未批准前队友不能改文件或执行命令，团队/审批面板里可批准或驳回）|
 | s14 | MCP | stdio JSON-RPC 客户端（initialize / tools/list 分页 / tools/call），工具以 `mcp__服务__工具` 并入同一工具池；`connect_mcp` |
 | s15 | 统一外壳 | `Harness` 持有所有机制，一个主循环 |
@@ -79,7 +79,7 @@ Sparkle 的 **EdDSA 私钥只存在仓库的 GitHub Actions 密钥 `SPARKLE_PRIV
 ## 数据位置
 
 - 配置与会话：`~/Library/Application Support/HarnessStudio/`（若只有旧的 `Harness Studio` 或 `Agent Studio` 目录，首次启动会复制过来；`Agent Studio` 原目录会保留）
-- 工作区（默认 `~/HarnessStudio/workspace`）：`.tasks/ .memory/ .transcripts/ .task_outputs/ .mailboxes/ .worktrees/ .runtime/ skills/ workflows/ .scheduled_tasks.json`
+- 工作区（支持多工作区并发驻留，默认 `~/HarnessStudio/workspace`；每个会话绑定所属工作区，切换工作区不中断后台任务与定时任务）：`.tasks/ .memory/ .transcripts/ .task_outputs/ .mailboxes/ .worktrees/ .runtime/ skills/ workflows/ .scheduled_tasks.json`
 
 ## 目录
 

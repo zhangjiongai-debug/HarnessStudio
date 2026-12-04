@@ -105,10 +105,24 @@ struct SnapshotTests {
         let skillText = (try? String(contentsOf: skillURL, encoding: .utf8)) ?? SkillDocument.template(name: "pdf", description: "处理 PDF：提取文字、合并")
         let skillSession = SkillEditorSession(isNew: false, directoryName: "pdf", fileURL: skillURL, initialText: skillText)
         snapshot(SkillEditorView(session: skillSession, onSaved: {}).frame(width: 680, height: 520), size: CGSize(width: 680, height: 520), path: "/tmp/harnessstudio-skill-editor.png")
+
+        // Multi-workspace + isolated cron schedule panel check.
+        let radarWS = root.appendingPathComponent("fin-radar")
+        model.addWorkspace(radarWS, select: true)
+        _ = try? model.harness.cron.schedule(cron: "*/5 * * * *", prompt: "抓取彭博与路透公开快讯，筛选重要异动发飞书", mode: .isolated)
+        mock.handler = { _ in MockProvider.text("本轮新增 3 条快讯，1 条 P1 已推送飞书。") }
+        if let job = model.harness.cron.jobs.first {
+            _ = await model.harness.runIsolatedCron(job)
+        }
+        model.inspectorTab = .schedule
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-schedule-multiws.png")
+        // Switch back to the first workspace; radarWS harness stays alive.
+        model.selectWorkspace(ws.path)
+
         _ = model.harness.team.requestShutdown("alice")
         for _ in 0..<60 { if model.harness.team.teammates["alice"]?.info.status == "stopped" { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
-        print("messages: \(session.record.messages.count), todos: \(session.record.todos.count), tasks: \(model.harness.tasks.list().count)")
-        model.harness.shutdown()
+        print("messages: \(session.record.messages.count), todos: \(session.record.todos.count), tasks: \(model.harness.tasks.list().count), workspaces: \(model.config.workspaces.count)")
+        model.shutdownAll()
         try? FileManager.default.removeItem(at: root)
         exit(0)
     }

@@ -38,8 +38,8 @@ struct ActivityEntry: Identifiable, Equatable {
 
 enum WakeReason: Equatable {
     case cron(CronJob)
-    case background(String)
-    case team(String)
+    case background(jobID: String, sessionID: UUID?)
+    case team(from: String, sessionID: UUID?)
 }
 
 /// s15: one harness that owns every mechanism and plugs them into the same loop.
@@ -72,8 +72,13 @@ final class Harness {
     var onStateChange: (() -> Void)?
     private(set) var activity: [ActivityEntry] = []
     private var subagentCounter = 0
+    private var cronTasks: [String: Task<Void, Never>] = [:]
     struct WeakRunner { weak var value: AgentRunner? }
     private(set) var runners: [WeakRunner] = []
+
+    var isBusy: Bool {
+        !cronTasks.isEmpty || background.runningCount > 0 || team.all.contains { $0.status == "working" }
+    }
 
     func track(_ r: AgentRunner) {
         runners.removeAll { $0.value == nil }
@@ -88,7 +93,8 @@ final class Harness {
                                      toolResultsDir: workspace.appendingPathComponent(".task_outputs/tool-results"))
         memory = MemoryStore(directory: workspace.appendingPathComponent(".memory"))
         tasks = TaskStore(directory: workspace.appendingPathComponent(".tasks"))
-        cron = CronScheduler(durableURL: workspace.appendingPathComponent(".scheduled_tasks.json"))
+        cron = CronScheduler(durableURL: workspace.appendingPathComponent(".scheduled_tasks.json"),
+                             runsURL: workspace.appendingPathComponent(".runtime/cron_runs.json"))
         workflows = WorkflowRuntime(store: workspace.appendingPathComponent(".runtime"), workflowsDir: workspace.appendingPathComponent("workflows"))
         skills = SkillLoader(directories: [workspace.appendingPathComponent("skills")] + extraSkillDirs)
         shellHooks = ShellHookManager(configURL: hooksConfigURL, workspace: workspace.standardizedFileURL)
@@ -119,15 +125,15 @@ final class Harness {
         background.onChange = changed
         background.onFinish = { [weak self] job in
             self?.log("后台", "\(job.id) \(job.status)：\(job.command.prefix(60))")
-            if self?.settings.autoWake == true { self?.onWake?(.background(job.id)) }
+            if self?.settings.autoWake == true { self?.onWake?(.background(jobID: job.id, sessionID: job.sessionID)) }
         }
         cron.onDue = { [weak self] job in
-            self?.log("定时", "触发 \(job.id)：\(job.prompt.prefix(60))")
-            self?.onWake?(.cron(job))
+            self?.dispatchCron(job)
         }
         team.bus.onDeliver = { [weak self] m in
-            self?.onStateChange?()
-            if m.to == "lead", self?.settings.autoWake == true { self?.onWake?(.team(m.from)) }
+            guard let self else { return }
+            self.onStateChange?()
+            if m.to == "lead", self.settings.autoWake { self.onWake?(.team(from: m.from, sessionID: self.team.leadSessionID)) }
         }
         shellHooks.log = { [weak self] t in self?.log("钩子", t) }
         shellHooks.onChange = changed
@@ -161,9 +167,93 @@ final class Harness {
 
     func shutdown() {
         cron.stop()
+        for (_, task) in cronTasks { task.cancel() }
+        cronTasks.removeAll()
+        for r in cron.runs where r.status == "running" {
+            cron.finishRun(r.id, status: "cancelled", summary: "Cancelled on shutdown")
+        }
         team.stopAll()
         mcp.disconnectAll()
         for j in background.all where j.status == "running" { background.cancel(j.id) }
+    }
+
+    @discardableResult
+    func cancelCron(_ id: String) -> String {
+        if let t = cronTasks.removeValue(forKey: id) {
+            t.cancel()
+            for r in cron.runs where r.jobID == id && r.status == "running" {
+                cron.finishRun(r.id, status: "cancelled", summary: "Cancelled by user")
+            }
+        }
+        return cron.cancel(id)
+    }
+
+    func dispatchCron(_ job: CronJob) {
+        log("定时", "触发 \(job.id)（\(job.mode.shortLabel)）：\(job.prompt.prefix(60))")
+        switch job.mode {
+        case .isolated:
+            guard !cron.isRunning(job.id) && cronTasks[job.id] == nil else {
+                log("定时", "跳过 \(job.id)：上一轮仍在运行")
+                return
+            }
+            cronTasks[job.id] = Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.runIsolatedCron(job)
+                self.cronTasks[job.id] = nil
+                self.onStateChange?()
+            }
+        case .session:
+            let runID = cron.beginRun(for: job)
+            onWake?(.cron(job))
+            cron.finishRun(runID, status: "completed", summary: "已投递至绑定会话")
+        }
+    }
+
+    @discardableResult
+    func triggerCronNow(_ id: String) -> Bool {
+        guard let job = cron.jobs.first(where: { $0.id == id }) else { return false }
+        dispatchCron(job)
+        return true
+    }
+
+    /// Runs one scheduled job in a fresh headless context so recurring automations never bloat interactive sessions.
+    @discardableResult
+    func runIsolatedCron(_ job: CronJob) async -> CronRunRecord? {
+        guard !cron.isRunning(job.id) else {
+            log("定时", "跳过 \(job.id)：上一轮仍在运行")
+            return nil
+        }
+        let runID = cron.beginRun(for: job)
+        var cfg = RunnerConfig()
+        cfg.name = "cron-\(job.id)"
+        cfg.role = .main
+        cfg.maxTurns = settings.maxTurns
+        cfg.useMemory = true
+        cfg.autoExtractMemory = false
+        cfg.stream = false
+        cfg.extraSystem = "You are executing scheduled automation \(job.id) in isolated headless mode (fresh context, no interactive user watching). Complete the task autonomously with tools, store cross-run state in workspace files if needed, run commands synchronously rather than leaving background jobs behind, and conclude with a concise summary."
+        let runner = AgentRunner(harness: self, config: cfg)
+        let agentLabel = cfg.name
+        runner.observer = { [weak self] e in
+            switch e {
+            case .toolStarted(_, let t, let i): self?.log(agentLabel, "→ \(t) \(i.jsonString().prefix(100))")
+            case .toolFinished(_, let t, let o, let err): self?.log(agentLabel, "\(err ? "✗" : "✓") \(t): \(o.prefix(100))")
+            default: break
+            }
+        }
+        do {
+            let out = try await runner.run("[Scheduled \(job.id)] \(job.prompt)")
+            let summary = out.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(completed with no text)" : out
+            cron.finishRun(runID, status: "completed", summary: summary, usage: runner.usage)
+            log("定时", "完成 \(job.id)：\(summary.prefix(100))")
+        } catch is CancellationError {
+            cron.finishRun(runID, status: "cancelled", summary: "已取消", usage: runner.usage)
+            log("定时", "已取消 \(job.id)")
+        } catch {
+            cron.finishRun(runID, status: "failed", summary: error.localizedDescription, usage: runner.usage)
+            log("定时", "失败 \(job.id)：\(error.localizedDescription)")
+        }
+        return cron.runs.first { $0.id == runID }
     }
 
     // MARK: Per-agent context
@@ -175,9 +265,15 @@ final class Harness {
 
     func pendingInjections(for runner: AgentRunner) -> [String] {
         var out: [String] = []
-        let results = background.collect(for: runner.name)
+        let results = background.collect(for: runner.name, sessionID: runner.effectiveRootSessionID)
         if !results.isEmpty { out.append("<background-results>\n" + results.joined(separator: "\n\n") + "\n</background-results>") }
-        if runner.config.role != .subagent {
+        let canReceiveTeamEvents: Bool = {
+            if runner.config.role == .subagent { return false }
+            if runner.name != "lead" { return true }
+            guard let owner = team.leadSessionID, let current = runner.effectiveRootSessionID else { return true }
+            return owner == current
+        }()
+        if canReceiveTeamEvents {
             let inbox = team.bus.drain(runner.name).filter { $0.type != "shutdown_request" }
             if !inbox.isEmpty {
                 out.append("<team-events>\n" + inbox.map { "[\($0.type) from \($0.from)\($0.requestID.map { ", request_id=\($0)" } ?? "")] \($0.content)" }.joined(separator: "\n\n") + "\n</team-events>")
@@ -210,7 +306,7 @@ final class Harness {
             Subagents: use `task` to delegate an isolated subtask; it runs with fresh context and returns only its summary.
             Task graph: durable or dependency-ordered work goes in create_task/update_task/claim_task/complete_task (stored in .tasks/).
             Background: for slow commands call bash with run_in_background=true; results arrive later in <background-results>.
-            Scheduling: schedule_cron runs a prompt on a 5-field cron schedule.
+            Scheduling: schedule_cron runs a prompt on a 5-field cron schedule (default mode='isolated' runs each trigger in a clean headless context; mode='session' posts into the current session).
             Teams: spawn_teammate creates persistent teammates that claim tasks (require_plan makes them submit a plan first; approve or reject with review_plan, or ask for one with request_plan); bind a task to an isolated directory with create_worktree before teammates claim it. Team results arrive in <team-events>.
             Context: call `compact` when the conversation gets long.
             """)
@@ -261,7 +357,7 @@ final class Harness {
                 return .block(r)
             case .ask(let r):
                 guard let handler = self.approvalHandler else { return .block("\(r)（没有审批通道）") }
-                let answer = await handler(ApprovalRequest(agentName: call.agentName, toolName: call.name, input: call.input, reason: r))
+                let answer = await handler(ApprovalRequest(agentName: call.agentName, toolName: call.name, input: call.input, reason: r, sessionID: call.sessionID, workspacePath: self.workspace.path))
                 switch answer {
                 case .allowOnce: return .proceed
                 case .allowAlways: self.alwaysAllowed.insert(call.name); return .proceed
@@ -292,6 +388,8 @@ final class Harness {
         cfg.useMemory = false
         cfg.stream = false
         cfg.onlyTools = ["bash", "read_file", "write_file", "edit_file", "glob", "load_skill", "check_background"]
+        cfg.rootSessionID = parent.rootSessionID ?? parent.sessionID
+        cfg.rootAgentName = parent.rootAgentName ?? rootAgent(parent.agentName)
         let sub = AgentRunner(harness: self, config: cfg)
         sub.cwdOverride = parent.cwd
         let name = cfg.name

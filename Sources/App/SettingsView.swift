@@ -253,13 +253,31 @@ struct GeneralSettingsView: View {
     var body: some View {
         Form {
             Section("工作区") {
-                HStack {
-                    Text(model.config.workspacePath).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Button("选择…") { pickWorkspace() }
-                    Button("打开") { model.revealWorkspace() }
+                ForEach(model.config.workspaces, id: \.self) { ws in
+                    let active = ws == model.config.workspacePath
+                    HStack(spacing: 8) {
+                        Image(systemName: active ? "folder.fill" : "folder")
+                            .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                        Text(ws).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        if active {
+                            Text("当前").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                        } else {
+                            Button("切换") { model.selectWorkspace(ws) }
+                        }
+                        Button("打开") { model.revealWorkspace(ws) }
+                        if model.config.workspaces.count > 1 {
+                            Button("移除", role: .destructive) { model.removeWorkspace(ws) }
+                        }
+                    }
                 }
-                Text("任务图、记忆、技能、工作流、定时任务都存放在工作区里（.tasks/、.memory/、skills/ 等）").font(.caption).foregroundStyle(.secondary)
+                HStack {
+                    Button("添加工作区…") { model.pickAndAddWorkspace() }
+                    Spacer()
+                }
+                Text("每个会话绑定所属工作区；切换工作区不会停止其他工作区的会话、后台任务或定时任务（.tasks/、.memory/、skills/、.scheduled_tasks.json 按工作区独立存放）。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("权限") {
                 Picker("模式", selection: binding(\.permissionMode)) { ForEach(PermissionMode.allCases) { Text($0.displayName).tag($0) } }
@@ -287,15 +305,6 @@ struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
-    }
-
-    private func pickWorkspace() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.directoryURL = URL(fileURLWithPath: model.config.workspacePath)
-        if panel.runModal() == .OK, let url = panel.url { model.setWorkspace(url) }
     }
 }
 
@@ -331,8 +340,8 @@ struct HooksSettingsView: View {
                 Text("当前配置文件有问题，钩子未加载：" + model.harness.shellHooks.errors.joined(separator: "；")).font(.caption).foregroundStyle(.orange)
             }
             HStack {
-                Button("保存并生效") { problems = model.harness.shellHooks.save(text: text); saved = problems.isEmpty; model.bump() }
-                Button("重新加载") { model.harness.shellHooks.load(); text = model.harness.shellHooks.rawText; problems = []; saved = false }
+                Button("保存并生效") { problems = model.saveShellHooks(text); saved = problems.isEmpty }
+                Button("重新加载") { model.reloadShellHooks(); text = model.harness.shellHooks.rawText; problems = []; saved = false }
                 Button("插入示例") { text = ShellHookConfig.example; saved = false }
                 Spacer()
                 Text("当前已加载 \(model.harness.shellHooks.config.totalCount) 个").font(.caption).foregroundStyle(.secondary)

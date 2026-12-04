@@ -556,35 +556,90 @@ struct SchedulePanel: View {
     @State private var cron = "0 9 * * 1-5"
     @State private var prompt = ""
     @State private var recurring = true
+    @State private var mode: CronMode = .isolated
+    @State private var expandedRun: String?
 
     var body: some View {
         let _ = model.stateVersion
         let sched = model.harness.cron
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                PanelHeader(title: "定时任务", subtitle: "5 段 cron（分 时 日 月 周，本地时间）；到点把提示送进当前会话")
+                PanelHeader(title: "定时任务", subtitle: "5 段 cron（分 时 日 月 周，本地时间）；默认独立新上下文运行，不污染聊天会话")
                 TextField("cron 表达式", text: $cron).font(.callout.monospaced())
                 if let err = Cron.validate(cron) { Text(err).font(.caption).foregroundStyle(.red) }
                 TextField("要执行的提示", text: $prompt)
+                Picker("执行方式", selection: $mode) {
+                    ForEach(CronMode.allCases) { m in Text(m.displayName).tag(m) }
+                }
                 Toggle("重复执行", isOn: $recurring)
                 Button("添加") {
-                    do { _ = try sched.schedule(cron: cron, prompt: prompt, recurring: recurring); prompt = "" }
-                    catch { model.lastError = error.localizedDescription }
-                }.disabled(Cron.validate(cron) != nil || prompt.isEmpty)
+                    do {
+                        let sid = mode == .session ? model.selectedSession?.id : nil
+                        _ = try sched.schedule(cron: cron, prompt: prompt, recurring: recurring, mode: mode, sessionID: sid)
+                        prompt = ""
+                    } catch { model.lastError = error.localizedDescription }
+                }.disabled(Cron.validate(cron) != nil || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Divider()
                 if sched.jobs.isEmpty { Text("暂无定时任务").foregroundStyle(.secondary) }
                 ForEach(sched.jobs) { j in
+                    let running = sched.isRunning(j.id)
                     HStack(alignment: .top) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(j.cron).font(.callout.monospaced().bold())
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(j.cron).font(.callout.monospaced().bold())
+                                Text(j.mode.shortLabel)
+                                    .font(.caption2)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                                if running { ProgressView().controlSize(.small) }
+                            }
                             Text(j.prompt).font(.callout)
                             Text("\(j.recurring ? "重复" : "一次") · \(j.durable ? "持久" : "仅本次运行") · 上次 \(j.lastFired ?? "未触发")").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button { sched.cancel(j.id) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                        Button("立即运行") { model.harness.triggerCronNow(j.id) }
+                            .controlSize(.small)
+                            .disabled(running)
+                        Button { model.harness.cancelCron(j.id) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
                     }
                     .padding(8)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.07)))
+                }
+                if !sched.runs.isEmpty {
+                    Divider()
+                    Text("最近执行记录").font(.subheadline.bold())
+                    ForEach(sched.runs.prefix(20)) { r in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                if r.status == "running" {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: r.status == "completed" ? "checkmark.circle.fill" : r.status == "failed" ? "xmark.circle.fill" : "minus.circle")
+                                        .foregroundStyle(r.status == "completed" ? .green : r.status == "failed" ? .red : .secondary)
+                                }
+                                Text(r.jobID).font(.caption.monospaced())
+                                Text(r.mode.shortLabel).font(.caption2).foregroundStyle(.secondary)
+                                Spacer()
+                                Text(r.startedAt, format: .dateTime.month().day().hour().minute().second())
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            if !r.summary.isEmpty {
+                                Text(r.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(expandedRun == r.id ? nil : 2)
+                                    .textSelection(.enabled)
+                            }
+                            if r.usage.input + r.usage.output > 0 {
+                                Text("tokens \(r.usage.input)/\(r.usage.output)")
+                                    .font(.caption2).foregroundStyle(.tertiary)
+                            }
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.05)))
+                        .onTapGesture { expandedRun = expandedRun == r.id ? nil : r.id }
+                    }
                 }
             }.padding(12)
         }

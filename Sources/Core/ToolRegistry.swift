@@ -5,6 +5,8 @@ struct ToolContext {
     var agentName: String
     var depth: Int = 0
     var sessionID: UUID? = nil
+    var rootSessionID: UUID? = nil
+    var rootAgentName: String? = nil
 }
 
 typealias ToolHandler = @MainActor (JSONValue, ToolContext) async throws -> String

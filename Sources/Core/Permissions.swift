@@ -46,6 +46,8 @@ struct ApprovalRequest: Identifiable {
     var toolName: String
     var input: JSONValue
     var reason: String
+    var sessionID: UUID? = nil
+    var workspacePath: String = ""
     var date = Date()
 }
 
@@ -125,6 +127,7 @@ struct ToolCallInfo {
     var input: JSONValue
     var agentName: String
     var cwd: URL
+    var sessionID: UUID? = nil
 }
 
 enum PreToolOutcome: Equatable { case proceed, block(String), modify(JSONValue) }

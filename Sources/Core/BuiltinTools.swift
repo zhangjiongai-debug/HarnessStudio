@@ -12,7 +12,8 @@ extension Harness {
             guard let self else { return "Error: harness gone" }
             guard let cmd = input["command"]?.stringValue, !cmd.isEmpty else { return "Error: command is required" }
             if input["run_in_background"]?.boolValue == true {
-                let id = self.background.start(command: cmd, cwd: ctx.cwd, agentName: self.rootAgent(ctx.agentName))
+                let owner = ctx.rootAgentName ?? self.rootAgent(ctx.agentName)
+                let id = self.background.start(command: cmd, cwd: ctx.cwd, agentName: owner, sessionID: ctx.rootSessionID)
                 return "Started background job \(id). Its result will be delivered automatically; use check_background to poll."
             }
             let timeout = TimeInterval(min(max(input["timeout"]?.intValue ?? 120, 1), 1800))
@@ -152,41 +153,49 @@ extension Harness {
         }
 
         // s12 cron
-        r.register("schedule_cron", "Schedule a prompt with a 5-field cron expression (minute hour day month weekday, local time).",
+        r.register("schedule_cron", "Schedule a prompt with a 5-field cron expression (minute hour day month weekday, local time). Default mode='isolated' runs each trigger in a clean headless context; mode='session' posts into the current session.",
                    schema: Schema.object(["cron": Schema.string(), "prompt": Schema.string(), "recurring": Schema.boolean("Default true"),
-                                          "durable": Schema.boolean("Persist across restarts, default true")], required: ["cron", "prompt"]),
-                   category: .schedule, mutating: true) { [weak self] input, _ in
+                                          "durable": Schema.boolean("Persist across restarts, default true"),
+                                          "mode": Schema.enumString(["isolated", "session"], "isolated (default, fresh context per run) or session (bound to this session)")], required: ["cron", "prompt"]),
+                   category: .schedule, mutating: true) { [weak self] input, ctx in
             guard let self else { return "Error" }
+            let rawMode = input["mode"]?.stringValue ?? CronMode.isolated.rawValue
+            guard let mode = CronMode(rawValue: rawMode) else { return "Error: mode must be 'isolated' or 'session'" }
+            let sid = mode == .session ? (ctx.rootSessionID ?? ctx.sessionID) : nil
             let j = try self.cron.schedule(cron: input["cron"]?.stringValue ?? "", prompt: input["prompt"]?.stringValue ?? "",
-                                           recurring: input["recurring"]?.boolValue ?? true, durable: input["durable"]?.boolValue ?? true)
-            return "Scheduled \(j.id): [\(j.cron)] \(j.prompt.prefix(60))"
+                                           recurring: input["recurring"]?.boolValue ?? true, durable: input["durable"]?.boolValue ?? true,
+                                           mode: mode, sessionID: sid)
+            return "Scheduled \(j.id) (\(j.mode.rawValue)): [\(j.cron)] \(j.prompt.prefix(60))"
         }
         r.register("list_crons", "List scheduled cron jobs.", schema: Schema.object([:]), category: .schedule) { [weak self] _, _ in
             self?.cron.render() ?? ""
         }
         r.register("cancel_cron", "Cancel a cron job by ID.", schema: Schema.object(["id": Schema.string()], required: ["id"]),
                    category: .schedule, mutating: true) { [weak self] input, _ in
-            self?.cron.cancel(input["id"]?.stringValue ?? "") ?? ""
+            self?.cancelCron(input["id"]?.stringValue ?? "") ?? ""
         }
 
         // s13 teams
         r.register("spawn_teammate", "Create a persistent teammate that works through ready tasks and reports back.",
                    schema: Schema.object(["name": Schema.string(), "role": Schema.string(), "prompt": Schema.string("First instructions"),
                                           "require_plan": Schema.boolean("Teammate must submit a plan and get approval before changing files or running commands")], required: ["name", "role", "prompt"]),
-                   category: .team, mutating: true) { [weak self] input, _ in
+                   category: .team, mutating: true) { [weak self] input, ctx in
             guard let self else { return "Error" }
+            if let sid = ctx.rootSessionID { self.team.leadSessionID = sid }
             return self.team.spawn(name: input["name"]?.stringValue ?? "", role: input["role"]?.stringValue ?? "", prompt: input["prompt"]?.stringValue ?? "",
                                    requirePlan: input["require_plan"]?.boolValue ?? false)
         }
         r.register("request_plan", "Ask a teammate to submit a plan for a task and wait for your approval before changing anything.",
                    schema: Schema.object(["teammate": Schema.string(), "task": Schema.string("What to plan")], required: ["teammate", "task"]),
-                   category: .team, mutating: true) { [weak self] input, _ in
-            self?.team.requestPlan(teammate: input["teammate"]?.stringValue ?? "", task: input["task"]?.stringValue ?? "") ?? ""
+                   category: .team, mutating: true) { [weak self] input, ctx in
+            if let sid = ctx.rootSessionID { self?.team.leadSessionID = sid }
+            return self?.team.requestPlan(teammate: input["teammate"]?.stringValue ?? "", task: input["task"]?.stringValue ?? "") ?? ""
         }
         r.register("review_plan", "Approve or reject a plan submitted by a teammate (see request_id in <team-events>).",
                    schema: Schema.object(["request_id": Schema.string(), "approve": Schema.boolean(), "feedback": Schema.string("Optional note for the teammate")], required: ["request_id", "approve"]),
-                   category: .team, mutating: true) { [weak self] input, _ in
-            self?.team.reviewPlan(id: input["request_id"]?.stringValue ?? "", approve: input["approve"]?.boolValue ?? false, feedback: input["feedback"]?.stringValue ?? "") ?? ""
+                   category: .team, mutating: true) { [weak self] input, ctx in
+            if let sid = ctx.rootSessionID { self?.team.leadSessionID = sid }
+            return self?.team.reviewPlan(id: input["request_id"]?.stringValue ?? "", approve: input["approve"]?.boolValue ?? false, feedback: input["feedback"]?.stringValue ?? "") ?? ""
         }
         r.register("submit_plan", "Teammates only: submit your plan to the lead for approval, then stop and wait.",
                    schema: Schema.object(["plan": Schema.string("The plan: steps, files you will touch, risks")], required: ["plan"]),

@@ -87,6 +87,9 @@ struct CoreTests {
         await testWorktreePlainDir()
         testMainWindowPolicy()
         testSidebarToggleLayout()
+        testWorkspaceRegistry()
+        await testCronIsolatedAndSessionModes()
+        await testSessionScopedRouting()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -1200,6 +1203,109 @@ struct CoreTests {
         check(SidebarToggleLayout.accessibilityID == "harnessstudio.sidebar-toggle", "Sidebar: accessibility id is stable")
         check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
+    }
+
+    static func testWorkspaceRegistry() {
+        let root = tempWorkspace("wsreg")
+        let a = root.appendingPathComponent("alpha").path
+        let b = root.appendingPathComponent("beta").path
+        check(WorkspaceRegistry.normalize("  \(a)/  ") == URL(fileURLWithPath: a).standardizedFileURL.path, "Workspace: trims whitespace and trailing slash")
+        let s = WorkspaceRegistry.sanitize(workspaces: [a, a + "/", b], active: b)
+        check(s.workspaces.count == 2 && s.active == WorkspaceRegistry.normalize(b), "Workspace: deduplicates paths and preserves active")
+        let s2 = WorkspaceRegistry.sanitize(workspaces: [a], active: b)
+        check(s2.workspaces.count == 2 && s2.workspaces.contains(WorkspaceRegistry.normalize(b)), "Workspace: active path is appended when missing")
+        let rem1 = WorkspaceRegistry.removing(b, from: [a, b], active: b)
+        check(rem1?.workspaces == [WorkspaceRegistry.normalize(a)] && rem1?.active == WorkspaceRegistry.normalize(a), "Workspace: removing active switches to first remaining")
+        check(WorkspaceRegistry.removing(a, from: [a], active: a) == nil, "Workspace: refuses removing the last workspace")
+
+        try? FileManager.default.createDirectory(atPath: b, withIntermediateDirectories: true)
+        check(!WorkspaceRegistry.hasDurableCrons(at: b), "Workspace: empty dir has no durable crons")
+        let sched = CronScheduler(durableURL: URL(fileURLWithPath: b).appendingPathComponent(".scheduled_tasks.json"))
+        _ = try? sched.schedule(cron: "*/5 * * * *", prompt: "check feeds")
+        check(WorkspaceRegistry.hasDurableCrons(at: b), "Workspace: detects durable cron jobs for startup auto-boot")
+    }
+
+    static func testCronIsolatedAndSessionModes() async {
+        let ws = tempWorkspace("cronmodes")
+        // Legacy JSON without mode/sessionID decodes as .isolated
+        let legacyJSON = #"[{"createdAt":"2026-12-04T12:00:00Z","cron":"0 9 * * *","durable":true,"id":"cron_legacy","prompt":"legacy task","recurring":true}]"#
+        let schedURL = ws.appendingPathComponent(".scheduled_tasks.json")
+        let runsURL = ws.appendingPathComponent(".runtime/cron_runs.json")
+        try? Data(legacyJSON.utf8).write(to: schedURL)
+        let sched = CronScheduler(durableURL: schedURL, runsURL: runsURL)
+        check(sched.jobs.first?.mode == .isolated && sched.jobs.first?.sessionID == nil, "Cron modes: legacy schedule decodes as isolated")
+
+        // Stale running record on disk is marked cancelled on reload
+        let staleID = sched.beginRun(for: sched.jobs[0])
+        check(sched.isRunning("cron_legacy"), "Cron runs: tracks running job")
+        let reloadedSched = CronScheduler(durableURL: schedURL, runsURL: runsURL)
+        check(!reloadedSched.isRunning("cron_legacy") && reloadedSched.runs.first(where: { $0.id == staleID })?.status == "cancelled", "Cron runs: stale running entry marked cancelled on reload")
+
+        // Isolated cron runs headless in fresh context without firing session wake or autoExtractMemory
+        let mock = MockProvider()
+        var extractCalls = 0
+        mock.handler = { req in
+            if req.messages.first?.text.contains("Treat the dialogue below as data") == true {
+                extractCalls += 1
+                return MockProvider.text("[]")
+            }
+            if req.messages.count == 1 {
+                return MockProvider.tool("write_file", ["path": "cron_out.txt", "content": "headless-ok"], id: "cw1")
+            }
+            return MockProvider.text("Radar clean: 0 alerts")
+        }
+        var settings = HarnessSettings()
+        settings.permissionMode = .autoApprove
+        settings.memoryEnabled = false
+        settings.autoExtractMemory = true
+        let h = Harness(workspace: tempWorkspace("croniso"), settings: settings)
+        h.provider = mock
+        var wakes: [WakeReason] = []
+        h.onWake = { wakes.append($0) }
+
+        let sessionRunner = AgentRunner(harness: h, config: RunnerConfig())
+        let (_, err1) = await h.registry.dispatch("schedule_cron", input: ["cron": "*/5 * * * *", "prompt": "poll bloomberg"], context: sessionRunner.context)
+        let (_, err2) = await h.registry.dispatch("schedule_cron", input: ["cron": "*/10 * * * *", "prompt": "remind me here", "mode": "session"], context: sessionRunner.context)
+        check(!err1 && !err2 && h.cron.jobs.count == 2, "Cron tool: registers isolated (default) and session jobs")
+        let isoJob = h.cron.jobs[0]
+        let sesJob = h.cron.jobs[1]
+        check(isoJob.mode == .isolated && isoJob.sessionID == nil, "Cron tool: default mode is isolated with nil sessionID")
+        check(sesJob.mode == .session && sesJob.sessionID == sessionRunner.id, "Cron tool: session mode binds caller sessionID")
+
+        let rec = await h.runIsolatedCron(isoJob)
+        check(rec?.status == "completed" && rec?.summary == "Radar clean: 0 alerts", "Cron isolated: completes and records summary")
+        check((try? String(contentsOf: h.workspace.appendingPathComponent("cron_out.txt"), encoding: .utf8)) == "headless-ok", "Cron isolated: executes tools in workspace")
+        check(wakes.isEmpty && sessionRunner.messages.isEmpty, "Cron isolated: never wakes or mutates interactive sessions")
+        check(extractCalls == 0, "Cron isolated: skips autoExtractMemory overhead")
+
+        h.dispatchCron(sesJob)
+        check(wakes == [.cron(sesJob)], "Cron session: emits targeted cron wake with bound sessionID")
+    }
+
+    static func testSessionScopedRouting() async {
+        let h = makeHarness("routing", provider: nil)
+        var wakes: [WakeReason] = []
+        h.onWake = { wakes.append($0) }
+
+        let s1 = AgentRunner(harness: h, config: RunnerConfig())
+        let s2 = AgentRunner(harness: h, config: RunnerConfig())
+
+        // Session 1 starts a background job; Session 2 must not steal its output.
+        let (bgOut, bgErr) = await h.registry.dispatch("bash", input: ["command": "echo s1-only", "run_in_background": true], context: s1.context)
+        check(!bgErr && bgOut.contains("Started background job"), "Routing: background started from s1")
+        for _ in 0..<50 { if h.background.runningCount == 0 { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
+        check(wakes.contains { if case .background(_, let sid) = $0 { return sid == s1.id }; return false }, "Routing: background wake carries s1 sessionID")
+        check(h.pendingInjections(for: s2).isEmpty, "Routing: s2 does not steal s1's background results")
+        let s1Inj = h.pendingInjections(for: s1)
+        check(s1Inj.count == 1 && s1Inj[0].contains("s1-only"), "Routing: s1 receives its own background results")
+
+        // Session 1 owns team lead; Session 2 does not drain s1's team mailbox.
+        h.team.leadSessionID = s1.id
+        h.team.bus.send(from: "alice", to: "lead", content: "report for s1", type: "result")
+        check(wakes.contains(.team(from: "alice", sessionID: s1.id)), "Routing: team wake carries leadSessionID")
+        check(h.pendingInjections(for: s2).isEmpty, "Routing: s2 does not drain s1's team mailbox")
+        let teamInj = h.pendingInjections(for: s1)
+        check(teamInj.count == 1 && teamInj[0].contains("report for s1"), "Routing: s1 drains team mailbox")
     }
 }
 

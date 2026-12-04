@@ -154,8 +154,57 @@ struct SidebarView: View {
     var body: some View {
         let _ = model.stateVersion
         List(selection: $model.selectedSessionID) {
+            Section {
+                ForEach(model.config.workspaces, id: \.self) { ws in
+                    let active = ws == model.config.workspacePath
+                    let busy = model.isWorkspaceRunning(ws)
+                    let crons = model.workspaceCronCount(ws)
+                    Button {
+                        model.selectWorkspace(ws)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: active ? "folder.fill" : "folder")
+                                .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                            Text(URL(fileURLWithPath: ws).lastPathComponent)
+                                .fontWeight(active ? .semibold : .regular)
+                                .lineLimit(1)
+                            Spacer()
+                            if busy {
+                                ProgressView().controlSize(.small)
+                            }
+                            if crons > 0 {
+                                HStack(spacing: 2) {
+                                    Image(systemName: "clock")
+                                    Text("\(crons)")
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(ws)
+                    .contextMenu {
+                        Button("在此工作区新建会话") { model.newSession(in: ws, select: true) }
+                        Button("在 Finder 中打开") { model.revealWorkspace(ws) }
+                        Divider()
+                        Button("移除工作区", role: .destructive) { model.removeWorkspace(ws) }
+                            .disabled(model.config.workspaces.count <= 1)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("工作区")
+                    Spacer()
+                    Button { model.pickAndAddWorkspace() } label: { Image(systemName: "plus") }
+                        .buttonStyle(.borderless)
+                        .help("添加工作区")
+                }
+            }
+
             Section("会话") {
-                ForEach(model.sessions) { s in
+                ForEach(model.currentWorkspaceSessions) { s in
                     SessionRow(session: s)
                         .tag(s.id)
                         .contextMenu {

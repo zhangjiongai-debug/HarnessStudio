@@ -116,7 +116,7 @@ struct ChatView: View {
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("HarnessStudio").font(.largeTitle.bold())
-            Text("工作区：\(model.config.workspacePath)").foregroundStyle(.secondary)
+            Text("工作区：\(session.workspacePath)").foregroundStyle(.secondary)
             Text("直接输入任务即可。可用命令：").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
                 Text("/goal <完成条件>　设定目标，由独立评估器判断是否完成")
@@ -839,7 +839,10 @@ struct ApprovalCard: View {
                 Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
                 Text("需要审批：\(r.reason)").bold()
                 Spacer()
-                Text("来自 \(r.agentName)").font(.caption).foregroundStyle(.secondary)
+                let source = (!r.workspacePath.isEmpty && model.config.workspaces.count > 1)
+                    ? "\(URL(fileURLWithPath: r.workspacePath).lastPathComponent) · \(r.agentName)"
+                    : r.agentName
+                Text("来自 \(source)").font(.caption).foregroundStyle(.secondary)
             }
             Text("\(r.toolName)  \(r.input["command"]?.stringValue ?? r.input["path"]?.stringValue ?? r.input.jsonString())")
                 .font(.callout.monospaced()).lineLimit(4).textSelection(.enabled)

@@ -2,9 +2,10 @@ import SwiftUI
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @State private var columnVisibility = NavigationSplitViewVisibility.automatic
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 360)
         } detail: {
@@ -19,21 +20,82 @@ struct ContentView: View {
             InspectorView()
                 .inspectorColumnWidth(min: 320, ideal: 400, max: 620)
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                SettingsLink { Label("设置", systemImage: "gearshape") }
-
-                Button {
-                    model.showInspector.toggle()
-                } label: {
-                    Label("检查器", systemImage: "sidebar.right")
-                }
-                .help("显示/隐藏检查器（⌥⌘I）")
-            }
+        .toolbar { windowToolbar }
+        .modifier(HideDefaultSidebarToggle())
+        .onReceive(NotificationCenter.default.publisher(for: .harnessToggleSidebar)) { _ in
+            toggleSidebar()
         }
         .alert("提示", isPresented: Binding(get: { model.lastError != nil }, set: { if !$0 { model.lastError = nil } })) {
             Button("好") { model.lastError = nil }
         } message: { Text(model.lastError ?? "") }
+    }
+
+    private func toggleSidebar() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+        }
+    }
+
+    private var sidebarToggleButton: some View {
+        Button(action: toggleSidebar) {
+            ToolbarHoverIcon(title: "侧边栏", systemImage: "sidebar.left")
+        }
+        .buttonStyle(.plain)
+        .help("显示/隐藏侧边栏（⌃⌘S）")
+    }
+
+    private var settingsToolbarLink: some View {
+        SettingsLink {
+            ToolbarHoverIcon(title: "设置", systemImage: "gearshape")
+        }
+        .buttonStyle(.plain)
+        .help("设置")
+    }
+
+    private var inspectorToolbarButton: some View {
+        Button {
+            model.showInspector.toggle()
+        } label: {
+            ToolbarHoverIcon(title: "检查器", systemImage: "sidebar.right")
+        }
+        .buttonStyle(.plain)
+        .help("显示/隐藏检查器（⌥⌘I）")
+    }
+
+    @ToolbarContentBuilder
+    private var windowToolbar: some ToolbarContent {
+        // macOS 26+ paints a shared glass plate behind toolbar items even at rest.
+        if #available(macOS 26.0, *) {
+            ToolbarItem(placement: .navigation) { sidebarToggleButton }
+                .sharedBackgroundVisibility(.hidden)
+            ToolbarItemGroup(placement: .primaryAction) {
+                settingsToolbarLink
+                inspectorToolbarButton
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else if #available(macOS 15.0, *) {
+            ToolbarItem(placement: .navigation) { sidebarToggleButton }
+            ToolbarItemGroup(placement: .primaryAction) {
+                settingsToolbarLink
+                inspectorToolbarButton
+            }
+        } else {
+            ToolbarItemGroup(placement: .primaryAction) {
+                settingsToolbarLink
+                inspectorToolbarButton
+            }
+        }
+    }
+}
+
+/// The system sidebar toggle keeps its own glass plate. Replace it on macOS 15+.
+private struct HideDefaultSidebarToggle: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content.toolbar(removing: .sidebarToggle)
+        } else {
+            content
+        }
     }
 }
 

@@ -266,7 +266,7 @@ struct ChatView: View {
                 .foregroundStyle(permissionMode == .autoApprove ? Color.orange : Color.primary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(Capsule().fill(Color.primary.opacity(showPermissionPicker ? 0.14 : 0.08)))
+                .hoverFill(Capsule(), opacity: 0.08)
         }
         .buttonStyle(.plain)
         .layoutPriority(1)
@@ -314,7 +314,7 @@ struct ChatView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .frame(maxWidth: 220)
-            .background(Capsule().fill(Color.primary.opacity(showModelPicker ? 0.14 : 0.08)))
+            .hoverFill(Capsule(), opacity: 0.08)
         }
         .buttonStyle(.plain)
         .layoutPriority(-1)

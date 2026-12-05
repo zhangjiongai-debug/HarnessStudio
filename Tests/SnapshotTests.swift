@@ -115,8 +115,13 @@ struct SnapshotTests {
         snapshot(SkillEditorView(session: skillSession, onSaved: {}).frame(width: 680, height: 520), size: CGSize(width: 680, height: 520), path: "/tmp/harnessstudio-skill-editor.png")
 
         // Multi-workspace (named creation under workspaces/) + isolated cron schedule panel check.
-        _ = try? model.createWorkspace(named: "fin-radar", select: true)
+        let radarURL = (try? model.createWorkspace(named: "fin-radar", select: true)) ?? workspacesRoot.appendingPathComponent("fin-radar")
         _ = try? model.createWorkspace(named: "quant-lab", select: false)
+        let radar = WorkspaceRegistry.normalize(radarURL.path)
+        _ = model.newSession(title: "生成分层规格示意图", in: radar, select: false)
+        _ = model.newSession(title: "生成规格示意图", in: radar, select: false)
+        let quant = WorkspaceRegistry.normalize(workspacesRoot.appendingPathComponent("quant-lab").path)
+        _ = model.newSession(title: "生成 30×30×150 mm 模型", in: quant, select: false)
         snapshot(NewWorkspaceSheet().environmentObject(model), size: CGSize(width: 420, height: 200), path: "/tmp/harnessstudio-new-workspace.png")
         _ = try? model.harness.cron.schedule(cron: "*/5 * * * *", prompt: "抓取彭博与路透公开快讯，筛选重要异动发飞书", mode: .isolated)
         mock.handler = { _ in MockProvider.text("本轮新增 3 条快讯，1 条 P1 已推送飞书。") }

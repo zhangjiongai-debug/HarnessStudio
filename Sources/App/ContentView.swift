@@ -183,9 +183,27 @@ private struct SidebarToggleInstaller: NSViewRepresentable {
 struct SidebarView: View {
     @EnvironmentObject var model: AppModel
     @AppStorage("sidebar.workspacesExpanded") private var workspacesExpanded = true
+    // 记录被折叠的工作区；未记录的工作区默认展开其会话。
+    @AppStorage("sidebar.collapsedWorkspaces") private var collapsedStore = ""
     @State private var renaming: UUID?
     @State private var renameText = ""
     @State private var trashingWorkspace: String?
+
+    private var collapsedWorkspaces: Set<String> {
+        Set(collapsedStore.split(separator: "\n").map(String.init))
+    }
+
+    private func isExpanded(_ ws: String) -> Bool { !collapsedWorkspaces.contains(ws) }
+
+    private func setExpanded(_ expanded: Bool, for ws: String) {
+        var set = collapsedWorkspaces
+        if expanded { set.remove(ws) } else { set.insert(ws) }
+        collapsedStore = set.sorted().joined(separator: "\n")
+    }
+
+    private func reveal(_ ws: String) {
+        if !isExpanded(ws) { setExpanded(true, for: ws) }
+    }
 
     var body: some View {
         let _ = model.stateVersion
@@ -206,6 +224,11 @@ struct SidebarView: View {
                 if workspacesExpanded {
                     ForEach(model.config.workspaces, id: \.self) { ws in
                         workspaceRow(ws)
+                        if isExpanded(ws) {
+                            ForEach(model.sessions(in: ws)) { s in
+                                sessionRow(s, in: ws)
+                            }
+                        }
                     }
                 }
             } header: {
@@ -249,18 +272,6 @@ struct SidebarView: View {
                 }
             }
 
-            Section("会话") {
-                ForEach(model.currentWorkspaceSessions) { s in
-                    SessionRow(session: s)
-                        .tag(s.id)
-                        .contextMenu {
-                            Button("重命名") { renaming = s.id; renameText = s.record.title }
-                            Button("复制") { model.duplicateSession(s.id) }
-                            Divider()
-                            Button("删除", role: .destructive) { model.deleteSession(s.id) }
-                        }
-                }
-            }
             Section("任务图") {
                 let tasks = model.harness.tasks.list()
                 if tasks.isEmpty {
@@ -333,34 +344,60 @@ struct SidebarView: View {
         let busy = model.isWorkspaceRunning(ws)
         let crons = model.workspaceCronCount(ws)
         let isDefault = model.isDefaultWorkspace(ws)
-        Button {
-            model.selectWorkspace(ws)
-        } label: {
-            HStack(spacing: 6) {
-                Image(systemName: active ? "folder.fill" : "folder")
-                    .foregroundStyle(active ? Color.accentColor : Color.secondary)
-                Text(URL(fileURLWithPath: ws).lastPathComponent)
-                    .fontWeight(active ? .semibold : .regular)
-                    .lineLimit(1)
-                Spacer()
-                if busy {
-                    ProgressView().controlSize(.small)
+        let expanded = isExpanded(ws)
+        let count = model.sessions(in: ws).count
+        HStack(spacing: 6) {
+            // 左侧的箭头和文件夹图标只负责展开/折叠，点名字才是切换工作区。
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { setExpanded(!expanded, for: ws) }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 10)
+                    Image(systemName: active ? "folder.fill" : "folder")
+                        .foregroundStyle(active ? Color.accentColor : Color.secondary)
                 }
-                if crons > 0 {
-                    HStack(spacing: 2) {
-                        Image(systemName: "clock")
-                        Text("\(crons)")
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                }
+                .contentShape(Rectangle())
             }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .help(expanded ? "折叠会话" : "展开会话")
+            Button {
+                model.selectWorkspace(ws)
+            } label: {
+                HStack(spacing: 6) {
+                    Text(URL(fileURLWithPath: ws).lastPathComponent)
+                        .fontWeight(active ? .semibold : .regular)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if busy { ProgressView().controlSize(.small) }
+                    if crons > 0 {
+                        HStack(spacing: 2) {
+                            Image(systemName: "clock")
+                            Text("\(crons)")
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    }
+                    Text("\(count)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 0.5)
+                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
+                        .help("\(count) 个会话")
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
         .help((ws as NSString).abbreviatingWithTildeInPath)
         .contextMenu {
-            Button("在此工作区新建会话") { model.newSession(in: ws, select: true) }
+            Button("在此工作区新建会话") { reveal(ws); model.newSession(in: ws, select: true) }
+            Button(expanded ? "折叠会话" : "展开会话") {
+                withAnimation(.easeInOut(duration: 0.15)) { setExpanded(!expanded, for: ws) }
+            }
             Button("在 Finder 中显示") { model.revealWorkspace(ws) }
             if !isDefault {
                 Divider()
@@ -368,6 +405,21 @@ struct SidebarView: View {
                     .disabled(busy)
             }
         }
+    }
+
+    /// 会话行缩进显示在所属工作区下面；点击其他工作区的会话会自动切过去。
+    @ViewBuilder
+    private func sessionRow(_ s: SessionController, in ws: String) -> some View {
+        SessionRow(session: s)
+            .tag(s.id)
+            .padding(.leading, 22)
+            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+            .contextMenu {
+                Button("重命名") { renaming = s.id; renameText = s.record.title }
+                Button("复制") { model.duplicateSession(s.id) }
+                Divider()
+                Button("删除", role: .destructive) { model.deleteSession(s.id) }
+            }
     }
 }
 

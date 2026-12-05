@@ -225,7 +225,14 @@ struct SidebarView: View {
                     ForEach(model.config.workspaces, id: \.self) { ws in
                         workspaceRow(ws)
                         if isExpanded(ws) {
-                            ForEach(model.sessions(in: ws)) { s in
+                            let sessions = model.sessions(in: ws)
+                            if sessions.isEmpty {
+                                Text("暂无聊天")
+                                    .foregroundStyle(.tertiary)
+                                    .frame(minHeight: 27)
+                                    .listRowInsets(chatInsets)
+                            }
+                            ForEach(sessions) { s in
                                 sessionRow(s, in: ws)
                             }
                         }
@@ -238,26 +245,10 @@ struct SidebarView: View {
                             workspacesExpanded.toggle()
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: workspacesExpanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 10)
-                            Text("工作区")
-                            if !workspacesExpanded {
-                                Text("· \(URL(fileURLWithPath: model.config.workspacePath).lastPathComponent)")
-                                    .foregroundStyle(.primary)
-                                    .fontWeight(.medium)
-                                    .lineLimit(1)
-                            }
-                            Text("\(model.config.workspaces.count)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 0.5)
-                                .background(Capsule().fill(Color.secondary.opacity(0.14)))
-                        }
-                        .contentShape(Rectangle())
+                        Text("项目")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .help(workspacesExpanded ? "折叠工作区列表" : "展开工作区列表（共 \(model.config.workspaces.count) 个）")
@@ -345,23 +336,31 @@ struct SidebarView: View {
         let crons = model.workspaceCronCount(ws)
         let isDefault = model.isDefaultWorkspace(ws)
         let expanded = isExpanded(ws)
-        let count = model.sessions(in: ws).count
-        HStack(spacing: 6) {
-            // 左侧的箭头和文件夹图标只负责展开/折叠，点名字才是切换工作区。
+        HStack(spacing: 8) {
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) { setExpanded(!expanded, for: ws) }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 10)
-                    Image(systemName: active ? "folder.fill" : "folder")
-                        .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                ZStack(alignment: .bottomLeading) {
+                    Image(systemName: "folder")
+                    if expanded {
+                        // The sloping front flap distinguishes an open folder at sidebar size.
+                        Path { path in
+                            path.move(to: CGPoint(x: 1, y: 13))
+                            path.addLine(to: CGPoint(x: 4, y: 6))
+                            path.addLine(to: CGPoint(x: 16, y: 6))
+                            path.addLine(to: CGPoint(x: 13, y: 13))
+                            path.closeSubpath()
+                        }
+                        .stroke(style: StrokeStyle(lineWidth: 1, lineJoin: .round))
+                        .frame(width: 17, height: 16)
+                    }
                 }
+                .font(.system(size: 14))
+                .frame(width: 17, height: 28)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(expanded ? "折叠会话" : "展开会话")
             .help(expanded ? "折叠会话" : "展开会话")
             Button {
                 model.selectWorkspace(ws)
@@ -380,18 +379,19 @@ struct SidebarView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     }
-                    Text("\(count)")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 0.5)
-                        .background(Capsule().fill(Color.secondary.opacity(0.14)))
-                        .help("\(count) 个会话")
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 30)
+        .background {
+            if active {
+                RoundedRectangle(cornerRadius: 9).fill(.primary.opacity(0.08))
+            }
+        }
+        .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
         .help((ws as NSString).abbreviatingWithTildeInPath)
         .contextMenu {
             Button("在此工作区新建会话") { reveal(ws); model.newSession(in: ws, select: true) }
@@ -407,13 +407,18 @@ struct SidebarView: View {
         }
     }
 
+    // Align chat titles with the workspace name after its inset, folder and spacing.
+    private var chatInsets: EdgeInsets {
+        EdgeInsets(top: 1, leading: 33, bottom: 1, trailing: 8)
+    }
+
     /// 会话行缩进显示在所属工作区下面；点击其他工作区的会话会自动切过去。
     @ViewBuilder
     private func sessionRow(_ s: SessionController, in ws: String) -> some View {
         SessionRow(session: s)
             .tag(s.id)
-            .padding(.leading, 22)
-            .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+            .frame(minHeight: 27)
+            .listRowInsets(chatInsets)
             .contextMenu {
                 Button("重命名") { renaming = s.id; renameText = s.record.title }
                 Button("复制") { model.duplicateSession(s.id) }
@@ -505,11 +510,9 @@ struct SessionRow: View {
     @ObservedObject var session: SessionController
     var body: some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(session.record.title).lineLimit(1)
-                Text(session.record.updatedAt, format: .dateTime.month().day().hour().minute())
-                    .font(.caption2).foregroundStyle(.secondary)
-            }
+            Text(session.record.title)
+                .lineLimit(1)
+                .help("\(session.record.title) · \(session.record.updatedAt.formatted())")
             Spacer()
             if session.isRunning { ProgressView().controlSize(.small) }
             if session.record.goal != nil { Image(systemName: "target").foregroundStyle(.orange).help("有活动目标") }

@@ -190,6 +190,18 @@ struct SidebarView: View {
     var body: some View {
         let _ = model.stateVersion
         List(selection: $model.selectedSessionID) {
+            // 新建会话放在左栏最上方，工作区列表整体下移。
+            Section {
+                Button { model.newSession() } label: {
+                    Label("新建会话", systemImage: "plus.bubble")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                .help("新建会话（⌘N）")
+            }
+
             Section {
                 if workspacesExpanded {
                     ForEach(model.config.workspaces, id: \.self) { ws in
@@ -287,14 +299,6 @@ struct SidebarView: View {
         .listStyle(.sidebar)
         // Needed on the sidebar column AND on the split view: each owns a system toggle.
         .modifier(HideDefaultSidebarToggle())
-        .safeAreaInset(edge: .bottom) {
-            VStack(alignment: .leading, spacing: 4) {
-                Divider()
-                Button { model.newSession() } label: { Label("新建会话", systemImage: "plus.bubble") }
-                    .buttonStyle(.borderless)
-            }
-            .padding(10)
-        }
         .sheet(item: Binding(get: { renaming.map { IdentifiedUUID(id: $0) } }, set: { renaming = $0?.id })) { item in
             VStack(alignment: .leading, spacing: 12) {
                 Text("重命名会话").font(.headline)

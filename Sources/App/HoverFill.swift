@@ -20,7 +20,7 @@ struct HoverFill<S: Shape>: ViewModifier {
 }
 
 /// Tracking area so toolbar buttons still report hover when SwiftUI's `onHover` does not.
-private struct HoverTracker: NSViewRepresentable {
+struct HoverTracker: NSViewRepresentable {
     @Binding var hovering: Bool
 
     func makeNSView(context: Context) -> TrackerView {

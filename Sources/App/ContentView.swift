@@ -206,6 +206,35 @@ private struct OpenFolderIcon: Shape {
     }
 }
 
+private struct SidebarHoverAction<Content: View>: View {
+    let symbol: String
+    let title: String
+    let action: () -> Void
+    @ViewBuilder let content: () -> Content
+    @State private var hovered = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            content()
+            if hovered {
+                Button(action: action) {
+                    Image(systemName: symbol)
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .help(title)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .background(HoverTracker(hovering: $hovered))
+    }
+}
+
 struct SidebarView: View {
     @EnvironmentObject var model: AppModel
     @AppStorage("sidebar.workspacesExpanded") private var workspacesExpanded = true
@@ -265,7 +294,9 @@ struct SidebarView: View {
                     }
                 }
             } header: {
-                HStack(spacing: 5) {
+                SidebarHoverAction(symbol: "plus", title: "新建工作区", action: {
+                    model.showNewWorkspaceSheet = true
+                }) {
                     Button {
                         withAnimation(.easeInOut(duration: 0.15)) {
                             workspacesExpanded.toggle()
@@ -279,13 +310,6 @@ struct SidebarView: View {
                     .buttonStyle(.plain)
                     .help(workspacesExpanded ? "折叠工作区列表" : "展开工作区列表（共 \(model.config.workspaces.count) 个）")
                     Spacer(minLength: 4)
-                    Button {
-                        model.showNewWorkspaceSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("新建工作区（⇧⌘N）")
                 }
             }
 
@@ -362,51 +386,57 @@ struct SidebarView: View {
         let crons = model.workspaceCronCount(ws)
         let isDefault = model.isDefaultWorkspace(ws)
         let expanded = isExpanded(ws)
-        Button {
-            if !active { model.selectWorkspace(ws) }
-            withAnimation(.easeInOut(duration: 0.15)) {
-                setExpanded(!expanded, for: ws)
-            }
-        } label: {
-            HStack(spacing: 8) {
-                Group {
-                    if expanded {
-                        OpenFolderIcon()
-                            .stroke(style: StrokeStyle(lineWidth: 1.1, lineCap: .round, lineJoin: .round))
-                            .frame(width: 16, height: 13)
-                    } else {
-                        Image(systemName: "folder").font(.system(size: 14))
+        SidebarHoverAction(symbol: "square.and.pencil", title: "新建会话", action: {
+            reveal(ws)
+            model.newSession(in: ws, select: true)
+        }) {
+            Button {
+                if !active { model.selectWorkspace(ws) }
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    setExpanded(!expanded, for: ws)
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Group {
+                        if expanded {
+                            OpenFolderIcon()
+                                .stroke(style: StrokeStyle(lineWidth: 1.1, lineCap: .round, lineJoin: .round))
+                                .frame(width: 16, height: 13)
+                        } else {
+                            Image(systemName: "folder").font(.system(size: 14))
+                        }
+                    }
+                    .frame(width: 17)
+                    .accessibilityHidden(true)
+                    Text(URL(fileURLWithPath: ws).lastPathComponent)
+                        .fontWeight(active ? .semibold : .regular)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if busy { ProgressView().controlSize(.small) }
+                    if crons > 0 {
+                        HStack(spacing: 2) {
+                            Image(systemName: "clock")
+                            Text("\(crons)")
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     }
                 }
-                .frame(width: 17)
-                .accessibilityHidden(true)
-                Text(URL(fileURLWithPath: ws).lastPathComponent)
-                    .fontWeight(active ? .semibold : .regular)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                if busy { ProgressView().controlSize(.small) }
-                if crons > 0 {
-                    HStack(spacing: 2) {
-                        Image(systemName: "clock")
-                        Text("\(crons)")
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                }
+                .padding(.horizontal, 8)
+                .frame(minHeight: 30)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 8)
-            .frame(minHeight: 30)
-            .background {
-                if active {
-                    RoundedRectangle(cornerRadius: 9).fill(.primary.opacity(0.08))
-                }
-            }
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "已展开" : "已折叠")
+            .help((ws as NSString).abbreviatingWithTildeInPath)
         }
-        .buttonStyle(.plain)
-        .accessibilityValue(expanded ? "已展开" : "已折叠")
+        .padding(.trailing, 4)
+        .background {
+            if active {
+                RoundedRectangle(cornerRadius: 9).fill(.primary.opacity(0.08))
+            }
+        }
         .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
-        .help((ws as NSString).abbreviatingWithTildeInPath)
         .contextMenu {
             Button("在此工作区新建会话") { reveal(ws); model.newSession(in: ws, select: true) }
             Button(expanded ? "折叠会话" : "展开会话") {

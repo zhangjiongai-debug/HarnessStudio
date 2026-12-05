@@ -53,58 +53,84 @@ struct ChatView: View {
     @State private var showPermissionPicker = false
     @State private var showModelPicker = false
 
-    private enum Item: Identifiable {
-        case message(ChatMessage)
-        case notice(ChatNotice)
-        var id: UUID { switch self { case .message(let m): return m.id; case .notice(let n): return n.id } }
-        var date: Date { switch self { case .message(let m): return m.date; case .notice(let n): return n.date } }
-    }
-
-    private var timeline: [Item] {
-        (session.record.messages.map { Item.message($0) } + session.record.notices.map { Item.notice($0) })
-            .sorted { $0.date < $1.date }
-    }
-
-    private var results: [String: (String, Bool)] {
-        var map: [String: (String, Bool)] = [:]
-        for m in session.record.messages where m.role == .user {
-            for b in m.blocks { if case .toolResult(let id, let c, let e) = b { map[id] = (c, e) } }
-        }
-        return map
-    }
+    @State private var showDetails = false
 
     var body: some View {
         VStack(spacing: 0) {
             if let goal = session.record.goal { goalBar(goal) }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        if session.record.messages.isEmpty && session.record.notices.isEmpty { emptyState }
-                        let res = results
-                        ForEach(timeline) { item in
-                            switch item {
-                            case .message(let m): MessageView(message: m, results: res, session: session)
-                            case .notice(let n): NoticeRow(text: n.text, date: n.date)
-                            }
-                        }
-                        if session.isRunning { StreamingView(session: session, knownResults: res) }
-                        Color.clear.frame(height: 1).id("bottom")
-                    }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 16)
-                }
-                .onChange(of: session.record.messages.count) { proxy.scrollTo("bottom", anchor: .bottom) }
-                .onChange(of: session.streamingText) { proxy.scrollTo("bottom", anchor: .bottom) }
-                .onChange(of: session.record.notices.count) { proxy.scrollTo("bottom", anchor: .bottom) }
-                .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+            HStack {
+                Spacer()
+                Button(showDetails ? "收起详情" : "显示详情") { showDetails.toggle() }
             }
+            .padding(.horizontal, 20).padding(.vertical, 8)
+            if showDetails {
+                DetailTimeline(session: session) { emptyState }
+            } else { progressView }
             if !model.pendingApprovals.isEmpty { ApprovalStack() }
             Divider()
             composer
         }
         .navigationTitle(session.record.title)
-        .navigationSubtitle(subtitle)
+        .navigationSubtitle(showDetails ? subtitle : "")
         .sheet(isPresented: $showGoalEditor) { goalEditor }
+    }
+
+    private var progressView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                let record = session.record
+                if record.messages.isEmpty && record.notices.isEmpty && record.progress == nil {
+                    emptyState
+                } else {
+                    if let request = record.messages.last(where: { $0.isTaskAnchor }) {
+                        Text(request.taskRequest).font(.headline).textSelection(.enabled)
+                        ForEach(request.taskImages, id: \.path) { AttachmentThumb(ref: $0, side: 120) }
+                    }
+                    if let run = record.progress {
+                        HStack {
+                            Text("第 \(run.round) / \(run.limit) 轮")
+                            if session.isRunning {
+                                TimelineView(.periodic(from: run.startedAt, by: 1)) { tick in
+                                    elapsed(from: run.startedAt, to: tick.date)
+                                }
+                            } else if let end = run.endedAt {
+                                elapsed(from: run.startedAt, to: end)
+                            }
+                        }.monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    if !record.todos.isEmpty {
+                        Text("已完成 \(record.todos.filter { $0.status == "completed" }.count) / \(record.todos.count) 步")
+                        ForEach(Array(record.todos.enumerated()), id: \.element.id) { index, item in
+                            let done = item.status == "completed"
+                            let current = item.status == "in_progress"
+                            HStack(alignment: .top) {
+                                Image(systemName: done ? "checkmark.circle.fill" : current ? "arrow.right.circle.fill" : "circle")
+                                    .foregroundStyle(done ? Color.green : current ? Color.accentColor : Color.secondary)
+                                Text("第 \(index + 1) 步　\(item.content)")
+                                if current { Text(session.isRunning ? "进行中" : "停在此步").font(.caption).foregroundStyle(.secondary) }
+                            }
+                        }
+                    } else if session.isRunning {
+                        Label("运行中，尚未列出步骤", systemImage: "clock")
+                    }
+                    if !session.isRunning, let reply = record.messages.last, reply.role == .assistant,
+                       !reply.hasToolUse, !reply.text.isEmpty {
+                        MarkdownText(text: reply.text)
+                    }
+                    if let notice = record.notices.last(where: { $0.visibleInProgress }),
+                       notice.date >= (record.progress?.startedAt ?? .distantPast) {
+                        NoticeRow(text: notice.text, date: notice.date)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
+    }
+
+    private func elapsed(from start: Date, to end: Date) -> some View {
+        let seconds = max(0, Int(end.timeIntervalSince(start)))
+        return Text("耗时 " + String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
     }
 
     private var subtitle: String {
@@ -639,6 +665,65 @@ fileprivate func modelPickerTitles(in profiles: [ProviderProfile]) -> [String] {
     return titles.isEmpty ? ["选择模型"] : titles
 }
 
+struct DetailTimeline<Placeholder: View>: View {
+    @ObservedObject var session: SessionController
+    @ViewBuilder let placeholder: () -> Placeholder
+    @State private var visibleCount = 24
+
+    private enum Item: Identifiable {
+        case message(ChatMessage)
+        case notice(ChatNotice)
+        var id: UUID { switch self { case .message(let m): return m.id; case .notice(let n): return n.id } }
+        var date: Date { switch self { case .message(let m): return m.date; case .notice(let n): return n.date } }
+    }
+
+    private var timeline: [Item] {
+        let rows = session.record.messages.compactMap { message -> Item? in
+            if message.isToolResultMessage && !message.blocks.contains(where: { block in
+                guard let text = block.textValue else { return false }
+                return !text.isEmpty && !text.hasPrefix("[image omitted: ")
+            }) { return nil }
+            return .message(message)
+        }
+        return (rows + session.record.notices.map { Item.notice($0) })
+            .sorted { $0.date < $1.date }
+    }
+
+    private var results: [String: (String, Bool)] {
+        var map: [String: (String, Bool)] = [:]
+        for m in session.record.messages where m.role == .user {
+            for b in m.blocks { if case .toolResult(let id, let c, let e) = b { map[id] = (c, e) } }
+        }
+        return map
+    }
+
+    var body: some View {
+        let items = timeline
+        let res = results
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if items.isEmpty && !session.isRunning { placeholder() }
+                if items.count > visibleCount {
+                    Button("显示更早的记录") { visibleCount += 24 }
+                }
+                ForEach(items.suffix(visibleCount)) { item in
+                    switch item {
+                    case .message(let message): MessageView(message: message, results: res, session: session)
+                    case .notice(let notice): NoticeRow(text: notice.text, date: notice.date)
+                    }
+                }
+                if session.isRunning {
+                    StreamingView(stream: session.stream, known: Set(session.record.messages.flatMap { $0.toolUses.map(\.id) }))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
+        }
+        .defaultScrollAnchor(.bottom)
+    }
+}
+
 struct NoticeRow: View {
     var text: String
     var date: Date
@@ -818,18 +903,17 @@ struct ToolCallCard: View {
 }
 
 struct StreamingView: View {
-    @ObservedObject var session: SessionController
-    var knownResults: [String: (String, Bool)]
+    @ObservedObject var stream: SessionStream
+    let known: Set<String>
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if !session.streamingThinking.isEmpty {
-                Text(session.streamingThinking.suffix(1500)).font(.callout).foregroundStyle(.secondary)
+            if !stream.thinking.isEmpty {
+                Text(stream.thinking.suffix(1500)).font(.callout).foregroundStyle(.secondary)
             }
-            if !session.streamingText.isEmpty { MarkdownText(text: session.streamingText) }
-            let known = Set(session.record.messages.flatMap { $0.toolUses.map { $0.id } })
-            ForEach(session.liveTools.keys.sorted().filter { !known.contains($0) }, id: \.self) { id in
-                if let t = session.liveTools[id] {
+            if !stream.text.isEmpty { MarkdownText(text: stream.text) }
+            ForEach(stream.tools.keys.sorted().filter { !known.contains($0) }, id: \.self) { id in
+                if let t = stream.tools[id] {
                     ToolCallCard(name: t.name, input: t.input, output: t.output, isError: t.isError, running: t.output == nil)
                 }
             }

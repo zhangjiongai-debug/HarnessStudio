@@ -302,7 +302,7 @@ final class Harness {
         case .main:
             parts.append("You are HarnessStudio, a coding agent at \(workspace.path). Environment: \(Self.environmentLine). Use tools to solve tasks. Act, don't just explain. Reply in the user's language.")
             parts.append("""
-            Planning: for multi-step work, call todo_write first and keep exactly one item in_progress.
+            Planning: for multi-step work, publish the steps with todo_write before investigating. Use the user's language. Mark each finished step completed and the next one in_progress as you advance.
             Subagents: use `task` to delegate an isolated subtask; it runs with fresh context and returns only its summary.
             Task graph: durable or dependency-ordered work goes in create_task/update_task/claim_task/complete_task (stored in .tasks/).
             Background: for slow commands call bash with run_in_background=true; results arrive later in <background-results>.

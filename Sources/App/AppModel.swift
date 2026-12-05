@@ -29,6 +29,13 @@ struct AppConfig: Codable {
     }
 }
 
+struct RunProgress: Codable {
+    var startedAt = Date()
+    var endedAt: Date?
+    var round = 0
+    var limit: Int
+}
+
 struct SessionRecord: Codable, Identifiable {
     var id = UUID()
     var title: String = "新会话"
@@ -36,6 +43,7 @@ struct SessionRecord: Codable, Identifiable {
     var createdAt = Date()
     var updatedAt = Date()
     var messages: [ChatMessage] = []
+    var progress: RunProgress?
     var todos: [TodoItem] = []
     var goal: String?
     var usage = TokenUsage()
@@ -52,6 +60,11 @@ struct ChatNotice: Codable, Identifiable, Equatable {
     var id = UUID()
     var date = Date()
     var text: String
+
+    var visibleInProgress: Bool {
+        let progressDetails = ["已调取相关记忆", "提示过长，执行被动压缩后重试", "目标未达成，继续：", "目标：暂缓评估"]
+        return !progressDetails.contains(where: { text.hasPrefix($0) })
+    }
 }
 
 struct PendingApproval: Identifiable {
@@ -568,18 +581,23 @@ final class AppModel: ObservableObject {
 
 /// One chat session: its messages, its runner and live streaming state.
 @MainActor
+final class SessionStream: ObservableObject {
+    @Published var text = ""
+    @Published var thinking = ""
+    @Published var tools: [String: LiveTool] = [:]
+
+    struct LiveTool: Equatable { var name: String; var input: String; var output: String?; var isError = false }
+}
+
+@MainActor
 final class SessionController: ObservableObject, Identifiable {
     @Published var record: SessionRecord
     @Published var isRunning = false
-    @Published var streamingText = ""
-    @Published var streamingThinking = ""
-    @Published var liveTools: [String: LiveTool] = [:]
+    let stream = SessionStream()
     @Published var queued: [UserInput] = []
     unowned let app: AppModel
     private(set) var runner: AgentRunner
     private var runTask: Task<Void, Never>?
-
-    struct LiveTool: Equatable { var name: String; var input: String; var output: String?; var isError = false }
 
     let id: UUID
     var workspacePath: String { WorkspaceRegistry.normalize(record.workspacePath ?? app.config.workspacePath) }
@@ -619,26 +637,30 @@ final class SessionController: ObservableObject, Identifiable {
         switch e {
         case .messageAppended(let m):
             record.messages.append(m)
-            if m.role == .assistant { streamingText = ""; streamingThinking = "" }
+            if m.role == .assistant { stream.text = ""; stream.thinking = "" }
             if record.title == "新会话", m.role == .user, !m.synthetic, !m.isToolResultMessage {
                 let title = String(m.text.replacingOccurrences(of: "\n", with: " ").prefix(24))
                 record.title = title.isEmpty && !m.images.isEmpty ? "图片" : title
             }
+        case .roundStarted(let round, let limit):
+            record.progress?.round = round
+            record.progress?.limit = limit
         case .messagesReplaced(let ms):
             record.messages = ms
         case .streamDelta(let d):
             switch d {
-            case .text(let t): streamingText += t
-            case .thinking(let t): streamingThinking += t
-            case .toolStart(let id, let name): liveTools[id] = LiveTool(name: name, input: "")
-            case .toolInput(let id, let p): liveTools[id]?.input += p
+            case .text(let t): stream.text += t
+            case .thinking(let t): stream.thinking += t
+            case .toolStart(let id, let name): stream.tools[id] = SessionStream.LiveTool(name: name, input: "")
+            case .toolInput(let id, let p): stream.tools[id]?.input += p
             }
         case .streamReset:
-            streamingText = ""; streamingThinking = ""
+            stream.tools.removeAll()
+            stream.text = ""; stream.thinking = ""
         case .toolStarted(let id, let name, let input):
-            liveTools[id] = LiveTool(name: name, input: input.jsonString(pretty: true))
+            stream.tools[id] = SessionStream.LiveTool(name: name, input: input.jsonString(pretty: true))
         case .toolFinished(let id, let name, let output, let isError):
-            liveTools[id] = LiveTool(name: name, input: liveTools[id]?.input ?? "", output: output, isError: isError)
+            stream.tools[id] = SessionStream.LiveTool(name: name, input: stream.tools[id]?.input ?? "", output: output, isError: isError)
         case .notice(let n):
             record.notices.append(ChatNotice(text: n))
         case .usage(let u):
@@ -679,8 +701,11 @@ final class SessionController: ObservableObject, Identifiable {
 
     private func start(_ input: UserInput?) {
         app.applyProvider()
+        runner.config.maxTurns = app.config.settings.maxTurns
+        record.progress = RunProgress(limit: runner.config.maxTurns)
+        if input != nil { runner.todo.set([]) }
         isRunning = true
-        liveTools = [:]
+        stream.tools = [:]
         runTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -691,9 +716,10 @@ final class SessionController: ObservableObject, Identifiable {
                 self.record.notices.append(ChatNotice(text: "出错：\(error.localizedDescription)"))
             }
             self.runner.repairDanglingToolUses()
+            self.record.progress?.endedAt = Date()
             self.isRunning = false
-            self.streamingText = ""
-            self.streamingThinking = ""
+            self.stream.text = ""
+            self.stream.thinking = ""
             self.save()
             self.app.bump()
             if !self.queued.isEmpty { self.start(self.queued.removeFirst()) }
@@ -740,7 +766,9 @@ final class SessionController: ObservableObject, Identifiable {
             runner.messages = []
             record.messages = []
             record.notices = []
-            liveTools = [:]
+            record.progress = nil
+            runner.todo.set([])
+            stream.tools = [:]
             save()
             return true
         default:

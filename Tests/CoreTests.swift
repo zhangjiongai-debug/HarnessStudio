@@ -692,6 +692,22 @@ struct CoreTests {
             check(mock.requests[0].tools.contains { $0.name == "bash" } && mock.requests[0].tools.contains { $0.name == "task" }, "Loop: tool pool sent")
             check(mock.requests[0].system.contains("todo_write"), "Loop: system prompt describes mechanisms")
         } catch { check(false, "Loop threw \(error)") }
+        // Round numbers remain per run even as the compactor drops older messages.
+        let repeating = MockProvider(handler: { _ in MockProvider.tool("glob", ["pattern": "*.none"], id: UUID().uuidString) })
+        let limitedHarness = makeHarness("round-limit", provider: repeating)
+        limitedHarness.compactor.snipTrigger = 10
+        limitedHarness.compactor.snipTarget = 6
+        let limited = AgentRunner(harness: limitedHarness, config: RunnerConfig())
+        limited.config.maxTurns = 12
+        var rounds: [Int] = []
+        limited.observer = { event in
+            if case .roundStarted(let number, let limit) = event, limit == 12 { rounds.append(number) }
+        }
+        _ = try? await limited.run("work")
+        check(rounds == Array(1...12) && limited.messages.count < 25, "Loop: progress reaches the configured limit across archiving")
+        repeating.handler = { _ in MockProvider.text("done") }
+        _ = try? await limited.run("next")
+        check(rounds == Array(1...12) + [1], "Loop: next run starts on round one")
         // unknown tool → error result, loop continues
         let mock2 = MockProvider(responses: [MockProvider.tool("nope", [:], id: "u1"), MockProvider.text("ok")])
         let h2 = makeHarness("loop2", provider: mock2)

@@ -4,6 +4,7 @@ enum AgentEvent {
     case messageAppended(ChatMessage)
     case messagesReplaced([ChatMessage])
     case streamDelta(StreamDelta)
+    case roundStarted(Int, limit: Int)
     case streamReset
     case toolStarted(id: String, name: String, input: JSONValue)
     case toolFinished(id: String, name: String, output: String, isError: Bool)
@@ -135,6 +136,8 @@ final class AgentRunner {
                 finalText = "Stopped after \(config.maxTurns) turns."
                 break
             }
+
+            emit(.roundStarted(turns, limit: config.maxTurns))
 
             // s11/s13: deliver background results and team events before the model call.
             let injections = harness.pendingInjections(for: self)

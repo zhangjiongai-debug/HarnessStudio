@@ -223,14 +223,26 @@ private struct SidebarActionHint: NSViewRepresentable {
         override func updateTrackingAreas() {
             super.updateTrackingAreas()
             trackingAreas.forEach(removeTrackingArea)
-            addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil))
+            let iconRect = bounds.intersection(visibleRect)
+            guard !iconRect.isEmpty else { hideHint(); return }
+            addTrackingArea(NSTrackingArea(rect: iconRect, options: [.mouseEnteredAndExited, .activeInKeyWindow], owner: self, userInfo: nil))
             // The row can insert this button directly underneath a stationary pointer.
-            if let window, window.isKeyWindow, visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) {
-                showHint()
+            if let window, window.isKeyWindow {
+                updateHint(at: window.mouseLocationOutsideOfEventStream)
+            } else {
+                hideHint()
             }
         }
 
-        override func mouseEntered(with event: NSEvent) { showHint() }
+        private func updateHint(at location: NSPoint) {
+            if bounds.intersection(visibleRect).contains(convert(location, from: nil)) {
+                showHint()
+            } else {
+                hideHint()
+            }
+        }
+
+        override func mouseEntered(with event: NSEvent) { updateHint(at: event.locationInWindow) }
         override func mouseExited(with event: NSEvent) { hideHint() }
         override func viewWillMove(toWindow newWindow: NSWindow?) {
             hideHint()
@@ -295,7 +307,9 @@ private struct SidebarHoverAction<Content: View>: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(title)
-                .background(SidebarActionHint(title: title))
+                .background {
+                    SidebarActionHint(title: title).frame(width: 14, height: 14)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -377,7 +391,6 @@ struct SidebarView: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help(workspacesExpanded ? "折叠工作区列表" : "展开工作区列表（共 \(model.config.workspaces.count) 个）")
                     Spacer(minLength: 4)
                 }
             }
@@ -497,7 +510,6 @@ struct SidebarView: View {
             }
             .buttonStyle(.plain)
             .accessibilityValue(expanded ? "已展开" : "已折叠")
-            .help((ws as NSString).abbreviatingWithTildeInPath)
         }
         .padding(.trailing, 4)
         .background {

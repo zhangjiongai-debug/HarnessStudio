@@ -292,12 +292,6 @@ struct SidebarView: View {
                 Divider()
                 Button { model.newSession() } label: { Label("新建会话", systemImage: "plus.bubble") }
                     .buttonStyle(.borderless)
-                Button { model.revealWorkspace() } label: {
-                    Label(URL(fileURLWithPath: model.config.workspacePath).lastPathComponent, systemImage: "folder")
-                        .lineLimit(1)
-                }
-                .buttonStyle(.borderless)
-                .help(model.config.workspacePath)
             }
             .padding(10)
         }

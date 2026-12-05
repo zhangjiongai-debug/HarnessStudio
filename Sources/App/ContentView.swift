@@ -206,6 +206,75 @@ private struct OpenFolderIcon: Shape {
     }
 }
 
+// A mouse-transparent child panel keeps the hint above native split-view columns.
+private struct SidebarActionHint: NSViewRepresentable {
+    let title: String
+
+    func makeNSView(context: Context) -> AnchorView { AnchorView() }
+    func updateNSView(_ view: AnchorView, context: Context) { view.title = title }
+    static func dismantleNSView(_ view: AnchorView, coordinator: ()) { view.hideHint() }
+
+    final class AnchorView: NSView {
+        var title = ""
+        private var hint: NSPanel?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            trackingAreas.forEach(removeTrackingArea)
+            addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil))
+            // The row can insert this button directly underneath a stationary pointer.
+            if let window, window.isKeyWindow, visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil)) {
+                showHint()
+            }
+        }
+
+        override func mouseEntered(with event: NSEvent) { showHint() }
+        override func mouseExited(with event: NSEvent) { hideHint() }
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            hideHint()
+            super.viewWillMove(toWindow: newWindow)
+        }
+
+        private func showHint() {
+            guard hint == nil, !title.isEmpty, let window else { return }
+            let label = NSTextField(labelWithString: title)
+            label.font = .systemFont(ofSize: 12, weight: .medium)
+            label.textColor = .labelColor
+            label.sizeToFit()
+            let badge = NSView()
+            badge.wantsLayer = true
+            badge.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            badge.layer?.borderColor = NSColor.separatorColor.cgColor
+            badge.layer?.borderWidth = 1
+            let height = label.frame.height + 8
+            badge.layer?.cornerRadius = height / 2
+            label.frame.origin = NSPoint(x: 8, y: 4)
+            badge.addSubview(label)
+            let size = NSSize(width: label.frame.width + 16, height: height)
+            let icon = convert(bounds, to: nil)
+            let frame = NSRect(x: icon.midX - size.width / 2, y: icon.maxY + 5, width: size.width, height: size.height)
+            let panel = NSPanel(contentRect: window.convertToScreen(frame), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+            panel.appearance = effectiveAppearance
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.ignoresMouseEvents = true
+            panel.contentView = badge
+            hint = panel
+            window.addChildWindow(panel, ordered: .above)
+        }
+
+        func hideHint() {
+            guard let panel = hint else { return }
+            panel.parent?.removeChildWindow(panel)
+            panel.orderOut(nil)
+            hint = nil
+        }
+    }
+}
+
 private struct SidebarHoverAction<Content: View>: View {
     let symbol: String
     let title: String
@@ -226,7 +295,7 @@ private struct SidebarHoverAction<Content: View>: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(title)
-                .help(title)
+                .background(SidebarActionHint(title: title))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

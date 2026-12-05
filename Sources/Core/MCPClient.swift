@@ -180,18 +180,40 @@ final class MCPStdioClient: @unchecked Sendable {
         return tools
     }
 
-    static func renderResult(_ r: JSONValue) -> (String, Bool) {
+    static func renderRichResult(_ r: JSONValue, imageStoreDir: URL? = nil) -> ToolOutput {
         var parts: [String] = []
+        var images: [ImageRef] = []
         for c in r["content"]?.arrayValue ?? [] {
             switch c["type"]?.stringValue {
             case "text": parts.append(c["text"]?.stringValue ?? "")
-            case "image": parts.append("[image \(c["mimeType"]?.stringValue ?? "")]")
+            case "image":
+                let mime = c["mimeType"]?.stringValue ?? ""
+                if let dir = imageStoreDir, let b64 = c["data"]?.stringValue,
+                   let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
+                   let ref = try? ImageStore.ingest(data, into: dir) {
+                    images.append(ref)
+                    parts.append("[image \(ref.mediaType) \(ref.width)×\(ref.height)]")
+                } else {
+                    parts.append("[image \(mime)]")
+                }
             case "resource": parts.append(c["resource"]?["text"]?.stringValue ?? "[resource \(c["resource"]?["uri"]?.stringValue ?? "")]")
             default: parts.append(c.jsonString())
             }
         }
         if parts.isEmpty, let s = r["structuredContent"], !s.isNull { parts.append(s.jsonString(pretty: true)) }
-        return (parts.isEmpty ? "(no content)" : parts.joined(separator: "\n"), r["isError"]?.boolValue ?? false)
+        let isErr = r["isError"]?.boolValue ?? false
+        let text = parts.isEmpty ? "(no content)" : parts.joined(separator: "\n")
+        return isErr ? .error(text) : ToolOutput(text: text, images: images, isError: false)
+    }
+
+    static func renderResult(_ r: JSONValue) -> (String, Bool) {
+        let out = renderRichResult(r)
+        return (out.isError && out.text.hasPrefix("Error: ") ? String(out.text.dropFirst("Error: ".count)) : out.text, out.isError)
+    }
+
+    func callToolRich(_ name: String, arguments: JSONValue, imageStoreDir: URL? = nil) async throws -> ToolOutput {
+        let r = try await request("tools/call", params: ["name": .string(name), "arguments": arguments.objectValue != nil ? arguments : .object([:])], timeout: 600)
+        return Self.renderRichResult(r, imageStoreDir: imageStoreDir)
     }
 
     func callTool(_ name: String, arguments: JSONValue) async throws -> (String, Bool) {
@@ -289,9 +311,8 @@ final class MCPManager {
         for t in list {
             let fullName = MCPNames.toolName(server: server, tool: t.name)
             let toolName = t.name
-            registry.register(fullName, "[MCP \(server)] \(t.description)", schema: t.inputSchema, category: .mcp, mutating: true) { input, _ in
-                let (text, isError) = try await client.callTool(toolName, arguments: input)
-                return isError ? "Error: \(text)" : text
+            registry.registerRich(fullName, "[MCP \(server)] \(t.description)", schema: t.inputSchema, category: .mcp, mutating: true) { input, ctx in
+                try await client.callToolRich(toolName, arguments: input, imageStoreDir: ctx.cwd.appendingPathComponent(".task_outputs/images"))
             }
         }
     }

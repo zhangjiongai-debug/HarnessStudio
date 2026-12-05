@@ -9,7 +9,22 @@ struct ToolContext {
     var rootAgentName: String? = nil
 }
 
+struct ToolOutput {
+    var text: String
+    var images: [ImageRef] = []
+    var isError: Bool = false
+
+    static func text(_ s: String) -> ToolOutput {
+        ToolOutput(text: s, images: [], isError: s.hasPrefix("Error:"))
+    }
+    static func error(_ s: String) -> ToolOutput {
+        let msg = s.hasPrefix("Error:") ? s : "Error: \(s)"
+        return ToolOutput(text: msg, images: [], isError: true)
+    }
+}
+
 typealias ToolHandler = @MainActor (JSONValue, ToolContext) async throws -> String
+typealias RichToolHandler = @MainActor (JSONValue, ToolContext) async throws -> ToolOutput
 
 enum ToolCategory: String, Codable, Sendable {
     case core, planning, agents, skills, memory, tasks, background, schedule, team, mcp, workflow, goal
@@ -36,7 +51,7 @@ struct RegisteredTool {
     var category: ToolCategory
     /// Whether the tool changes state outside the conversation (used by read-only mode).
     var mutating: Bool
-    var handler: ToolHandler
+    var handler: RichToolHandler
 }
 
 struct ToolError: Error, LocalizedError {
@@ -53,6 +68,13 @@ final class ToolRegistry {
 
     func register(_ name: String, _ description: String, schema: JSONValue, category: ToolCategory = .core,
                   mutating: Bool = false, handler: @escaping ToolHandler) {
+        registerRich(name, description, schema: schema, category: category, mutating: mutating) { input, ctx in
+            ToolOutput.text(try await handler(input, ctx))
+        }
+    }
+
+    func registerRich(_ name: String, _ description: String, schema: JSONValue, category: ToolCategory = .core,
+                      mutating: Bool = false, handler: @escaping RichToolHandler) {
         if tools[name] == nil { order.append(name) }
         tools[name] = RegisteredTool(spec: ToolSpec(name: name, description: description, inputSchema: schema),
                                      category: category, mutating: mutating, handler: handler)
@@ -74,16 +96,23 @@ final class ToolRegistry {
 
     func has(_ name: String) -> Bool { tools[name] != nil }
 
-    func dispatch(_ name: String, input: JSONValue, context: ToolContext) async -> (String, Bool) {
-        guard let tool = tools[name] else { return ("Error: Unknown tool '\(name)'", true) }
+    func dispatchOutput(_ name: String, input: JSONValue, context: ToolContext) async -> ToolOutput {
+        guard let tool = tools[name] else { return .error("Unknown tool '\(name)'") }
         do {
-            let out = try await tool.handler(input, context)
-            return (out, out.hasPrefix("Error:"))
+            var out = try await tool.handler(input, context)
+            if out.text.hasPrefix("Error:") { out.isError = true }
+            if out.isError { out.images = [] }
+            return out
         } catch is CancellationError {
-            return ("Error: cancelled", true)
+            return .error("cancelled")
         } catch {
-            return ("Error: \(error.localizedDescription)", true)
+            return .error(error.localizedDescription)
         }
+    }
+
+    func dispatch(_ name: String, input: JSONValue, context: ToolContext) async -> (String, Bool) {
+        let out = await dispatchOutput(name, input: input, context: context)
+        return (out.text, out.isError)
     }
 }
 

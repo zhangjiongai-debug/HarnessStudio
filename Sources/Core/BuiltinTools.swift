@@ -20,12 +20,22 @@ extension Harness {
             return ShellRunner.format(await ShellRunner.run(cmd, cwd: ctx.cwd, timeout: timeout), timeout: timeout)
         }
 
-        r.register("read_file", "Read file contents (optionally a line window).",
+        r.register("read_file", "Read UTF-8 text file contents (optionally a line window). For images, use read_image.",
                    schema: Schema.object(["path": Schema.string(), "limit": Schema.integer("Max lines"), "offset": Schema.integer("1-based start line")], required: ["path"])) { input, ctx in
             guard let p = input["path"]?.stringValue else { return "Error: path is required" }
             let url = PathTools.resolve(p, cwd: ctx.cwd)
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                return "Error: '\(p)' is a directory, not a file"
+            }
             guard let data = FileManager.default.contents(atPath: url.path) else { return "Error: cannot read \(p)" }
-            let text = String(decoding: data, as: UTF8.self)
+            if ImageStore.isImageFile(url) || ImageStore.isDecodableImage(data) {
+                return "Error: '\(p)' is a binary image file (\(data.count) bytes). Use read_image to inspect images."
+            }
+            if data.prefix(8192).contains(0) || String(data: data, encoding: .utf8) == nil {
+                return "Error: '\(p)' is a binary or non-UTF-8 file (\(data.count) bytes) and cannot be read as text."
+            }
+            let text = String(data: data, encoding: .utf8)!
             var lines = text.components(separatedBy: "\n")
             let offset = max((input["offset"]?.intValue ?? 1) - 1, 0)
             if offset > 0 { lines = Array(lines.dropFirst(offset)) }
@@ -35,6 +45,24 @@ extension Harness {
             }
             let out = lines.joined(separator: "\n")
             return out.count > 100_000 ? String(out.prefix(100_000)) + "\n…(truncated)" : out
+        }
+
+        r.registerRich("read_image", "Read an image file (PNG, JPEG, WebP, GIF, HEIC, TIFF, BMP) and attach it for visual inspection.",
+                       schema: Schema.object(["path": Schema.string("Path to the image file")], required: ["path"])) { [weak self] input, ctx in
+            guard let self else { return .error("harness gone") }
+            guard let p = input["path"]?.stringValue, !p.isEmpty else { return .error("path is required") }
+            if let hp = self.provider as? HTTPModelProvider, !hp.profile.acceptsImages {
+                return .error("current model '\(hp.profile.model)' does not support image input")
+            }
+            let url = PathTools.resolve(p, cwd: ctx.cwd)
+            guard let data = FileManager.default.contents(atPath: url.path) else { return .error("cannot read \(p)") }
+            let storeDir = self.workspace.appendingPathComponent(".task_outputs/images")
+            do {
+                let ref = try ImageStore.ingest(data, into: storeDir)
+                return ToolOutput(text: "Loaded image \(p) (\(ref.mediaType), \(ref.width)×\(ref.height) px).", images: [ref], isError: false)
+            } catch {
+                return .error("cannot decode image '\(p)': \(error.localizedDescription)")
+            }
         }
 
         r.register("write_file", "Write content to a file (creates parent directories).",

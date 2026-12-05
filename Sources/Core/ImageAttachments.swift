@@ -34,6 +34,14 @@ enum ImageStore {
 
     static func isImageFile(_ url: URL) -> Bool { fileExtensions.contains(url.pathExtension.lowercased()) }
 
+    static func isDecodableImage(_ data: Data) -> Bool {
+        guard !data.isEmpty,
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0,
+              let uti = CGImageSourceGetType(source) as String? else { return false }
+        return !uti.isEmpty && uti != "com.adobe.pdf"
+    }
+
     static func encode(_ image: CGImage, png: Bool) -> Data? {
         let data = NSMutableData()
         let type = (png ? "public.png" : "public.jpeg") as CFString
@@ -44,13 +52,14 @@ enum ImageStore {
     }
 
     static func ingest(_ data: Data, into dir: URL) throws -> ImageRef {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0 else {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil), CGImageSourceGetCount(source) > 0,
+              let rawUTI = CGImageSourceGetType(source) as String?, !rawUTI.isEmpty, rawUTI != "com.adobe.pdf" else {
             throw ImageError("无法识别的图片格式")
         }
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] ?? [:]
         var width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
         var height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-        let uti = (CGImageSourceGetType(source) as String?) ?? ""
+        let uti = rawUTI
         var bytes = data
         var mediaType = uti == "public.png" ? "image/png" : "image/jpeg"
 

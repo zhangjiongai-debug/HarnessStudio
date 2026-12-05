@@ -99,7 +99,7 @@ final class AgentRunner {
     }
 
     var activeRequest: String {
-        messages.last { $0.role == .user && !$0.synthetic && !$0.isToolResultMessage }?.text ?? ""
+        messages.last { $0.isTaskAnchor }?.taskRequest ?? ""
     }
 
     /// Runs one user turn (or a continuation when `userText` is nil) until the model stops.
@@ -190,6 +190,7 @@ final class AgentRunner {
             }
 
             var results: [ContentBlock] = []
+            var toolImages: [ImageRef] = []
             var usedTodo = false
             for (id, name, input) in calls {
                 if Task.isCancelled {
@@ -207,13 +208,20 @@ final class AgentRunner {
                     output = "Permission denied: \(reason)"
                     isError = true
                 } else {
-                    (output, isError) = await harness.registry.dispatch(name, input: effective.input, context: context)
-                    output = await harness.hooks.runPost(effective, output: output)
+                    let toolOut = await harness.registry.dispatchOutput(name, input: effective.input, context: context)
+                    output = await harness.hooks.runPost(effective, output: toolOut.text)
+                    isError = toolOut.isError || output.hasPrefix("Error:")
+                    if !isError {
+                        for img in toolOut.images where !toolImages.contains(img) {
+                            toolImages.append(img)
+                        }
+                    }
                 }
                 if name == "todo_write" { usedTodo = true }
                 emit(.toolFinished(id: id, name: name, output: output, isError: isError))
                 results.append(.toolResult(toolUseId: id, content: output, isError: isError))
             }
+            results += toolImages.map { ContentBlock.image($0) }
             roundsSinceTodo = usedTodo ? 0 : roundsSinceTodo + 1
             if todo.hasOpenItems && roundsSinceTodo >= 3 {
                 results.append(.text("<reminder>Update your todos.</reminder>"))

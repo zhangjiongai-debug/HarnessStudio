@@ -130,6 +130,19 @@ final class ContextCompactor {
         }
         if tailStart > 0 && messages[tailStart].isToolResultMessage && messages[tailStart - 1].hasToolUse { tailStart -= 1 }
         guard headEnd < tailStart else { return messages }
+        if let anchor = messages.lastIndex(where: { $0.isTaskAnchor }), anchor >= headEnd && anchor < tailStart {
+            let left = Array(messages[headEnd..<anchor])
+            let right = Array(messages[(anchor + 1)..<tailStart])
+            let snipLeft = !left.isEmpty && !(left.count == 1 && isArchiveMarker(left[0]))
+            let snipRight = !right.isEmpty && !(right.count == 1 && isArchiveMarker(right[0]))
+            guard snipLeft || snipRight else { return messages }
+            let url = writeTranscript(messages)
+            let archivedCount = (snipLeft ? left.count : 0) + (snipRight ? right.count : 0)
+            onEvent?("已归档 \(archivedCount) 条中间消息")
+            let leftPart = snipLeft ? [ChatMessage.user("[\(left.count) messages archived at \(url.path)]", synthetic: true)] : left
+            let rightPart = snipRight ? [ChatMessage.user("[\(right.count) messages archived at \(url.path)]", synthetic: true)] : right
+            return Array(messages[..<headEnd]) + leftPart + [messages[anchor]] + rightPart + Array(messages[tailStart...])
+        }
         let middle = Array(messages[headEnd..<tailStart])
         if middle.count == 1 && isArchiveMarker(middle[0]) { return messages }
         let url = writeTranscript(messages)
@@ -162,11 +175,22 @@ final class ContextCompactor {
         return out
     }
 
-    /// Replaces images with their text placeholder, except in the newest real user message.
+    /// Replaces old images with their text placeholder, keeping the current task's reference images
+    /// (across repeated compactions) and any tool-loaded images not yet seen by the model.
     func dropOldImages(_ messages: [ChatMessage]) -> [ChatMessage] {
-        let keep = messages.lastIndex { $0.role == .user && !$0.synthetic && !$0.isToolResultMessage }
+        let anchor = messages.lastIndex { $0.isTaskAnchor }
+        let unseen = Self.unseenPositions(messages)
         var out = messages
-        for i in out.indices where i != keep { out[i] = out[i].replacingImagesWithPlaceholders() }
+        for i in out.indices {
+            if unseen.contains(i) { continue }
+            if i == anchor {
+                if let taskImgs = out[i].compactedImages {
+                    out[i] = out[i].replacingImagesWithPlaceholders(keeping: Set(taskImgs))
+                }
+                continue
+            }
+            out[i] = out[i].replacingImagesWithPlaceholders()
+        }
         return out
     }
 
@@ -203,10 +227,26 @@ final class ContextCompactor {
         }
         onEvent?("上下文已压缩为摘要（完整记录：\(transcript.lastPathComponent)）")
         let quoted = JSONValue.string(summary).jsonString()
-        // The summary is text only, so the images of the request still being worked on are carried over.
-        let activeImages = messages.last { $0.role == .user && !$0.synthetic && !$0.isToolResultMessage }?.images ?? []
-        var compacted = ChatMessage.user("[\(label)]\n\nCurrent user request:\n\(activeRequest)\n\nConversation summary (reference only):\n\(quoted)\n\nFull transcript: \(transcript.path)", synthetic: true)
-        compacted.blocks += activeImages.map { ContentBlock.image($0) }
+        let anchorIndex = messages.lastIndex { $0.isTaskAnchor }
+        let anchor = anchorIndex.map { messages[$0] }
+        let effectiveRequest = activeRequest.isEmpty ? (anchor?.taskRequest ?? "") : activeRequest
+        // The summary is text only, so the images of the request still being worked on (plus any unseen tool images) are carried over.
+        let taskImages = anchor?.taskImages ?? []
+        let unseen = Self.unseenPositions(messages)
+        var carryImages = taskImages
+        for i in unseen.sorted() where i != anchorIndex {
+            for img in messages[i].images where !carryImages.contains(img) {
+                carryImages.append(img)
+            }
+        }
+        let compacted = ChatMessage(
+            role: .user,
+            blocks: [.text("[\(label)]\n\nCurrent user request:\n\(effectiveRequest)\n\nConversation summary (reference only):\n\(quoted)\n\nFull transcript: \(transcript.path)")]
+                + carryImages.map { ContentBlock.image($0) },
+            synthetic: true,
+            compactedRequest: effectiveRequest,
+            compactedImages: taskImages
+        )
         return [compacted]
     }
 

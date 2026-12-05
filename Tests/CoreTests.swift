@@ -90,6 +90,7 @@ struct CoreTests {
         testWorkspaceRegistry()
         await testCronIsolatedAndSessionModes()
         await testSessionScopedRouting()
+        await testImageCompactionAndReadImage()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -1348,6 +1349,163 @@ struct CoreTests {
         check(h.pendingInjections(for: s2).isEmpty, "Routing: s2 does not drain s1's team mailbox")
         let teamInj = h.pendingInjections(for: s1)
         check(teamInj.count == 1 && teamInj[0].contains("report for s1"), "Routing: s1 drains team mailbox")
+    }
+
+    static func testImageCompactionAndReadImage() async {
+        func makePNG(_ w: Int, _ h: Int, fillRed: CGFloat = 0.5) -> Data {
+            let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+            ctx.setFillColor(red: fillRed, green: 0.2, blue: 0.8, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            return ImageStore.encode(ctx.makeImage()!, png: true)!
+        }
+
+        // 1. Repeated compaction + dropOldImages + snipCompact preserve current task's reference image and request.
+        let ws = tempWorkspace("img-compact")
+        let attachDir = ws.appendingPathComponent("attachments")
+        guard let ref = try? ImageStore.ingest(makePNG(32, 24, fillRed: 0.3), into: attachDir) else {
+            check(false, "Image compact: ingest reference PNG")
+            return
+        }
+        let compactor = ContextCompactor(transcriptDir: ws.appendingPathComponent(".transcripts"),
+                                         toolResultsDir: ws.appendingPathComponent(".task_outputs/tool-results"))
+        compactor.contextCharLimit = 2500
+        compactor.summarizer = { _, input in "summary(\(input.count))" }
+
+        var history: [ChatMessage] = [ChatMessage(role: .user, blocks: [.text("照着参考图实现界面"), .image(ref)])]
+        for i in 0..<8 { history += toolRound(i, size: 500) }
+        // First full compaction (prepare -> dropOldImages -> micro -> fit -> compactHistory)
+        for _ in 0..<8 {
+            history.append(.assistant(String(repeating: "a", count: 400)))
+            history.append(ChatMessage.user("[Goal evaluator] keep going", synthetic: true))
+        }
+        let compact1 = await compactor.prepare(history, activeRequest: "照着参考图实现界面")
+        check(compact1.count == 1 && compact1[0].synthetic && compact1[0].images == [ref],
+              "Image compact: 1st compaction carries reference image on synthetic summary")
+
+        // Next overflow: dropOldImages runs on [compact1 + new turns + synthetic injections]
+        var afterFirst = compact1
+        afterFirst += toolRound(20, size: 400)
+        afterFirst.append(ChatMessage.user("<background-results>\ndone\n</background-results>", synthetic: true))
+        let droppedMidTask = compactor.dropOldImages(afterFirst)
+        check(droppedMidTask[0].images == [ref] && !droppedMidTask[0].text.contains(ref.placeholder),
+              "Image compact: dropOldImages protects compacted summary's reference image during the task")
+
+        // Second full compaction in the same task (via AgentRunner loop to also verify activeRequest)
+        let runnerMock = MockProvider()
+        var seenVisionRequests: [[ImageRef]] = []
+        runnerMock.handler = { req in
+            let allImgs = req.messages.flatMap(\.images)
+            seenVisionRequests.append(allImgs)
+            if seenVisionRequests.count <= 2 {
+                return MockProvider.tool("bash", ["command": "echo step"], id: "step_\(seenVisionRequests.count)", text: String(repeating: "progress ", count: 400))
+            }
+            return MockProvider.text("layout complete")
+        }
+        let h = makeHarness("img-loop", provider: runnerMock)
+        h.compactor.contextCharLimit = 2200
+        h.compactor.summarizer = { _, _ in "STATE_SUMMARY" }
+        let runner = AgentRunner(harness: h, config: RunnerConfig())
+        _ = try? await runner.run("复刻这张设计稿", images: [ref])
+        check(seenVisionRequests.count == 3 && seenVisionRequests.allSatisfy { $0 == [ref] },
+              "Image compact: reference image still sent as image block across consecutive compactions (\(seenVisionRequests.map(\.count)))")
+        check(runner.activeRequest == "复刻这张设计稿",
+              "Image compact: activeRequest preserved across repeated compactions (got '\(runner.activeRequest)')")
+        let visionProfile = ProviderProfile(name: "v", kind: .openAICompatible, baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini")
+        let wireReq = try? HTTPModelProvider(profile: visionProfile, apiKey: "k").buildURLRequest(
+            ModelRequest(system: "", messages: runner.messages, tools: [], maxTokens: 100, temperature: nil), stream: false)
+        let wireJSON = wireReq?.httpBody.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check(wireJSON.contains("data:image/png;base64,") && !wireJSON.contains(ref.placeholder),
+              "Image compact: vision provider still receives base64 image payload after 2 compactions")
+
+        // Starting a new user task finally drops the previous task's reference image on overflow.
+        let newTaskMsgs = runner.messages + [.user("现在去改 README.md")]
+        let droppedAfterNewTask = h.compactor.dropOldImages(newTaskMsgs)
+        check(droppedAfterNewTask[0].images.isEmpty && droppedAfterNewTask[0].text.contains(ref.placeholder),
+              "Image compact: old compacted image dropped once a newer real user request starts")
+
+        // snipCompact keeps active task message (and its image) even when positioned in headEnd..<tailStart.
+        compactor.snipTrigger = 20; compactor.snipTarget = 10
+        var snipMsgs: [ChatMessage] = [.user("t0"), .assistant("a0"), .user("t1"), .assistant("a1"),
+                                       ChatMessage(role: .user, blocks: [.text("current visual task"), .image(ref)])]
+        for i in 0..<10 { snipMsgs += toolRound(i, size: 10) }
+        let snipped = compactor.snipCompact(snipMsgs)
+        check(snipped.contains { $0.images == [ref] && $0.text == "current visual task" },
+              "Image compact: snipCompact preserves mid-history active task message and image")
+        check(compactor.snipCompact(snipped) == snipped, "Image compact: snipCompact with mid-history anchor is idempotent")
+
+        // 2. read_file rejects PNG and arbitrary binary files with isError=true; read_image loads cropped PNGs as image blocks.
+        let cropA = h.workspace.appendingPathComponent("crop_a.png")
+        let cropB = h.workspace.appendingPathComponent("crop_b.png")
+        let rawNoExt = h.workspace.appendingPathComponent("crop_noext")
+        let rawBin = h.workspace.appendingPathComponent("blob.bin")
+        let utf8File = h.workspace.appendingPathComponent("notes.txt")
+        try? makePNG(16, 12, fillRed: 0.1).write(to: cropA)
+        try? makePNG(20, 10, fillRed: 0.9).write(to: cropB)
+        try? makePNG(8, 8, fillRed: 0.4).write(to: rawNoExt)
+        try? Data([0x00, 0xFF, 0xFE, 0x89, 0x50]).write(to: rawBin)
+        try? "中文 UTF-8 正常文本\n第二行".write(to: utf8File, atomically: true, encoding: .utf8)
+
+        let (pngOut, pngErr) = await h.registry.dispatch("read_file", input: ["path": "crop_a.png"], context: runner.context)
+        check(pngErr && pngOut.hasPrefix("Error:") && pngOut.contains("read_image") && !pngOut.contains("\u{FFFD}"),
+              "read_file: PNG rejected with explicit error and read_image hint (no replacement chars)")
+        let (noExtOut, noExtErr) = await h.registry.dispatch("read_file", input: ["path": "crop_noext"], context: runner.context)
+        check(noExtErr && noExtOut.contains("read_image"), "read_file: extensionless PNG detected via image header")
+        let (binOut, binErr) = await h.registry.dispatch("read_file", input: ["path": "blob.bin"], context: runner.context)
+        check(binErr && binOut.hasPrefix("Error:") && !binOut.contains("\u{FFFD}"), "read_file: binary file rejected with isError=true")
+        let (txtOut, txtErr) = await h.registry.dispatch("read_file", input: ["path": "notes.txt"], context: runner.context)
+        check(!txtErr && txtOut.contains("中文 UTF-8 正常文本"), "read_file: valid UTF-8 text still succeeds")
+
+        // End-to-end loop: model tries read_file on PNG (gets error), then calls read_image on both crops and receives image blocks.
+        var cropCallStep = 0
+        var receivedCropImages: [ImageRef] = []
+        let cropMock = MockProvider()
+        cropMock.handler = { req in
+            cropCallStep += 1
+            if cropCallStep == 1 {
+                return MockProvider.tool("read_file", ["path": "crop_a.png"], id: "rf1")
+            }
+            if cropCallStep == 2 {
+                // Model sees read_file failed with isError=true, switches to read_image for both cropped PNGs
+                return ModelResponse(blocks: [
+                    .toolUse(id: "ri1", name: "read_image", input: ["path": "crop_a.png"]),
+                    .toolUse(id: "ri2", name: "read_image", input: ["path": "crop_b.png"]),
+                ], stopReason: .toolUse, usage: TokenUsage(input: 10, output: 5))
+            }
+            receivedCropImages = req.messages.last?.images ?? []
+            return MockProvider.text("inspected both crops")
+        }
+        let hCrop = makeHarness("crop-loop", provider: cropMock)
+        // Force context over limit to verify unseen tool-read images are NOT stripped before the model sees them.
+        hCrop.compactor.contextCharLimit = 100
+        hCrop.compactor.summarizer = { _, _ in "S" }
+        try? makePNG(16, 12, fillRed: 0.1).write(to: hCrop.workspace.appendingPathComponent("crop_a.png"))
+        try? makePNG(20, 10, fillRed: 0.9).write(to: hCrop.workspace.appendingPathComponent("crop_b.png"))
+        let rCrop = AgentRunner(harness: hCrop, config: RunnerConfig())
+        let cropResult = try? await rCrop.run("check cropped regions")
+        check(cropResult == "inspected both crops" && receivedCropImages.count == 2,
+              "read_image: both cropped PNGs delivered as image blocks to the model (\(receivedCropImages.count))")
+        let anthEncoded = AnthropicCodec.encodeMessages(cropMock.requests.last?.messages ?? [])
+        let anthBlocks = anthEncoded.last?["content"]?.arrayValue ?? []
+        let anthImageCount = anthBlocks.filter { $0["type"]?.stringValue == "image" }.count
+        check(anthImageCount == 2, "read_image: Anthropic wire format encodes both cropped PNGs as image blocks (\(anthImageCount))")
+
+        // Permission check: read_image allowed in read-only mode inside workspace, asks outside workspace.
+        let roPolicy = PermissionPolicy(workspace: hCrop.workspace, mode: .readOnly)
+        check(roPolicy.evaluate(tool: "read_image", input: ["path": "crop_a.png"], cwd: hCrop.workspace, mutating: false) == .allow,
+              "Permission: read_image allowed in read-only mode inside workspace")
+        let askPolicy = PermissionPolicy(workspace: hCrop.workspace, mode: .ask)
+        if case .ask = askPolicy.evaluate(tool: "read_image", input: ["path": "/tmp/outside.png"], cwd: hCrop.workspace, mutating: false) {
+            check(true, "Permission: read_image outside workspace asks for approval")
+        } else {
+            check(false, "Permission: read_image outside workspace asks for approval")
+        }
+
+        // Non-vision HTTPModelProvider rejects read_image with explicit error.
+        let textOnly = ProviderProfile(name: "ds", kind: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat")
+        hCrop.provider = HTTPModelProvider(profile: textOnly, apiKey: "k")
+        let (tvOut, tvErr) = await hCrop.registry.dispatch("read_image", input: ["path": "crop_a.png"], context: rCrop.context)
+        check(tvErr && tvOut.contains("does not support image input"), "read_image: text-only model gets explicit error")
     }
 }
 

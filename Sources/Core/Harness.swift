@@ -387,7 +387,7 @@ final class Harness {
         cfg.maxTurns = 30
         cfg.useMemory = false
         cfg.stream = false
-        cfg.onlyTools = ["bash", "read_file", "write_file", "edit_file", "glob", "load_skill", "check_background"]
+        cfg.onlyTools = ["bash", "read_file", "read_image", "write_file", "edit_file", "glob", "load_skill", "check_background"]
         cfg.rootSessionID = parent.rootSessionID ?? parent.sessionID
         cfg.rootAgentName = parent.rootAgentName ?? rootAgent(parent.agentName)
         let sub = AgentRunner(harness: self, config: cfg)

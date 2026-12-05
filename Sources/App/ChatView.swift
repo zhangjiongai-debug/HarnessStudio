@@ -662,7 +662,7 @@ struct MessageView: View {
         switch message.role {
         case .user:
             if message.isToolResultMessage {
-                let notes = message.blocks.compactMap { $0.textValue }
+                let notes = message.blocks.compactMap { $0.textValue }.filter { !$0.hasPrefix("[image omitted: ") }
                 if !notes.isEmpty { InjectedView(title: "系统提示", text: notes.joined(separator: "\n")) }
             } else if message.synthetic {
                 InjectedView(title: injectedTitle, text: message.text)
@@ -763,6 +763,7 @@ struct ToolCallCard: View {
         switch name {
         case "bash": return "terminal"
         case "read_file": return "doc.text"
+        case "read_image": return "photo"
         case "write_file", "edit_file": return "square.and.pencil"
         case "glob": return "magnifyingglass"
         case "todo_write": return "checklist"

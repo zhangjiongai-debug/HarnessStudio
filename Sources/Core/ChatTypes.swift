@@ -50,15 +50,25 @@ enum ContentBlock: Codable, Equatable, Sendable {
 }
 
 struct ChatMessage: Codable, Equatable, Identifiable, Sendable {
+    static let compactionPrefixes = ["[Context compacted]\n", "[Reactive compact]\n", "[Compacted on request]\n", "[Manual compact]\n"]
+
     var id: UUID = UUID()
     var role: ChatRole
     var blocks: [ContentBlock]
     var date: Date = Date()
     /// Marks harness-injected user messages (background results, team events, reminders…).
     var synthetic: Bool = false
+    /// On a compaction summary, preserves the active task's user request across repeated compactions.
+    var compactedRequest: String? = nil
+    /// On a compaction summary, preserves the active task's reference images across repeated compactions.
+    var compactedImages: [ImageRef]? = nil
 
-    init(role: ChatRole, blocks: [ContentBlock], synthetic: Bool = false) {
-        self.role = role; self.blocks = blocks; self.synthetic = synthetic
+    init(role: ChatRole, blocks: [ContentBlock], synthetic: Bool = false, compactedRequest: String? = nil, compactedImages: [ImageRef]? = nil) {
+        self.role = role
+        self.blocks = blocks
+        self.synthetic = synthetic
+        self.compactedRequest = compactedRequest
+        self.compactedImages = compactedImages
     }
     static func user(_ text: String, synthetic: Bool = false) -> ChatMessage {
         ChatMessage(role: .user, blocks: [.text(text)], synthetic: synthetic)
@@ -71,14 +81,42 @@ struct ChatMessage: Codable, Equatable, Identifiable, Sendable {
     }
     var hasToolUse: Bool { blocks.contains { $0.isToolUse } }
     var images: [ImageRef] { blocks.compactMap { $0.imageValue } }
-    /// For models without image input: every image becomes its text placeholder.
-    func replacingImagesWithPlaceholders() -> ChatMessage {
-        guard blocks.contains(where: { $0.imageValue != nil }) else { return self }
+    /// Replaces images not in `keeping` with their text placeholder (empty `keeping` replaces every image).
+    func replacingImagesWithPlaceholders(keeping: Set<ImageRef> = []) -> ChatMessage {
+        guard blocks.contains(where: { if let r = $0.imageValue { return !keeping.contains(r) }; return false }) else { return self }
         var m = self
-        m.blocks = blocks.map { b in if case .image(let r) = b { return .text(r.placeholder) }; return b }
+        m.blocks = blocks.map { b in
+            if case .image(let r) = b, !keeping.contains(r) { return .text(r.placeholder) }
+            return b
+        }
         return m
     }
     var isToolResultMessage: Bool { role == .user && blocks.contains { $0.isToolResult } }
+    var isRealUserRequest: Bool { role == .user && !synthetic && !isToolResultMessage }
+    var isCompactionSummary: Bool {
+        guard role == .user else { return false }
+        if compactedRequest != nil || compactedImages != nil { return true }
+        guard synthetic else { return false }
+        let t = text
+        return Self.compactionPrefixes.contains { t.hasPrefix($0) }
+    }
+    /// True when this message anchors a user task (either a real user prompt or a compaction summary carrying one).
+    var isTaskAnchor: Bool { isRealUserRequest || isCompactionSummary }
+    /// User request text carried by this task anchor.
+    var taskRequest: String {
+        if let r = compactedRequest { return r }
+        if isCompactionSummary {
+            let start = "\n\nCurrent user request:\n"
+            let end = "\n\nConversation summary (reference only):\n"
+            let t = text
+            if let r1 = t.range(of: start), let r2 = t.range(of: end, range: r1.upperBound..<t.endIndex) {
+                return String(t[r1.upperBound..<r2.lowerBound])
+            }
+        }
+        return text
+    }
+    /// Reference images belonging to the user task anchored by this message.
+    var taskImages: [ImageRef] { compactedImages ?? images }
 }
 
 struct ToolSpec: Codable, Equatable, Sendable {

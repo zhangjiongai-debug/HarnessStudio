@@ -502,8 +502,38 @@ final class AppModel: ObservableObject {
             selectedSessionID = s.id
         }
         s.save()
+        // A second "新建会话" replaces earlier chats that were never used, so empty
+        // sessions do not pile up in the workspace. Sessions with any submitted
+        // work, a custom title, or a bound cron/background job are kept.
+        if title == "新会话" {
+            discardUnusedNewSessions(in: ws, keeping: s.id)
+        }
         bump()
         return s
+    }
+
+    /// Removes pristine "新会话" rows in `workspacePath`, except `keepID`.
+    private func discardUnusedNewSessions(in workspacePath: String, keeping keepID: UUID) {
+        let norm = WorkspaceRegistry.normalize(workspacePath)
+        let h = harnesses[norm]
+        let boundIDs = Set(h?.cron.jobs.compactMap(\.sessionID) ?? [])
+            .union(h?.background.jobs.values.compactMap(\.sessionID) ?? [])
+        let doomed = sessions(in: norm).filter { session in
+            session.id != keepID && !boundIDs.contains(session.id) && session.isUnusedNewSession
+        }
+        guard !doomed.isEmpty else { return }
+        let doomedIDs = Set(doomed.map(\.id))
+        for session in doomed {
+            session.stop()
+            for message in session.record.messages {
+                for image in message.images { try? FileManager.default.removeItem(atPath: image.path) }
+            }
+            try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent("\(session.id.uuidString).json"))
+        }
+        sessions.removeAll { doomedIDs.contains($0.id) }
+        if let selected = selectedSessionID, doomedIDs.contains(selected) {
+            selectedSessionID = sessions(in: norm).first?.id
+        }
     }
 
     func deleteSession(_ id: UUID) {
@@ -602,6 +632,18 @@ final class SessionController: ObservableObject, Identifiable {
     let id: UUID
     var workspacePath: String { WorkspaceRegistry.normalize(record.workspacePath ?? app.config.workspacePath) }
     var sessionHarness: Harness { app.harness(for: workspacePath) }
+
+    /// True for a default "新会话" that never received a submitted turn, slash command,
+    /// goal, todo, or run. Renamed or otherwise touched sessions are not unused.
+    var isUnusedNewSession: Bool {
+        guard record.title == "新会话", !isRunning, queued.isEmpty else { return false }
+        guard record.messages.isEmpty, runner.messages.isEmpty else { return false }
+        guard record.notices.isEmpty, record.todos.isEmpty, record.progress == nil else { return false }
+        if let goal = record.goal, !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+        guard record.usage.input == 0, record.usage.output == 0 else { return false }
+        guard stream.text.isEmpty, stream.thinking.isEmpty, stream.tools.isEmpty else { return false }
+        return !app.pendingApprovals.contains { $0.request.sessionID == id }
+    }
 
     init(record: SessionRecord, app: AppModel) {
         var normalizedRecord = record

@@ -4,22 +4,54 @@ import SwiftUI
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
     @State private var columnVisibility = NavigationSplitViewVisibility.automatic
+    @AppStorage("inspector.width") private var inspectorWidth: Double = 380
+    @State private var detailWidth: CGFloat = 1180
+
+    private var effectiveInspectorWidth: CGFloat {
+        let maxAllowed = max(300, detailWidth - InspectorRailView.width - 280)
+        return min(max(CGFloat(inspectorWidth), 300), min(620, maxAllowed))
+    }
 
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 360)
         } detail: {
-            if let session = model.selectedSession {
-                ChatView(session: session)
-                    .id(session.id)
-            } else {
-                Text("选择或新建一个会话").foregroundStyle(.secondary)
+            HStack(spacing: 0) {
+                Group {
+                    if let session = model.selectedSession {
+                        ChatView(session: session)
+                            .id(session.id)
+                    } else {
+                        Text("选择或新建一个会话")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .frame(minWidth: 280, maxWidth: .infinity, maxHeight: .infinity)
+
+                if model.showInspector {
+                    InspectorResizeDivider(
+                        width: $inspectorWidth,
+                        maxAllowed: min(620, max(300, detailWidth - InspectorRailView.width - 280))
+                    )
+                    InspectorView()
+                        .frame(width: effectiveInspectorWidth)
+                        .frame(maxHeight: .infinity)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+
+                Divider()
+
+                InspectorRailView()
             }
-        }
-        .inspector(isPresented: $model.showInspector) {
-            InspectorView()
-                .inspectorColumnWidth(min: 320, ideal: 400, max: 620)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { detailWidth = geo.size.width }
+                        .onChange(of: geo.size.width) { _, newValue in detailWidth = newValue }
+                }
+            )
         }
         .toolbar { windowToolbar }
         // Keep this on the split view itself. 1.0.11 only applied it on SidebarView,
@@ -55,31 +87,19 @@ struct ContentView: View {
         .help("设置")
     }
 
-    private var inspectorToolbarButton: some View {
-        Button {
-            model.showInspector.toggle()
-        } label: {
-            ToolbarHoverIcon(title: "检查器", systemImage: "sidebar.right")
-        }
-        .buttonStyle(.plain)
-        .help("显示/隐藏检查器（⌥⌘I）")
-    }
-
     @ToolbarContentBuilder
     private var windowToolbar: some ToolbarContent {
         // The sidebar toggle is NOT a toolbar item: SwiftUI hoists sidebar-column toolbar items into
         // the middle column and duplicates them when the sidebar is hidden (1.0.12 bug). The single
         // toggle lives in a title-bar accessory (`SidebarToggleInstaller`), right of the traffic lights.
         if #available(macOS 26.0, *) {
-            ToolbarItemGroup(placement: .primaryAction) {
+            ToolbarItem(placement: .primaryAction) {
                 settingsToolbarLink
-                inspectorToolbarButton
             }
             .sharedBackgroundVisibility(.hidden)
         } else {
-            ToolbarItemGroup(placement: .primaryAction) {
+            ToolbarItem(placement: .primaryAction) {
                 settingsToolbarLink
-                inspectorToolbarButton
             }
         }
     }
@@ -235,7 +255,9 @@ struct SidebarView: View {
                         if let o = t.owner { Text(o).font(.caption2).foregroundStyle(.secondary) }
                     }
                     .font(.callout)
-                    .onTapGesture { model.inspectorTab = .tasks; model.showInspector = true }
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.16)) { model.openInspectorTab(.tasks) }
+                    }
                 }
             }
             let mates = model.harness.team.all
@@ -248,7 +270,9 @@ struct SidebarView: View {
                             Spacer()
                             Text(m.status == "working" ? "工作中" : m.status == "idle" ? "空闲" : m.status == "waiting_approval" ? "等待审批" : "已停止").font(.caption2).foregroundStyle(.secondary)
                         }
-                        .onTapGesture { model.inspectorTab = .team; model.showInspector = true }
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.16)) { model.openInspectorTab(.team) }
+                        }
                     }
                 }
             }

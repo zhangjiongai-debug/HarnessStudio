@@ -71,6 +71,8 @@ enum HostRunner {
             return id.contains("togglesidebar") || id.contains("sidebartoggle")
         }
         check(systemItems.isEmpty, "\(state): no system sidebar toggle in the toolbar (found \(systemItems.count))")
+        let toolbarButtons = (window.toolbar?.items ?? []).count
+        check(toolbarButtons == 1, "\(state): only Settings remains in the top-right toolbar (found \(toolbarButtons))")
         check(found == 0, "\(state): no other visible sidebar-looking button (found \(found))")
         if let acc = accessories.first {
             let r = acc.view.convert(acc.view.bounds, to: nil)

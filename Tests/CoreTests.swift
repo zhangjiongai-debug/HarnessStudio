@@ -1219,6 +1219,14 @@ struct CoreTests {
         check(SidebarToggleLayout.accessibilityID == "harnessstudio.sidebar-toggle", "Sidebar: accessibility id is stable")
         check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
+
+        check(InspectorTab.allCases.count == 11 && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector rail: all 11 tabs have icon and title")
+        let s1 = InspectorRailLayout.toggled(isPresented: false, current: .plan, clicked: .skills)
+        check(s1.isPresented && s1.tab == .skills, "Inspector rail: clicking while collapsed expands that tab")
+        let s2 = InspectorRailLayout.toggled(isPresented: s1.isPresented, current: s1.tab, clicked: .mcp)
+        check(s2.isPresented && s2.tab == .mcp, "Inspector rail: clicking another tab switches content while staying expanded")
+        let s3 = InspectorRailLayout.toggled(isPresented: s2.isPresented, current: s2.tab, clicked: .mcp)
+        check(!s3.isPresented && s3.tab == .mcp, "Inspector rail: clicking the active tab again collapses the panel")
     }
 
     static func testWorkspaceRegistry() {

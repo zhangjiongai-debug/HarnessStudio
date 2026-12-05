@@ -60,41 +60,6 @@ struct PendingApproval: Identifiable {
     var id: UUID { request.id }
 }
 
-enum InspectorTab: String, CaseIterable, Identifiable {
-    case plan, tasks, memory, skills, mcp, schedule, background, team, workflow, approvals, activity
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .plan: return "计划"
-        case .tasks: return "任务图"
-        case .memory: return "记忆"
-        case .skills: return "技能"
-        case .mcp: return "MCP"
-        case .schedule: return "定时"
-        case .background: return "后台"
-        case .team: return "团队"
-        case .workflow: return "工作流"
-        case .approvals: return "审批"
-        case .activity: return "活动"
-        }
-    }
-    var icon: String {
-        switch self {
-        case .plan: return "checklist"
-        case .tasks: return "point.3.connected.trianglepath.dotted"
-        case .memory: return "brain"
-        case .skills: return "book.closed"
-        case .mcp: return "puzzlepiece.extension"
-        case .schedule: return "clock"
-        case .background: return "gearshape.2"
-        case .team: return "person.3"
-        case .workflow: return "flowchart"
-        case .approvals: return "hand.raised"
-        case .activity: return "list.bullet.rectangle"
-        }
-    }
-}
-
 @MainActor
 final class AppModel: ObservableObject {
     nonisolated static var defaultSupportDir: URL { AppPaths.defaultSupportDir }
@@ -120,7 +85,7 @@ final class AppModel: ObservableObject {
     }
     @Published var pendingApprovals: [PendingApproval] = []
     @Published var inspectorTab: InspectorTab = .plan
-    @Published var showInspector = true
+    @Published var showInspector = false
     @Published var stateVersion = 0
     @Published var lastError: String?
     @Published var showNewWorkspaceSheet = false
@@ -401,6 +366,17 @@ final class AppModel: ObservableObject {
     }
 
     func bump() { stateVersion &+= 1 }
+
+    func toggleInspectorTab(_ tab: InspectorTab) {
+        let next = InspectorRailLayout.toggled(isPresented: showInspector, current: inspectorTab, clicked: tab)
+        inspectorTab = next.tab
+        showInspector = next.isPresented
+    }
+
+    func openInspectorTab(_ tab: InspectorTab) {
+        inspectorTab = tab
+        showInspector = true
+    }
 
     // MARK: Approvals
 

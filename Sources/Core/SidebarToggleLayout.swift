@@ -8,3 +8,55 @@ enum SidebarToggleLayout {
     /// The toggle is never a toolbar item, so nothing can duplicate it when the sidebar hides.
     static let isToolbarItem = false
 }
+
+/// Right-side VS Code-style activity rail tabs and expand/collapse transitions.
+enum InspectorTab: String, CaseIterable, Identifiable {
+    case plan, tasks, memory, skills, mcp, schedule, background, team, workflow, approvals, activity
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .plan: return "计划"
+        case .tasks: return "任务图"
+        case .memory: return "记忆"
+        case .skills: return "技能"
+        case .mcp: return "MCP"
+        case .schedule: return "定时"
+        case .background: return "后台"
+        case .team: return "团队"
+        case .workflow: return "工作流"
+        case .approvals: return "审批"
+        case .activity: return "活动"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .plan: return "checklist"
+        case .tasks: return "point.3.connected.trianglepath.dotted"
+        case .memory: return "brain"
+        case .skills: return "book.closed"
+        case .mcp: return "puzzlepiece.extension"
+        case .schedule: return "clock"
+        case .background: return "gearshape.2"
+        case .team: return "person.3"
+        case .workflow: return "flowchart"
+        case .approvals: return "hand.raised"
+        case .activity: return "list.bullet.rectangle"
+        }
+    }
+}
+
+enum InspectorRailLayout {
+    static let railAccessibilityID = "harnessstudio.inspector-rail"
+    static func itemAccessibilityID(_ tab: InspectorTab) -> String {
+        "harnessstudio.inspector-tab.\(tab.rawValue)"
+    }
+
+    /// Clicking an item expands its panel on the left; clicking the already-open item collapses it;
+    /// clicking a different item while open switches directly to that item's content.
+    static func toggled(isPresented: Bool, current: InspectorTab, clicked: InspectorTab) -> (isPresented: Bool, tab: InspectorTab) {
+        if isPresented && current == clicked {
+            return (false, current)
+        }
+        return (true, clicked)
+    }
+}

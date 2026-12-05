@@ -161,7 +161,10 @@ struct HarnessStudioApp: App {
             }
             CommandMenu("智能体") {
                 Button("停止当前会话") { model.selectedSession?.stop() }.keyboardShortcut(".", modifiers: .command)
-                Button("显示/隐藏检查器") { model.showInspector.toggle() }.keyboardShortcut("i", modifiers: [.command, .option])
+                Button("显示/隐藏检查器") {
+                    withAnimation(.easeInOut(duration: 0.16)) { model.showInspector.toggle() }
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option])
                 Button("显示/隐藏侧边栏") {
                     NotificationCenter.default.post(name: .harnessToggleSidebar, object: nil)
                 }

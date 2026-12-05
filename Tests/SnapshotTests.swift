@@ -84,11 +84,13 @@ struct SnapshotTests {
         if tasks.count == 2 { _ = try? model.harness.tasks.addDependencies(tasks[1].id, [tasks[0].id]) }
 
         let size = CGSize(width: 1440, height: 900)
-        model.inspectorTab = .plan
+        // Default state: inspector collapsed, right-side activity rail pinned on the right edge.
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-rail-collapsed.png")
+        model.openInspectorTab(.plan)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-main.png")
-        model.inspectorTab = .tasks
+        model.openInspectorTab(.tasks)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-tasks.png")
-        model.inspectorTab = .memory
+        model.openInspectorTab(.memory)
         snapshot(ContentView().environmentObject(model).environment(\.colorScheme, .dark), size: size, path: "/tmp/harnessstudio-memory-dark.png")
         snapshot(SettingsView().environmentObject(model).frame(width: 760, height: 560), size: CGSize(width: 760, height: 560), path: "/tmp/harnessstudio-settings.png")
         // Teammate plan approval + hooks settings.
@@ -100,7 +102,7 @@ struct SnapshotTests {
         model.harness.team.pollInterval = 0.1
         _ = model.harness.team.spawn(name: "alice", role: "后端开发", prompt: "实现 API", requirePlan: true)
         for _ in 0..<100 { if model.harness.team.gate("alice") == "pending" { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
-        model.inspectorTab = .team
+        model.openInspectorTab(.team)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-team.png")
         _ = model.harness.shellHooks.save(text: ShellHookConfig.example)
         snapshot(HooksSettingsView().environmentObject(model).frame(width: 760, height: 620), size: CGSize(width: 760, height: 620), path: "/tmp/harnessstudio-hooks.png")
@@ -118,7 +120,7 @@ struct SnapshotTests {
         if let job = model.harness.cron.jobs.first {
             _ = await model.harness.runIsolatedCron(job)
         }
-        model.inspectorTab = .schedule
+        model.openInspectorTab(.schedule)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-schedule-multiws.png")
         snapshot(SettingsView().environmentObject(model).frame(width: 760, height: 560), size: CGSize(width: 760, height: 560), path: "/tmp/harnessstudio-settings.png")
         UserDefaults.standard.set(false, forKey: "sidebar.workspacesExpanded")

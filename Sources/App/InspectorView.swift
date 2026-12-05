@@ -4,47 +4,148 @@ import SwiftUI
 struct InspectorView: View {
     @EnvironmentObject var model: AppModel
 
-    private func badge(_ t: InspectorTab) -> String {
+    var body: some View {
+        let _ = model.stateVersion
+        Group {
+            switch model.inspectorTab {
+            case .plan: PlanPanel()
+            case .tasks: TaskGraphPanel()
+            case .memory: MemoryPanel()
+            case .skills: SkillsPanel()
+            case .mcp: MCPPanel()
+            case .schedule: SchedulePanel()
+            case .background: BackgroundPanel()
+            case .team: TeamPanel()
+            case .workflow: WorkflowPanel()
+            case .approvals: ApprovalsPanel()
+            case .activity: ActivityPanel()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+/// VS Code-style vertical function rail pinned to the right edge of the window.
+/// Clicking an item expands its panel on the left; clicking the active item again collapses it.
+struct InspectorRailView: View {
+    static let width: CGFloat = 104
+    @EnvironmentObject var model: AppModel
+
+    private func badgeCount(_ tab: InspectorTab) -> Int {
         let plans = model.pendingPlanCount
-        switch t {
-        case .approvals:
-            let n = model.pendingApprovals.count + plans
-            return n > 0 ? " (\(n))" : ""
-        case .team:
-            return plans > 0 ? " (\(plans))" : ""
-        default:
-            return ""
+        switch tab {
+        case .approvals: return model.pendingApprovals.count + plans
+        case .team: return plans
+        default: return 0
         }
     }
 
     var body: some View {
         let _ = model.stateVersion
-        VStack(spacing: 0) {
-            Picker("", selection: $model.inspectorTab) {
-                ForEach(InspectorTab.allCases) { t in
-                    Label(t.title + badge(t), systemImage: t.icon).tag(t)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 3) {
+                ForEach(InspectorTab.allCases) { tab in
+                    railButton(tab)
                 }
             }
-            .pickerStyle(.menu)
-            .labelsHidden()
-            .padding(10)
-            Divider()
-            Group {
-                switch model.inspectorTab {
-                case .plan: PlanPanel()
-                case .tasks: TaskGraphPanel()
-                case .memory: MemoryPanel()
-                case .skills: SkillsPanel()
-                case .mcp: MCPPanel()
-                case .schedule: SchedulePanel()
-                case .background: BackgroundPanel()
-                case .team: TeamPanel()
-                case .workflow: WorkflowPanel()
-                case .approvals: ApprovalsPanel()
-                case .activity: ActivityPanel()
+            .padding(.vertical, 8)
+            .padding(.horizontal, 6)
+        }
+        .frame(width: Self.width)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color.primary.opacity(0.025))
+        .accessibilityIdentifier(InspectorRailLayout.railAccessibilityID)
+    }
+
+    @ViewBuilder
+    private func railButton(_ tab: InspectorTab) -> some View {
+        let isActive = model.showInspector && model.inspectorTab == tab
+        let count = badgeCount(tab)
+        Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                model.toggleInspectorTab(tab)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: tab.icon)
+                    .font(.system(size: 13, weight: isActive ? .semibold : .regular))
+                    .frame(width: 18, alignment: .center)
+                Text(tab.title)
+                    .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.orange))
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.78))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isActive ? Color.accentColor.opacity(0.14) : Color.clear)
+            )
+            .overlay(alignment: .leading) {
+                if isActive {
+                    Capsule()
+                        .fill(Color.accentColor)
+                        .frame(width: 2.5, height: 15)
+                }
+            }
+            .hoverFill(RoundedRectangle(cornerRadius: 7, style: .continuous), opacity: isActive ? 0.04 : 0.08)
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(isActive ? "折叠「\(tab.title)」" : "展开「\(tab.title)」")
+        .accessibilityIdentifier(InspectorRailLayout.itemAccessibilityID(tab))
+    }
+}
+
+/// Draggable vertical divider on the left edge of the expanded inspector panel.
+struct InspectorResizeDivider: View {
+    @Binding var width: Double
+    var maxAllowed: CGFloat
+    @State private var dragStartWidth: Double?
+
+    var body: some View {
+        Divider()
+            .overlay {
+                ResizeCursorArea()
+                    .frame(width: 8)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                            .onChanged { value in
+                                let base = dragStartWidth ?? width
+                                if dragStartWidth == nil { dragStartWidth = width }
+                                let next = base - Double(value.translation.width)
+                                width = min(max(next, 300), Double(maxAllowed))
+                            }
+                            .onEnded { _ in
+                                dragStartWidth = nil
+                            }
+                    )
+            }
+            .zIndex(1)
+    }
+}
+
+private struct ResizeCursorArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> CursorView { CursorView() }
+    func updateNSView(_ nsView: CursorView, context: Context) {
+        nsView.window?.invalidateCursorRects(for: nsView)
+    }
+
+    final class CursorView: NSView {
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .resizeLeftRight)
         }
     }
 }

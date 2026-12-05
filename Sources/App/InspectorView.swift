@@ -25,11 +25,19 @@ struct InspectorView: View {
     }
 }
 
-/// VS Code-style vertical function rail pinned to the right edge of the window.
-/// Clicking an item expands its panel on the left; clicking the active item again collapses it.
+/// Narrow icon-only activity rail pinned to the right edge of the window.
+/// Hovering slides a floating drawer out to the left with full labels; clicking an item toggles its panel.
 struct InspectorRailView: View {
-    static let width: CGFloat = 104
+    static let collapsedWidth: CGFloat = InspectorRailLayout.collapsedWidth
+    static let expandedWidth: CGFloat = InspectorRailLayout.expandedWidth
+
+    var forceExpanded: Bool = false
     @EnvironmentObject var model: AppModel
+    @State private var hovering = false
+
+    private var isExpanded: Bool {
+        hovering || forceExpanded
+    }
 
     private func badgeCount(_ tab: InspectorTab) -> Int {
         let plans = model.pendingPlanCount
@@ -42,38 +50,74 @@ struct InspectorRailView: View {
 
     var body: some View {
         let _ = model.stateVersion
+        let currentWidth = InspectorRailLayout.displayWidth(isHovered: hovering, forceExpanded: forceExpanded)
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 3) {
                 ForEach(InspectorTab.allCases) { tab in
-                    railButton(tab)
+                    railButton(tab, isExpanded: isExpanded)
                 }
             }
             .padding(.vertical, 8)
             .padding(.horizontal, 6)
         }
-        .frame(width: Self.width)
+        .frame(width: currentWidth)
         .frame(maxHeight: .infinity, alignment: .top)
-        .background(Color.primary.opacity(0.025))
+        .clipped()
+        .background {
+            ZStack {
+                Color(nsColor: .windowBackgroundColor)
+                    .opacity(isExpanded ? 0.88 : 1.0)
+                if isExpanded {
+                    Rectangle().fill(.regularMaterial)
+                } else {
+                    Color.primary.opacity(0.025)
+                }
+            }
+        }
+        .background(
+            RailHoverTracker { next in
+                guard hovering != next else { return }
+                withAnimation(.easeOut(duration: 0.16)) {
+                    hovering = next
+                }
+            }
+        )
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(Color(nsColor: .separatorColor))
+                .frame(width: 1)
+        }
+        .shadow(color: .black.opacity(isExpanded ? 0.16 : 0), radius: 12, x: -4, y: 0)
         .accessibilityIdentifier(InspectorRailLayout.railAccessibilityID)
     }
 
     @ViewBuilder
-    private func railButton(_ tab: InspectorTab) -> some View {
+    private func railButton(_ tab: InspectorTab, isExpanded: Bool) -> some View {
         let isActive = model.showInspector && model.inspectorTab == tab
         let count = badgeCount(tab)
+        let rowWidth = (isExpanded ? Self.expandedWidth : Self.collapsedWidth) - 12
         Button {
             withAnimation(.easeInOut(duration: 0.16)) {
                 model.toggleInspectorTab(tab)
             }
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: tab.icon)
-                    .font(.system(size: 13, weight: isActive ? .semibold : .regular))
-                    .frame(width: 18, alignment: .center)
+            HStack(spacing: 8) {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: tab.icon)
+                        .font(.system(size: tab == .team ? 11.5 : 13.5, weight: isActive ? .semibold : .regular))
+                        .frame(width: 20, height: 20, alignment: .center)
+                    if count > 0 && !isExpanded {
+                        Circle()
+                            .fill(Color.orange)
+                            .frame(width: 6.5, height: 6.5)
+                            .offset(x: 2.5, y: -1.5)
+                    }
+                }
                 Text(tab.title)
                     .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
+                    .opacity(isExpanded ? 1 : 0)
                 Spacer(minLength: 0)
                 if count > 0 {
                     Text("\(count)")
@@ -82,12 +126,13 @@ struct InspectorRailView: View {
                         .padding(.horizontal, 4.5)
                         .padding(.vertical, 1)
                         .background(Capsule().fill(Color.orange))
+                        .opacity(isExpanded ? 1 : 0)
                 }
             }
             .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.78))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 6)
+            .frame(width: rowWidth, height: 32, alignment: .leading)
+            .clipped()
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(isActive ? Color.accentColor.opacity(0.14) : Color.clear)
@@ -103,8 +148,73 @@ struct InspectorRailView: View {
             .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
-        .help(isActive ? "折叠「\(tab.title)」" : "展开「\(tab.title)」")
+        .accessibilityLabel(tab.title)
         .accessibilityIdentifier(InspectorRailLayout.itemAccessibilityID(tab))
+    }
+}
+
+/// AppKit tracking region for the floating right rail: expands immediately on pointer entry and
+/// verifies pointer exit after a brief debounce so layout animations never cause hover flicker.
+private struct RailHoverTracker: NSViewRepresentable {
+    var onChange: (Bool) -> Void
+
+    func makeNSView(context: Context) -> RailTrackerView {
+        let view = RailTrackerView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateNSView(_ view: RailTrackerView, context: Context) {
+        view.onChange = onChange
+    }
+
+    final class RailTrackerView: NSView {
+        var onChange: (Bool) -> Void = { _ in }
+        private var exitWorkItem: DispatchWorkItem?
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            trackingAreas.forEach(removeTrackingArea)
+            addTrackingArea(NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            ))
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            DispatchQueue.main.async { [weak self] in self?.syncInitial() }
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            exitWorkItem?.cancel()
+            exitWorkItem = nil
+            onChange(true)
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            exitWorkItem?.cancel()
+            let item = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                if let window = self.window, window.isVisible {
+                    let local = self.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                    if self.bounds.contains(local) { return }
+                }
+                self.onChange(false)
+            }
+            exitWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: item)
+        }
+
+        private func syncInitial() {
+            guard let window, window.isVisible else { return }
+            let inside = bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+            if inside { onChange(true) }
+        }
     }
 }
 

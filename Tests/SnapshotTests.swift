@@ -84,10 +84,13 @@ struct SnapshotTests {
         if tasks.count == 2 { _ = try? model.harness.tasks.addDependencies(tasks[1].id, [tasks[0].id]) }
 
         let size = CGSize(width: 1440, height: 900)
-        // Default state: inspector collapsed, right-side activity rail pinned on the right edge.
+        // Default state: inspector collapsed, narrow icon-only rail pinned on the right edge.
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-rail-collapsed.png")
+        // Pointer hovering on the right rail: floating drawer with labels slides out to the left.
+        snapshot(ContentView(forceRailExpanded: true).environmentObject(model), size: size, path: "/tmp/harnessstudio-rail-hover.png")
         model.openInspectorTab(.plan)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-main.png")
+        snapshot(ContentView(forceRailExpanded: true).environmentObject(model), size: size, path: "/tmp/harnessstudio-main-rail-hover.png")
         model.openInspectorTab(.tasks)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-tasks.png")
         model.openInspectorTab(.memory)

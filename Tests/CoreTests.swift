@@ -1221,6 +1221,9 @@ struct CoreTests {
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
 
         check(InspectorTab.allCases.count == 11 && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector rail: all 11 tabs have icon and title")
+        check(InspectorRailLayout.collapsedWidth < 56 && InspectorRailLayout.expandedWidth > InspectorRailLayout.collapsedWidth + 50, "Inspector rail: collapsed strip is icon-narrow and hover drawer is wider")
+        check(InspectorRailLayout.displayWidth(isHovered: false) == InspectorRailLayout.collapsedWidth, "Inspector rail: unhovered width stays narrow")
+        check(InspectorRailLayout.displayWidth(isHovered: true) == InspectorRailLayout.expandedWidth, "Inspector rail: hovered width expands leftward with labels")
         let s1 = InspectorRailLayout.toggled(isPresented: false, current: .plan, clicked: .skills)
         check(s1.isPresented && s1.tab == .skills, "Inspector rail: clicking while collapsed expands that tab")
         let s2 = InspectorRailLayout.toggled(isPresented: s1.isPresented, current: s1.tab, clicked: .mcp)

@@ -47,8 +47,18 @@ enum InspectorTab: String, CaseIterable, Identifiable {
 
 enum InspectorRailLayout {
     static let railAccessibilityID = "harnessstudio.inspector-rail"
+    /// Narrow icon-only width permanently reserved on the right edge of the window.
+    static let collapsedWidth: CGFloat = 44
+    /// Floating drawer width when the pointer hovers over the right rail (icon + label + badge).
+    static let expandedWidth: CGFloat = 122
+
     static func itemAccessibilityID(_ tab: InspectorTab) -> String {
         "harnessstudio.inspector-tab.\(tab.rawValue)"
+    }
+
+    /// Hovering widens the visual floating rail leftward without changing `collapsedWidth` in layout.
+    static func displayWidth(isHovered: Bool, forceExpanded: Bool = false) -> CGFloat {
+        (isHovered || forceExpanded) ? expandedWidth : collapsedWidth
     }
 
     /// Clicking an item expands its panel on the left; clicking the already-open item collapses it;

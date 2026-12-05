@@ -295,16 +295,25 @@ struct ChatView: View {
 
     private var modelButton: some View {
         let profile = model.selectedProfile
-        let raw = profile?.model.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let label = raw.isEmpty ? (profile?.name ?? "选择模型") : raw
+        let label = composerModelTitle(profile)
+        // Width is the longest model name in the picker, not a fixed frame.
+        // A short selection stays trailing next to the chevron so the capsule
+        // doesn't grow empty space on both sides.
+        let names = composerModelTitles
         return Button {
             showPermissionPicker = false
             showModelPicker.toggle()
         } label: {
             HStack(spacing: 5) {
-                Text(label)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                ZStack(alignment: .trailing) {
+                    ForEach(names, id: \.self) { name in
+                        Text(name).lineLimit(1).hidden()
+                    }
+                    Text(label)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .fixedSize(horizontal: true, vertical: false)
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -313,11 +322,11 @@ struct ChatView: View {
             .foregroundStyle(.primary)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .frame(maxWidth: 220)
+            .fixedSize(horizontal: true, vertical: false)
             .hoverFill(Capsule(), opacity: 0.08)
         }
         .buttonStyle(.plain)
-        .layoutPriority(-1)
+        .fixedSize(horizontal: true, vertical: false)
         .help(profile.map { "当前模型：\($0.name) · \($0.model)" } ?? "选择模型")
         .popover(isPresented: $showModelPicker, arrowEdge: .bottom) {
             ComposerModelPopover(onClose: { showModelPicker = false }, onOpenSettings: {
@@ -327,6 +336,19 @@ struct ChatView: View {
             })
             .environmentObject(model)
         }
+    }
+
+    private func composerModelTitle(_ profile: ProviderProfile?) -> String {
+        guard let profile else { return "选择模型" }
+        return modelPickerTitle(of: profile)
+    }
+
+    /// Model names currently shown in the picker. The button reserves the longest
+    /// of these so a short selection doesn't sit in a wide, empty capsule.
+    private var composerModelTitles: [String] {
+        let titles = modelPickerTitles(in: model.config.profiles)
+        let current = composerModelTitle(model.selectedProfile)
+        return titles.contains(current) ? titles : titles + [current]
     }
 
     @ViewBuilder
@@ -508,6 +530,7 @@ struct ComposerPermissionPopover: View {
 }
 
 /// Model picker anchored at the bottom-right of the composer.
+/// Width is the longest model name currently listed, not a fixed frame.
 struct ComposerModelPopover: View {
     @EnvironmentObject var model: AppModel
     var onClose: () -> Void
@@ -528,6 +551,7 @@ struct ComposerModelPopover: View {
             } else if model.config.profiles.count > 8 {
                 ScrollView { modelRows }
                     .frame(height: 280)
+                    .fixedSize(horizontal: true, vertical: false)
             } else {
                 modelRows
             }
@@ -539,41 +563,80 @@ struct ComposerModelPopover: View {
                 .padding(.vertical, 4)
         }
         .padding(14)
-        .frame(width: 300)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var modelMenuTitles: [String] {
+        modelPickerTitles(in: model.config.profiles)
     }
 
     private var modelRows: some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(model.config.profiles) { profile in
                 let selected = profile.id == model.config.selectedProfileID
+                let title = modelPickerTitle(of: profile)
+                let detail = profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? profile.kind.displayName
+                    : "\(profile.name) · \(profile.kind.displayName)"
                 Button {
                     model.selectProfile(profile.id)
                     onClose()
                 } label: {
                     HStack(alignment: .center, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(profile.model.isEmpty ? profile.name : profile.model)
+                        // Title column is exactly the longest model name. The
+                        // profile detail sits underneath and truncates instead
+                        // of stretching the menu.
+                        ZStack(alignment: .leading) {
+                            ForEach(modelMenuTitles, id: \.self) { name in
+                                Text(name)
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+                                    .hidden()
+                            }
+                            Text(title)
                                 .font(.body.weight(.medium))
                                 .lineLimit(1)
-                            Text(profile.model.isEmpty ? profile.kind.displayName : "\(profile.name) · \(profile.kind.displayName)")
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.bottom, 15)
+                        .overlay(alignment: .bottomLeading) {
+                            Text(detail)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        Spacer(minLength: 8)
-                        if selected {
-                            Image(systemName: "checkmark")
-                                .font(.body.weight(.semibold))
-                        }
+                        Image(systemName: "checkmark")
+                            .font(.body.weight(.semibold))
+                            .opacity(selected ? 1 : 0)
                     }
                     .padding(.vertical, 7)
                     .padding(.horizontal, 4)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(detail)
             }
         }
+        .fixedSize(horizontal: true, vertical: false)
     }
+}
+
+fileprivate func modelPickerTitle(of profile: ProviderProfile) -> String {
+    let raw = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !raw.isEmpty { return raw }
+    let name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+    return name.isEmpty ? "未命名模型" : name
+}
+
+fileprivate func modelPickerTitles(in profiles: [ProviderProfile]) -> [String] {
+    var seen = Set<String>()
+    var titles: [String] = []
+    for profile in profiles {
+        let title = modelPickerTitle(of: profile)
+        if seen.insert(title).inserted { titles.append(title) }
+    }
+    return titles.isEmpty ? ["选择模型"] : titles
 }
 
 struct NoticeRow: View {

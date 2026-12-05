@@ -180,6 +180,32 @@ private struct SidebarToggleInstaller: NSViewRepresentable {
     }
 }
 
+private struct OpenFolderIcon: Shape {
+    func path(in rect: CGRect) -> Path {
+        // Draw only the visible rear edge and the forward-tilted flap.
+        Path { p in
+            p.move(to: CGPoint(x: 1, y: 11))
+            p.addLine(to: CGPoint(x: 1, y: 2))
+            p.addQuadCurve(to: CGPoint(x: 2.5, y: 0.8), control: CGPoint(x: 1, y: 0.8))
+            p.addLine(to: CGPoint(x: 5.5, y: 0.8))
+            p.addLine(to: CGPoint(x: 7.5, y: 2.5))
+            p.addLine(to: CGPoint(x: 12.5, y: 2.5))
+            p.addQuadCurve(to: CGPoint(x: 14, y: 4), control: CGPoint(x: 14, y: 2.5))
+            p.addLine(to: CGPoint(x: 14, y: 5))
+            p.move(to: CGPoint(x: 1, y: 11))
+            p.addLine(to: CGPoint(x: 3.5, y: 6))
+            p.addQuadCurve(to: CGPoint(x: 5, y: 5), control: CGPoint(x: 4, y: 5))
+            p.addLine(to: CGPoint(x: 15, y: 5))
+            p.addQuadCurve(to: CGPoint(x: 15.4, y: 6.2), control: CGPoint(x: 16, y: 5))
+            p.addLine(to: CGPoint(x: 13, y: 11.2))
+            p.addQuadCurve(to: CGPoint(x: 11.5, y: 12), control: CGPoint(x: 12.6, y: 12))
+            p.addLine(to: CGPoint(x: 2, y: 12))
+            p.addQuadCurve(to: CGPoint(x: 1, y: 11), control: CGPoint(x: 1, y: 12))
+        }
+        .applying(CGAffineTransform(scaleX: rect.width / 16, y: rect.height / 13))
+    }
+}
+
 struct SidebarView: View {
     @EnvironmentObject var model: AppModel
     @AppStorage("sidebar.workspacesExpanded") private var workspacesExpanded = true
@@ -245,7 +271,7 @@ struct SidebarView: View {
                             workspacesExpanded.toggle()
                         }
                     } label: {
-                        Text("项目")
+                        Text("工作区")
                             .font(.headline)
                             .foregroundStyle(.secondary)
                             .contentShape(Rectangle())
@@ -336,61 +362,49 @@ struct SidebarView: View {
         let crons = model.workspaceCronCount(ws)
         let isDefault = model.isDefaultWorkspace(ws)
         let expanded = isExpanded(ws)
-        HStack(spacing: 8) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) { setExpanded(!expanded, for: ws) }
-            } label: {
-                ZStack(alignment: .bottomLeading) {
-                    Image(systemName: "folder")
+        Button {
+            if !active { model.selectWorkspace(ws) }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                setExpanded(!expanded, for: ws)
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Group {
                     if expanded {
-                        // The sloping front flap distinguishes an open folder at sidebar size.
-                        Path { path in
-                            path.move(to: CGPoint(x: 1, y: 13))
-                            path.addLine(to: CGPoint(x: 4, y: 6))
-                            path.addLine(to: CGPoint(x: 16, y: 6))
-                            path.addLine(to: CGPoint(x: 13, y: 13))
-                            path.closeSubpath()
-                        }
-                        .stroke(style: StrokeStyle(lineWidth: 1, lineJoin: .round))
-                        .frame(width: 17, height: 16)
+                        OpenFolderIcon()
+                            .stroke(style: StrokeStyle(lineWidth: 1.1, lineCap: .round, lineJoin: .round))
+                            .frame(width: 16, height: 13)
+                    } else {
+                        Image(systemName: "folder").font(.system(size: 14))
                     }
                 }
-                .font(.system(size: 14))
-                .frame(width: 17, height: 28)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(expanded ? "折叠会话" : "展开会话")
-            .help(expanded ? "折叠会话" : "展开会话")
-            Button {
-                model.selectWorkspace(ws)
-            } label: {
-                HStack(spacing: 6) {
-                    Text(URL(fileURLWithPath: ws).lastPathComponent)
-                        .fontWeight(active ? .semibold : .regular)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    if busy { ProgressView().controlSize(.small) }
-                    if crons > 0 {
-                        HStack(spacing: 2) {
-                            Image(systemName: "clock")
-                            Text("\(crons)")
-                        }
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                .frame(width: 17)
+                .accessibilityHidden(true)
+                Text(URL(fileURLWithPath: ws).lastPathComponent)
+                    .fontWeight(active ? .semibold : .regular)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if busy { ProgressView().controlSize(.small) }
+                if crons > 0 {
+                    HStack(spacing: 2) {
+                        Image(systemName: "clock")
+                        Text("\(crons)")
                     }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-        }
-        .padding(.horizontal, 8)
-        .frame(minHeight: 30)
-        .background {
-            if active {
-                RoundedRectangle(cornerRadius: 9).fill(.primary.opacity(0.08))
+            .padding(.horizontal, 8)
+            .frame(minHeight: 30)
+            .background {
+                if active {
+                    RoundedRectangle(cornerRadius: 9).fill(.primary.opacity(0.08))
+                }
             }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityValue(expanded ? "已展开" : "已折叠")
         .listRowInsets(EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 0))
         .help((ws as NSString).abbreviatingWithTildeInPath)
         .contextMenu {

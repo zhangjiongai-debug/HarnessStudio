@@ -197,14 +197,15 @@ struct WindowHostApp: App {
     init() {
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("harnessstudio-host-\(UUID().uuidString.prefix(6))")
         let support = root.appendingPathComponent("support")
+        let workspacesRoot = root.appendingPathComponent("workspaces")
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         var cfg = AppConfig()
         cfg.profiles = [ProviderProfile.presets[0]]
         cfg.selectedProfileID = cfg.profiles[0].id
-        cfg.workspacePath = root.appendingPathComponent("workspace").path
+        cfg.workspacePath = workspacesRoot.appendingPathComponent("default").path
         cfg.settings.autoExtractMemory = false
         try? JSONEncoder().encode(cfg).write(to: support.appendingPathComponent("config.json"))
-        _model = StateObject(wrappedValue: AppModel(supportDir: support))
+        _model = StateObject(wrappedValue: AppModel(supportDir: support, workspacesRoot: workspacesRoot))
     }
 
     var body: some Scene {

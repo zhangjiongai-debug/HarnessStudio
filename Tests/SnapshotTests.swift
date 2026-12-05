@@ -48,16 +48,19 @@ struct SnapshotTests {
 
         let root = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("harnessstudio-snap-\(UUID().uuidString.prefix(6))")
         let support = root.appendingPathComponent("support")
+        let legacyWS = root.appendingPathComponent("workspace")
+        let workspacesRoot = root.appendingPathComponent("workspaces")
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: legacyWS, withIntermediateDirectories: true)
         var cfg = AppConfig()
         cfg.profiles = [ProviderProfile.presets[0], ProviderProfile.presets[6]]
         cfg.selectedProfileID = cfg.profiles[0].id
-        cfg.workspacePath = root.appendingPathComponent("workspace").path
+        cfg.workspacePath = legacyWS.path
         cfg.settings.permissionMode = .autoApprove
         cfg.settings.autoExtractMemory = false
         try? JSONEncoder().encode(cfg).write(to: support.appendingPathComponent("config.json"))
 
-        let model = AppModel(supportDir: support)
+        let model = AppModel(supportDir: support, workspacesRoot: workspacesRoot)
         let ws = model.harness.workspace
         try? FileManager.default.createDirectory(at: ws.appendingPathComponent("skills/pdf"), withIntermediateDirectories: true)
         try? "---\nname: pdf\ndescription: 处理 PDF：提取文字、合并\n---\n# PDF".write(to: ws.appendingPathComponent("skills/pdf/SKILL.md"), atomically: true, encoding: .utf8)
@@ -106,9 +109,10 @@ struct SnapshotTests {
         let skillSession = SkillEditorSession(isNew: false, directoryName: "pdf", fileURL: skillURL, initialText: skillText)
         snapshot(SkillEditorView(session: skillSession, onSaved: {}).frame(width: 680, height: 520), size: CGSize(width: 680, height: 520), path: "/tmp/harnessstudio-skill-editor.png")
 
-        // Multi-workspace + isolated cron schedule panel check.
-        let radarWS = root.appendingPathComponent("fin-radar")
-        model.addWorkspace(radarWS, select: true)
+        // Multi-workspace (named creation under workspaces/) + isolated cron schedule panel check.
+        _ = try? model.createWorkspace(named: "fin-radar", select: true)
+        _ = try? model.createWorkspace(named: "quant-lab", select: false)
+        snapshot(NewWorkspaceSheet().environmentObject(model), size: CGSize(width: 420, height: 200), path: "/tmp/harnessstudio-new-workspace.png")
         _ = try? model.harness.cron.schedule(cron: "*/5 * * * *", prompt: "抓取彭博与路透公开快讯，筛选重要异动发飞书", mode: .isolated)
         mock.handler = { _ in MockProvider.text("本轮新增 3 条快讯，1 条 P1 已推送飞书。") }
         if let job = model.harness.cron.jobs.first {
@@ -116,6 +120,10 @@ struct SnapshotTests {
         }
         model.inspectorTab = .schedule
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-schedule-multiws.png")
+        snapshot(SettingsView().environmentObject(model).frame(width: 760, height: 560), size: CGSize(width: 760, height: 560), path: "/tmp/harnessstudio-settings.png")
+        UserDefaults.standard.set(false, forKey: "sidebar.workspacesExpanded")
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-sidebar-collapsed.png")
+        UserDefaults.standard.removeObject(forKey: "sidebar.workspacesExpanded")
         // Switch back to the first workspace; radarWS harness stays alive.
         model.selectWorkspace(ws.path)
 

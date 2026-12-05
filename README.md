@@ -79,7 +79,7 @@ Sparkle 的 **EdDSA 私钥只存在仓库的 GitHub Actions 密钥 `SPARKLE_PRIV
 ## 数据位置
 
 - 配置与会话：`~/Library/Application Support/HarnessStudio/`（若只有旧的 `Harness Studio` 或 `Agent Studio` 目录，首次启动会复制过来；`Agent Studio` 原目录会保留）
-- 工作区（支持多工作区并发驻留，默认 `~/HarnessStudio/workspace`；每个会话绑定所属工作区，切换工作区不中断后台任务与定时任务）：`.tasks/ .memory/ .transcripts/ .task_outputs/ .mailboxes/ .worktrees/ .runtime/ skills/ workflows/ .scheduled_tasks.json`
+- 工作区（统一托管在 `~/HarnessStudio/workspaces/<名称>`，默认工作区为 `default`，旧版 `~/HarnessStudio/workspace` 首次启动自动迁移至 `default`；侧边栏自动列出全部工作区、支持一键切换与折叠、`+` 号输入名称即可新建；每个会话绑定所属工作区，切换工作区不中断后台任务与定时任务）：`.tasks/ .memory/ .transcripts/ .task_outputs/ .mailboxes/ .worktrees/ .runtime/ skills/ workflows/ .scheduled_tasks.json`
 
 ## 目录
 

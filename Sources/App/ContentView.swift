@@ -29,6 +29,13 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .harnessToggleSidebar)) { _ in
             toggleSidebar()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshWorkspaces()
+        }
+        .sheet(isPresented: $model.showNewWorkspaceSheet) {
+            NewWorkspaceSheet()
+                .environmentObject(model)
+        }
         .alert("提示", isPresented: Binding(get: { model.lastError != nil }, set: { if !$0 { model.lastError = nil } })) {
             Button("好") { model.lastError = nil }
         } message: { Text(model.lastError ?? "") }
@@ -148,58 +155,58 @@ private struct SidebarToggleInstaller: NSViewRepresentable {
 
 struct SidebarView: View {
     @EnvironmentObject var model: AppModel
+    @AppStorage("sidebar.workspacesExpanded") private var workspacesExpanded = true
     @State private var renaming: UUID?
     @State private var renameText = ""
+    @State private var trashingWorkspace: String?
 
     var body: some View {
         let _ = model.stateVersion
         List(selection: $model.selectedSessionID) {
             Section {
-                ForEach(model.config.workspaces, id: \.self) { ws in
-                    let active = ws == model.config.workspacePath
-                    let busy = model.isWorkspaceRunning(ws)
-                    let crons = model.workspaceCronCount(ws)
+                if workspacesExpanded {
+                    ForEach(model.config.workspaces, id: \.self) { ws in
+                        workspaceRow(ws)
+                    }
+                }
+            } header: {
+                HStack(spacing: 5) {
                     Button {
-                        model.selectWorkspace(ws)
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            workspacesExpanded.toggle()
+                        }
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: active ? "folder.fill" : "folder")
-                                .foregroundStyle(active ? Color.accentColor : Color.secondary)
-                            Text(URL(fileURLWithPath: ws).lastPathComponent)
-                                .fontWeight(active ? .semibold : .regular)
-                                .lineLimit(1)
-                            Spacer()
-                            if busy {
-                                ProgressView().controlSize(.small)
+                        HStack(spacing: 4) {
+                            Image(systemName: workspacesExpanded ? "chevron.down" : "chevron.right")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 10)
+                            Text("工作区")
+                            if !workspacesExpanded {
+                                Text("· \(URL(fileURLWithPath: model.config.workspacePath).lastPathComponent)")
+                                    .foregroundStyle(.primary)
+                                    .fontWeight(.medium)
+                                    .lineLimit(1)
                             }
-                            if crons > 0 {
-                                HStack(spacing: 2) {
-                                    Image(systemName: "clock")
-                                    Text("\(crons)")
-                                }
+                            Text("\(model.config.workspaces.count)")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                            }
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 0.5)
+                                .background(Capsule().fill(Color.secondary.opacity(0.14)))
                         }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help(ws)
-                    .contextMenu {
-                        Button("在此工作区新建会话") { model.newSession(in: ws, select: true) }
-                        Button("在 Finder 中打开") { model.revealWorkspace(ws) }
-                        Divider()
-                        Button("移除工作区", role: .destructive) { model.removeWorkspace(ws) }
-                            .disabled(model.config.workspaces.count <= 1)
+                    .help(workspacesExpanded ? "折叠工作区列表" : "展开工作区列表（共 \(model.config.workspaces.count) 个）")
+                    Spacer(minLength: 4)
+                    Button {
+                        model.showNewWorkspaceSheet = true
+                    } label: {
+                        Image(systemName: "plus")
                     }
-                }
-            } header: {
-                HStack {
-                    Text("工作区")
-                    Spacer()
-                    Button { model.pickAndAddWorkspace() } label: { Image(systemName: "plus") }
-                        .buttonStyle(.borderless)
-                        .help("添加工作区")
+                    .buttonStyle(.borderless)
+                    .help("新建工作区（⇧⌘N）")
                 }
             }
 
@@ -276,6 +283,137 @@ struct SidebarView: View {
                     }.keyboardShortcut(.defaultAction)
                 }
             }.padding(20)
+        }
+        .alert("将工作区移到废纸篓？", isPresented: Binding(get: { trashingWorkspace != nil }, set: { if !$0 { trashingWorkspace = nil } })) {
+            Button("取消", role: .cancel) { trashingWorkspace = nil }
+            Button("移到废纸篓", role: .destructive) {
+                if let ws = trashingWorkspace {
+                    trashingWorkspace = nil
+                    model.removeWorkspace(ws)
+                }
+            }
+        } message: {
+            let name = trashingWorkspace.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+            Text("工作区「\(name)」目录将被移入废纸篓（可随时从废纸篓找回），历史会话记录仍会保留。")
+        }
+    }
+
+    @ViewBuilder
+    private func workspaceRow(_ ws: String) -> some View {
+        let active = ws == model.config.workspacePath
+        let busy = model.isWorkspaceRunning(ws)
+        let crons = model.workspaceCronCount(ws)
+        let isDefault = model.isDefaultWorkspace(ws)
+        Button {
+            model.selectWorkspace(ws)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: active ? "folder.fill" : "folder")
+                    .foregroundStyle(active ? Color.accentColor : Color.secondary)
+                Text(URL(fileURLWithPath: ws).lastPathComponent)
+                    .fontWeight(active ? .semibold : .regular)
+                    .lineLimit(1)
+                Spacer()
+                if busy {
+                    ProgressView().controlSize(.small)
+                }
+                if crons > 0 {
+                    HStack(spacing: 2) {
+                        Image(systemName: "clock")
+                        Text("\(crons)")
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help((ws as NSString).abbreviatingWithTildeInPath)
+        .contextMenu {
+            Button("在此工作区新建会话") { model.newSession(in: ws, select: true) }
+            Button("在 Finder 中显示") { model.revealWorkspace(ws) }
+            if !isDefault {
+                Divider()
+                Button("移到废纸篓…", role: .destructive) { trashingWorkspace = ws }
+                    .disabled(busy)
+            }
+        }
+    }
+}
+
+struct NewWorkspaceSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @State private var submitError: String?
+    @FocusState private var nameFocused: Bool
+
+    private var trimmed: String {
+        name.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var liveValidationError: String? {
+        guard !trimmed.isEmpty else { return nil }
+        do {
+            _ = try WorkspaceRegistry.validateNewName(trimmed, in: model.workspacesRoot)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
+
+    private var previewPath: String {
+        let folder = trimmed.isEmpty ? "<名称>" : trimmed
+        let raw = model.workspacesRoot.appendingPathComponent(folder, isDirectory: true).path
+        return (raw as NSString).abbreviatingWithTildeInPath
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("新建工作区").font(.headline)
+            VStack(alignment: .leading, spacing: 6) {
+                TextField("输入工作区名称，例如 fin-radar", text: $name)
+                    .textFieldStyle(.roundedBorder)
+                    .focused($nameFocused)
+                    .onChange(of: name) { _, _ in submitError = nil }
+                    .onSubmit { create() }
+                HStack(spacing: 4) {
+                    Image(systemName: "folder")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(previewPath)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                if let err = submitError ?? liveValidationError {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("创建") { create() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(trimmed.isEmpty || liveValidationError != nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+        .onAppear { nameFocused = true }
+    }
+
+    private func create() {
+        do {
+            _ = try model.createWorkspace(named: name, select: true)
+            dismiss()
+        } catch {
+            submitError = error.localizedDescription
         }
     }
 }

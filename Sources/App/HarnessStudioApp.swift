@@ -156,8 +156,8 @@ struct HarnessStudioApp: App {
                 Button("复制当前会话") { if let id = model.selectedSessionID { model.duplicateSession(id) } }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
                 Divider()
-                Button("添加工作区…") { model.pickAndAddWorkspace() }
-                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                Button("新建工作区…") { model.showNewWorkspaceSheet = true }
+                    .keyboardShortcut("n", modifiers: [.command, .shift])
             }
             CommandMenu("智能体") {
                 Button("停止当前会话") { model.selectedSession?.stop() }.keyboardShortcut(".", modifiers: .command)

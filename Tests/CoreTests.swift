@@ -312,10 +312,26 @@ struct CoreTests {
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
 
-        check(AppPaths.defaultWorkspace(home: home).path.hasSuffix("HarnessStudio/workspace"), "Paths: default workspace is ~/HarnessStudio/workspace")
+        check(AppPaths.workspacesRoot(home: home).path.hasSuffix("HarnessStudio/workspaces"), "Paths: workspaces root is ~/HarnessStudio/workspaces")
+        check(AppPaths.defaultWorkspace(home: home).path.hasSuffix("HarnessStudio/workspaces/default"), "Paths: default workspace is ~/HarnessStudio/workspaces/default")
         let leftover = home.appendingPathComponent("AgentStudio/workspace")
         try? FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
-        check(AppPaths.defaultWorkspace(home: home).path.hasSuffix("HarnessStudio/workspace"), "Paths: default no longer follows a leftover ~/AgentStudio/workspace")
+        check(AppPaths.defaultWorkspace(home: home).path.hasSuffix("HarnessStudio/workspaces/default"), "Paths: default no longer follows a leftover ~/AgentStudio/workspace")
+
+        // Legacy ~/HarnessStudio/workspace auto-migrates to ~/HarnessStudio/workspaces/default
+        let wsRoot = AppPaths.workspacesRoot(home: home)
+        let oldSingle = home.appendingPathComponent("HarnessStudio/workspace")
+        try? FileManager.default.createDirectory(at: oldSingle, withIntermediateDirectories: true)
+        try? "migrated-note".write(to: oldSingle.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
+        check(AppPaths.migrateLegacyWorkspaceIfNeeded(workspacesRoot: wsRoot), "Paths: migrates legacy workspace/ into workspaces/default")
+        check(!FileManager.default.fileExists(atPath: oldSingle.path), "Paths: old workspace/ moved away after migration")
+        check((try? String(contentsOf: AppPaths.defaultWorkspace(home: home).appendingPathComponent("note.txt"), encoding: .utf8)) == "migrated-note", "Paths: migrated files intact under workspaces/default")
+        try? FileManager.default.createDirectory(at: oldSingle, withIntermediateDirectories: true)
+        check(AppPaths.migrateLegacyWorkspaceIfNeeded(workspacesRoot: wsRoot) == false, "Paths: migration is a no-op once workspaces/default exists")
+        let expectedDefault = AppPaths.defaultWorkspace(home: home).standardizedFileURL.path
+        check(AppPaths.remapLegacyWorkspace(oldSingle.path, workspacesRoot: wsRoot) == expectedDefault, "Paths: remaps exact legacy workspace path to default")
+        check(AppPaths.remapLegacyWorkspace(oldSingle.appendingPathComponent("skills/pdf").path, workspacesRoot: wsRoot) == expectedDefault + "/skills/pdf", "Paths: remaps subpaths inside legacy workspace")
+        check(AppPaths.remapLegacyWorkspace("/tmp/unrelated-ws", workspacesRoot: wsRoot) == "/tmp/unrelated-ws", "Paths: leaves unrelated paths untouched")
 
         let legacy = support.appendingPathComponent("Agent Studio")
         let dest = support.appendingPathComponent("HarnessStudio")
@@ -1223,6 +1239,21 @@ struct CoreTests {
         let sched = CronScheduler(durableURL: URL(fileURLWithPath: b).appendingPathComponent(".scheduled_tasks.json"))
         _ = try? sched.schedule(cron: "*/5 * * * *", prompt: "check feeds")
         check(WorkspaceRegistry.hasDurableCrons(at: b), "Workspace: detects durable cron jobs for startup auto-boot")
+
+        let managed = root.appendingPathComponent("managed-workspaces")
+        let initial = WorkspaceRegistry.discover(in: managed, ensureDefault: true)
+        check(initial.map { URL(fileURLWithPath: $0).lastPathComponent } == ["default"], "Workspace: discover creates and returns default first")
+        try? "ignore".write(to: managed.appendingPathComponent("plain.txt"), atomically: true, encoding: .utf8)
+        try? FileManager.default.createDirectory(at: managed.appendingPathComponent(".hidden"), withIntermediateDirectories: true)
+        _ = try? WorkspaceRegistry.create(named: "  zeta  ", in: managed)
+        _ = try? WorkspaceRegistry.create(named: "alpha-1", in: managed)
+        let discovered = WorkspaceRegistry.discover(in: managed, ensureDefault: true).map { URL(fileURLWithPath: $0).lastPathComponent }
+        check(discovered == ["default", "alpha-1", "zeta"], "Workspace: discover sorts default first then natural order, ignoring files and hidden dirs")
+        check((try? WorkspaceRegistry.validateNewName("   ", in: managed)) == nil, "Workspace: rejects blank name")
+        check((try? WorkspaceRegistry.validateNewName(String(repeating: "x", count: 65), in: managed)) == nil, "Workspace: rejects >64 char name")
+        check((try? WorkspaceRegistry.validateNewName("a/b", in: managed)) == nil, "Workspace: rejects slash in name")
+        check((try? WorkspaceRegistry.validateNewName(".secret", in: managed)) == nil, "Workspace: rejects hidden leading-dot name")
+        check((try? WorkspaceRegistry.validateNewName("Default", in: managed)) == nil, "Workspace: rejects case-insensitive duplicate name")
     }
 
     static func testCronIsolatedAndSessionModes() async {

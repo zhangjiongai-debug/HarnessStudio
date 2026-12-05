@@ -7,18 +7,7 @@ struct AppConfig: Codable {
     var selectedProfileID: UUID?
     var evaluatorProfileID: UUID?
     var settings = HarnessSettings()
-    var workspacePath: String = WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path) {
-        didSet {
-            let norm = WorkspaceRegistry.normalize(workspacePath)
-            if workspacePath != norm { workspacePath = norm; return }
-            let defaultNorm = WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path)
-            if workspaces == [defaultNorm] && norm != defaultNorm {
-                workspaces = [norm]
-            } else if !workspaces.contains(norm) {
-                workspaces.append(norm)
-            }
-        }
-    }
+    var workspacePath: String = WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path)
     var workspaces: [String] = [WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path)]
     var mcpServers: [MCPServerConfig] = []
 
@@ -109,7 +98,9 @@ enum InspectorTab: String, CaseIterable, Identifiable {
 @MainActor
 final class AppModel: ObservableObject {
     nonisolated static var defaultSupportDir: URL { AppPaths.defaultSupportDir }
+    nonisolated static var defaultWorkspacesRoot: URL { AppPaths.workspacesRoot }
     let supportDir: URL
+    let workspacesRoot: URL
 
     @Published var config: AppConfig
     @Published var sessions: [SessionController] = []
@@ -132,8 +123,14 @@ final class AppModel: ObservableObject {
     @Published var showInspector = true
     @Published var stateVersion = 0
     @Published var lastError: String?
+    @Published var showNewWorkspaceSheet = false
     private(set) var harnesses: [String: Harness] = [:]
     private var isSwitchingWorkspace = false
+    private var hasLoadedSessions = false
+
+    var defaultWorkspacePath: String {
+        WorkspaceRegistry.normalize(workspacesRoot.appendingPathComponent(AppPaths.defaultWorkspaceName, isDirectory: true).path)
+    }
 
     var harness: Harness { harness(for: config.workspacePath) }
     var activity: [ActivityEntry] { harness.activity }
@@ -146,11 +143,13 @@ final class AppModel: ObservableObject {
     var pendingPlanCount: Int { harness.team.pendingPlans.count }
     var globalSkillsDir: URL { supportDir.appendingPathComponent("skills", isDirectory: true) }
 
-    init(supportDir: URL = AppModel.defaultSupportDir) {
+    init(supportDir: URL = AppModel.defaultSupportDir, workspacesRoot: URL = AppModel.defaultWorkspacesRoot) {
         if supportDir.standardizedFileURL.path == AppPaths.defaultSupportDir.standardizedFileURL.path {
             _ = AppPaths.migrateLegacySupportIfNeeded()
         }
         self.supportDir = supportDir
+        self.workspacesRoot = workspacesRoot.standardizedFileURL
+        _ = AppPaths.migrateLegacyWorkspaceIfNeeded(workspacesRoot: self.workspacesRoot)
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
         if let data = try? Data(contentsOf: supportDir.appendingPathComponent("config.json")),
            let cfg = try? JSONDecoder().decode(AppConfig.self, from: data) {
@@ -159,10 +158,11 @@ final class AppModel: ObservableObject {
             config = AppConfig()
             config.profiles = [ProviderProfile.presets[0], ProviderProfile.presets[6]]
             config.selectedProfileID = config.profiles.first?.id
+            config.workspacePath = WorkspaceRegistry.normalize(self.workspacesRoot.appendingPathComponent(AppPaths.defaultWorkspaceName, isDirectory: true).path)
         }
-        let clean = WorkspaceRegistry.sanitize(workspaces: config.workspaces, active: config.workspacePath)
-        config.workspaces = clean.workspaces
-        config.workspacePath = clean.active
+        config.workspacePath = WorkspaceRegistry.normalize(AppPaths.remapLegacyWorkspace(config.workspacePath, workspacesRoot: self.workspacesRoot))
+        config.workspaces = config.workspaces.map { WorkspaceRegistry.normalize(AppPaths.remapLegacyWorkspace($0, workspacesRoot: self.workspacesRoot)) }
+        refreshWorkspaces(save: true)
         try? FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: globalSkillsDir, withIntermediateDirectories: true)
         _ = harness(for: config.workspacePath)
@@ -256,19 +256,69 @@ final class AppModel: ObservableObject {
         return h
     }
 
-    func addWorkspace(_ url: URL, select: Bool = true) {
-        let norm = WorkspaceRegistry.normalize(url.path)
-        if !config.workspaces.contains(norm) {
-            config.workspaces.append(norm)
+    func isDefaultWorkspace(_ path: String) -> Bool {
+        WorkspaceRegistry.normalize(path) == defaultWorkspacePath
+    }
+
+    func isManagedWorkspace(_ path: String) -> Bool {
+        let norm = WorkspaceRegistry.normalize(path)
+        return PathTools.isInside(URL(fileURLWithPath: norm), root: workspacesRoot)
+            && norm != WorkspaceRegistry.normalize(workspacesRoot.path)
+    }
+
+    /// Syncs `config.workspaces` with subdirectories inside `workspacesRoot` (`default` first, then alphabetical).
+    func refreshWorkspaces(save: Bool = true) {
+        let discovered = WorkspaceRegistry.discover(in: workspacesRoot, ensureDefault: true)
+        let activeNorm = WorkspaceRegistry.normalize(AppPaths.remapLegacyWorkspace(config.workspacePath, workspacesRoot: workspacesRoot))
+        let nextActive = discovered.contains(activeNorm) ? activeNorm : defaultWorkspacePath
+        let discoveredSet = Set(discovered)
+
+        if hasLoadedSessions {
+            for stale in Array(harnesses.keys) where !discoveredSet.contains(stale) && !isWorkspaceRunning(stale) {
+                for s in sessions(in: stale) { s.save() }
+                sessions.removeAll { $0.workspacePath == stale }
+                denyApprovals(inWorkspace: stale)
+                harnesses[stale]?.shutdown()
+                harnesses.removeValue(forKey: stale)
+            }
         }
+
+        let listChanged = config.workspaces != discovered
+        let activeChanged = config.workspacePath != nextActive
+        config.workspaces = discovered
+
+        if hasLoadedSessions {
+            for ws in discovered {
+                restoreArchivedSessionsIfNeeded(for: ws)
+                if ws != nextActive && harnesses[ws] == nil && WorkspaceRegistry.hasDurableCrons(at: ws) {
+                    _ = harness(for: ws)
+                }
+            }
+            if activeChanged {
+                selectWorkspace(nextActive)
+                return
+            }
+        } else {
+            config.workspacePath = nextActive
+        }
+
+        if (listChanged || activeChanged) && save { saveConfig() }
+        if listChanged || activeChanged { bump() }
+    }
+
+    @discardableResult
+    func createWorkspace(named rawName: String, select: Bool = true) throws -> URL {
+        let url = try WorkspaceRegistry.create(named: rawName, in: workspacesRoot)
+        let norm = WorkspaceRegistry.normalize(url.path)
+        refreshWorkspaces(save: !select)
         _ = harness(for: norm)
-        restoreArchivedSessionsIfNeeded(for: norm)
         if select {
             selectWorkspace(norm)
         } else {
             saveConfig()
             bump()
         }
+        return url
     }
 
     func selectWorkspace(_ path: String) {
@@ -288,34 +338,36 @@ final class AppModel: ObservableObject {
         bump()
     }
 
-    /// Kept as an alias so existing callers switch or register a workspace without shutting down other workspaces.
-    func setWorkspace(_ url: URL) {
-        addWorkspace(url, select: true)
-    }
-
     func removeWorkspace(_ path: String) {
         let norm = WorkspaceRegistry.normalize(path)
-        guard config.workspaces.count > 1 else {
-            lastError = "至少需要保留一个工作区"
+        guard !isDefaultWorkspace(norm) else {
+            lastError = "默认工作区（default）不可移除"
             return
         }
         guard !isWorkspaceRunning(norm) else {
             lastError = "该工作区有会话或任务正在运行，请先停止"
             return
         }
-        guard let updated = WorkspaceRegistry.removing(norm, from: config.workspaces, active: config.workspacePath) else { return }
+        let url = URL(fileURLWithPath: norm)
+        if FileManager.default.fileExists(atPath: norm), isManagedWorkspace(norm) {
+            do {
+                try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            } catch {
+                lastError = "无法将工作区移到废纸篓：\(error.localizedDescription)"
+                return
+            }
+        }
         for s in sessions(in: norm) { s.save() }
         sessions.removeAll { $0.workspacePath == norm }
         denyApprovals(inWorkspace: norm)
         harnesses[norm]?.shutdown()
         harnesses.removeValue(forKey: norm)
-        config.workspaces = updated.workspaces
-        config.workspacePath = updated.active
-        saveConfig()
-        _ = harness(for: config.workspacePath)
-        if currentWorkspaceSessions.isEmpty {
+        refreshWorkspaces(save: true)
+        if !config.workspaces.contains(config.workspacePath) {
+            selectWorkspace(defaultWorkspacePath)
+        } else if currentWorkspaceSessions.isEmpty {
             newSession(in: config.workspacePath, select: true)
-        } else if selectedSession == nil {
+        } else if selectedSession == nil || selectedSession?.workspacePath != config.workspacePath {
             selectedSessionID = currentWorkspaceSessions.first?.id
         }
         bump()
@@ -404,8 +456,9 @@ final class AppModel: ObservableObject {
         var loaded: [SessionController] = []
         for f in files where f.pathExtension == "json" {
             guard var r = try? d.decode(SessionRecord.self, from: Data(contentsOf: f)) else { continue }
-            let migrated = r.workspacePath == nil
-            let ws = WorkspaceRegistry.normalize(r.workspacePath ?? config.workspacePath)
+            let remapped = r.workspacePath.map { AppPaths.remapLegacyWorkspace($0, workspacesRoot: workspacesRoot) }
+            let ws = WorkspaceRegistry.normalize(remapped ?? config.workspacePath)
+            let migrated = (r.workspacePath != ws)
             r.workspacePath = ws
             guard registered.contains(ws) else { continue }
             let controller = SessionController(record: r, app: self)
@@ -413,6 +466,7 @@ final class AppModel: ObservableObject {
             loaded.append(controller)
         }
         sessions = loaded.sorted { $0.record.updatedAt > $1.record.updatedAt }
+        hasLoadedSessions = true
     }
 
     private func restoreArchivedSessionsIfNeeded(for workspacePath: String) {
@@ -424,10 +478,14 @@ final class AppModel: ObservableObject {
         for f in files where f.pathExtension == "json" {
             guard var r = try? d.decode(SessionRecord.self, from: Data(contentsOf: f)),
                   !existingIDs.contains(r.id),
-                  let rawWS = r.workspacePath,
-                  WorkspaceRegistry.normalize(rawWS) == norm else { continue }
+                  let rawWS = r.workspacePath else { continue }
+            let remapped = WorkspaceRegistry.normalize(AppPaths.remapLegacyWorkspace(rawWS, workspacesRoot: workspacesRoot))
+            guard remapped == norm else { continue }
+            let migrated = (r.workspacePath != norm)
             r.workspacePath = norm
-            restored.append(SessionController(record: r, app: self))
+            let controller = SessionController(record: r, app: self)
+            if migrated { controller.save() }
+            restored.append(controller)
         }
         if !restored.isEmpty {
             sessions = (sessions + restored).sorted { $0.record.updatedAt > $1.record.updatedAt }
@@ -526,15 +584,9 @@ final class AppModel: ObservableObject {
         NSWorkspace.shared.open(URL(fileURLWithPath: path ?? config.workspacePath))
     }
 
-    func pickAndAddWorkspace() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.directoryURL = URL(fileURLWithPath: config.workspacePath)
-        if panel.runModal() == .OK, let url = panel.url {
-            addWorkspace(url, select: true)
-        }
+    func revealWorkspacesRoot() {
+        try? FileManager.default.createDirectory(at: workspacesRoot, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(workspacesRoot)
     }
 }
 

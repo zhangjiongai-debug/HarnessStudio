@@ -245,6 +245,8 @@ struct ProfileEditor: View {
 
 struct GeneralSettingsView: View {
     @EnvironmentObject var model: AppModel
+    @State private var showNewWorkspaceSheet = false
+    @State private var trashingWorkspace: String?
 
     private func binding<T>(_ kp: WritableKeyPath<HarnessSettings, T>) -> Binding<T> {
         Binding(get: { model.config.settings[keyPath: kp] }, set: { var s = model.config.settings; s[keyPath: kp] = $0; model.updateSettings(s) })
@@ -253,12 +255,30 @@ struct GeneralSettingsView: View {
     var body: some View {
         Form {
             Section("工作区") {
+                HStack(spacing: 8) {
+                    Text("根目录").foregroundStyle(.secondary)
+                    Text((model.workspacesRoot.path as NSString).abbreviatingWithTildeInPath)
+                        .font(.callout.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button("在 Finder 中打开") { model.revealWorkspacesRoot() }
+                }
                 ForEach(model.config.workspaces, id: \.self) { ws in
                     let active = ws == model.config.workspacePath
+                    let isDefault = model.isDefaultWorkspace(ws)
+                    let busy = model.isWorkspaceRunning(ws)
                     HStack(spacing: 8) {
                         Image(systemName: active ? "folder.fill" : "folder")
                             .foregroundStyle(active ? Color.accentColor : Color.secondary)
-                        Text(ws).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                        Text(URL(fileURLWithPath: ws).lastPathComponent)
+                            .fontWeight(active ? .semibold : .regular)
+                            .lineLimit(1)
+                        if isDefault {
+                            Text("默认").font(.caption2).foregroundStyle(.secondary)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                        }
                         Spacer()
                         if active {
                             Text("当前").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
@@ -267,16 +287,18 @@ struct GeneralSettingsView: View {
                             Button("切换") { model.selectWorkspace(ws) }
                         }
                         Button("打开") { model.revealWorkspace(ws) }
-                        if model.config.workspaces.count > 1 {
-                            Button("移除", role: .destructive) { model.removeWorkspace(ws) }
+                        if !isDefault {
+                            Button("移到废纸篓…", role: .destructive) { trashingWorkspace = ws }
+                                .disabled(busy)
                         }
                     }
                 }
                 HStack {
-                    Button("添加工作区…") { model.pickAndAddWorkspace() }
+                    Button("新建工作区…") { showNewWorkspaceSheet = true }
+                    Button("刷新列表") { model.refreshWorkspaces() }
                     Spacer()
                 }
-                Text("每个会话绑定所属工作区；切换工作区不会停止其他工作区的会话、后台任务或定时任务（.tasks/、.memory/、skills/、.scheduled_tasks.json 按工作区独立存放）。")
+                Text("所有工作区统一托管在 ~/HarnessStudio/workspaces/<名称> 下（默认工作区为 default，旧版 ~/HarnessStudio/workspace 首次启动时自动迁移到 default）。切换工作区不会停止其他工作区的会话、后台任务或定时任务。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("权限") {
@@ -305,6 +327,22 @@ struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .sheet(isPresented: $showNewWorkspaceSheet) {
+            NewWorkspaceSheet()
+                .environmentObject(model)
+        }
+        .alert("将工作区移到废纸篓？", isPresented: Binding(get: { trashingWorkspace != nil }, set: { if !$0 { trashingWorkspace = nil } })) {
+            Button("取消", role: .cancel) { trashingWorkspace = nil }
+            Button("移到废纸篓", role: .destructive) {
+                if let ws = trashingWorkspace {
+                    trashingWorkspace = nil
+                    model.removeWorkspace(ws)
+                }
+            }
+        } message: {
+            let name = trashingWorkspace.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+            Text("工作区「\(name)」目录将被移入废纸篓（可随时从废纸篓找回），历史会话记录仍会保留。")
+        }
     }
 }
 

@@ -253,7 +253,7 @@ final class AppModel: ObservableObject {
 
         if hasLoadedSessions {
             for stale in Array(harnesses.keys) where !discoveredSet.contains(stale) && !isWorkspaceRunning(stale) {
-                for s in sessions(in: stale) { s.save() }
+                for s in sessions(in: stale) { s.persist() }
                 sessions.removeAll { $0.workspacePath == stale }
                 denyApprovals(inWorkspace: stale)
                 harnesses[stale]?.shutdown()
@@ -335,7 +335,7 @@ final class AppModel: ObservableObject {
                 return
             }
         }
-        for s in sessions(in: norm) { s.save() }
+        for s in sessions(in: norm) { s.persist() }
         sessions.removeAll { $0.workspacePath == norm }
         denyApprovals(inWorkspace: norm)
         harnesses[norm]?.shutdown()
@@ -458,7 +458,7 @@ final class AppModel: ObservableObject {
             r.workspacePath = ws
             guard registered.contains(ws) else { continue }
             let controller = SessionController(record: r, app: self)
-            if migrated { controller.save() }
+            if migrated { controller.persist() }
             loaded.append(controller)
         }
         sessions = loaded.sorted { $0.record.updatedAt > $1.record.updatedAt }
@@ -480,7 +480,7 @@ final class AppModel: ObservableObject {
             let migrated = (r.workspacePath != norm)
             r.workspacePath = norm
             let controller = SessionController(record: r, app: self)
-            if migrated { controller.save() }
+            if migrated { controller.persist() }
             restored.append(controller)
         }
         if !restored.isEmpty {
@@ -721,11 +721,24 @@ final class SessionController: ObservableObject, Identifiable {
         }
     }
 
-    func save() {
+    /// 记录一次「用户可见的活动」时间，用于左栏按最近活动排序。
+    /// 只应在用户发起对话/继续运行时调用；纯持久化（退出、移除工作区等批量 save）不得改写它，
+    /// 否则会把所有会话的顺序打乱。
+    func markActivity() {
         record.updatedAt = Date()
+        app.bump()
+    }
+
+    /// 持久化会话内容，但不改写活动时间戳（批量 save 时不破坏左栏顺序）。
+    func persist() {
         record.messages = runner.messages
         let e = JSONEncoder()
         try? e.encode(record).write(to: app.sessionsDir.appendingPathComponent("\(record.id.uuidString).json"), options: .atomic)
+    }
+
+    func save() {
+        record.updatedAt = Date()
+        persist()
     }
 
     /// Returns false when nothing was accepted, so the composer keeps its draft.
@@ -752,6 +765,8 @@ final class SessionController: ObservableObject, Identifiable {
 
     private func start(_ input: UserInput?) {
         app.applyProvider()
+        // 一次新的运行开始即视为最近活动：左栏把该会话排到最上面。
+        markActivity()
         runner.config.maxTurns = app.config.settings.maxTurns
         record.progress = RunProgress(limit: runner.config.maxTurns)
         if input != nil { runner.todo.set([]) }

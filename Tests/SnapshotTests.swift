@@ -152,6 +152,28 @@ struct SnapshotTests {
         _ = model.harness.team.requestShutdown("alice")
         for _ in 0..<60 { if model.harness.team.teammates["alice"]?.info.status == "stopped" { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
         print("messages: \(session.record.messages.count), todos: \(session.record.todos.count), tasks: \(model.harness.tasks.list().count), workspaces: \(model.config.workspaces.count)")
+
+        // Regression: newest-first order must survive activity bumps and bulk persistence.
+        // 放在所有快照之后，避免改写会话状态污染截图。
+        let orderBefore = model.sessions(in: radar).map(\.record.title)
+        print("CHECK newest-first: \(orderBefore.first == "会话 7" ? "PASS" : "FAIL") \(orderBefore)")
+        // 1) 发消息（一次新运行开始）应把该会话顶到最上面。
+        let oldest = model.sessions(in: radar).last!
+        mock.handler = { _ in MockProvider.text("ok") }
+        oldest.send("回归检查")
+        for _ in 0..<100 { if !oldest.isRunning { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
+        let afterSend = model.sessions(in: radar).map(\.record.title)
+        print("CHECK send bumps to top: \(afterSend.first == oldest.record.title ? "PASS" : "FAIL") \(afterSend)")
+        // 2) 批量持久化（退出/移除工作区时的行为）不得改写顺序。
+        for s in model.sessions { s.persist() }
+        let afterPersist = model.sessions(in: radar).map(\.record.title)
+        print("CHECK persist keeps order: \(afterPersist == afterSend ? "PASS" : "FAIL") \(afterPersist)")
+        // 3) 重命名不应把旧会话顶到最上面。
+        let renamed = model.sessions(in: radar)[1]
+        renamed.record.title = "改名会话"
+        renamed.persist()
+        let afterRename = model.sessions(in: radar).map(\.record.title)
+        print("CHECK rename keeps order: \(afterRename.first == oldest.record.title ? "PASS" : "FAIL") \(afterRename)")
         model.shutdownAll()
         try? FileManager.default.removeItem(at: root)
         exit(0)

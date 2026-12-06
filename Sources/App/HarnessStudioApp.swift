@@ -142,7 +142,7 @@ struct HarnessStudioApp: App {
                 .frame(minWidth: 1000, minHeight: 640)
                 .background(MainWindowOpenHook())
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    for s in model.sessions { s.save() }
+                    for s in model.sessions { s.persist() }
                     model.shutdownAll()
                 }
         }

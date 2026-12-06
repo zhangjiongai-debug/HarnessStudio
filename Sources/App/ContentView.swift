@@ -475,7 +475,7 @@ struct SidebarView: View {
                     Spacer()
                     Button("取消") { renaming = nil }
                     Button("保存") {
-                        if let s = model.sessions.first(where: { $0.id == item.id }) { s.record.title = renameText; s.save() }
+                        if let s = model.sessions.first(where: { $0.id == item.id }) { s.record.title = renameText; s.persist() }
                         renaming = nil
                     }.keyboardShortcut(.defaultAction)
                 }

@@ -17,6 +17,7 @@ struct RunnerConfig {
     var name: String = "lead"
     var role: RunnerRole = .main
     var maxTurns: Int = 80
+    var maxTokensContinuationCap: Int = 3
     var excludedTools: Set<String> = []
     var onlyTools: Set<String>? = nil
     var extraSystem: String = ""
@@ -126,6 +127,7 @@ final class AgentRunner {
         }
 
         var reactiveRetries = 0
+        var maxTokensContinuations = 0
         var turns = 0
         var finalText = ""
         while true {
@@ -155,7 +157,7 @@ final class AgentRunner {
             let tools = harness.toolSpecs(for: self)
             guard let provider = harness.provider else { throw ProviderError.notConfigured("请先在设置中添加并选择模型") }
             let request = ModelRequest(system: system, messages: messages, tools: tools,
-                                       maxTokens: harness.settings.maxTokens, temperature: nil)
+                                       maxTokens: nil, temperature: nil)
             emit(.streamReset)
             let response: ModelResponse
             var deltaHandler: DeltaHandler? = nil
@@ -180,6 +182,48 @@ final class AgentRunner {
             let calls = response.blocks.compactMap { b -> (String, String, JSONValue)? in
                 if case .toolUse(let i, let n, let inp) = b { return (i, n, inp) }; return nil
             }
+            if response.stopReason == .maxTokens {
+                if !calls.isEmpty {
+                    // Never execute tool calls whose JSON arguments were truncated at max_tokens.
+                    let errMsg = "Error: response hit max_tokens before tool call arguments finished; tool was not executed. Retry with concise reasoning and smaller inputs/chunks."
+                    var truncatedResults: [ContentBlock] = []
+                    for (id, name, input) in calls {
+                        emit(.toolStarted(id: id, name: name, input: input))
+                        emit(.toolFinished(id: id, name: name, output: errMsg, isError: true))
+                        truncatedResults.append(.toolResult(toolUseId: id, content: errMsg, isError: true))
+                    }
+                    if maxTokensContinuations < config.maxTokensContinuationCap {
+                        maxTokensContinuations += 1
+                        emit(.notice("单次输出达到上限，自动续跑（\(maxTokensContinuations)/\(config.maxTokensContinuationCap)）"))
+                        truncatedResults.append(.text("[Max tokens reached] Your tool call was cut off by the output token limit and was not executed. Keep reasoning brief and retry with smaller tool arguments (for example, split large file writes into smaller pieces)."))
+                        append(ChatMessage(role: .user, blocks: truncatedResults))
+                        continue
+                    } else {
+                        append(ChatMessage(role: .user, blocks: truncatedResults))
+                        emit(.notice("单次输出连续 \(config.maxTokensContinuationCap) 次达到 token 上限，已暂停；可在「设置 → 模型」中调高单次输出上限或改为自动后继续"))
+                        finalText = response.text
+                        break
+                    }
+                } else {
+                    if maxTokensContinuations < config.maxTokensContinuationCap {
+                        maxTokensContinuations += 1
+                        emit(.notice("单次输出达到上限，自动续跑（\(maxTokensContinuations)/\(config.maxTokensContinuationCap)）"))
+                        let prompt: String
+                        if response.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            prompt = "[Max tokens reached] Your previous response exhausted the output token limit during reasoning before emitting any text or tool call. Keep reasoning brief and immediately proceed with the next concrete tool call or concise reply, splitting large steps into smaller chunks if needed."
+                        } else {
+                            prompt = "[Max tokens reached] Your previous response was cut off by the output token limit. Continue directly from where you stopped without repeating already-written content, or split remaining work into smaller tool calls."
+                        }
+                        append(ChatMessage.user(prompt, synthetic: true))
+                        continue
+                    } else {
+                        emit(.notice("单次输出连续 \(config.maxTokensContinuationCap) 次达到 token 上限，已暂停；可在「设置 → 模型」中调高单次输出上限或改为自动后继续"))
+                        finalText = response.text
+                        break
+                    }
+                }
+            }
+            maxTokensContinuations = 0
             if calls.isEmpty {
                 finalText = response.text
                 // s04/s17: Stop hooks may force the loop to continue (e.g. goal evaluator).

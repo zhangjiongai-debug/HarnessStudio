@@ -7,7 +7,9 @@ enum OpenAICodec {
             "model": .string(profile.model),
             "messages": .array(encodeMessages(system: r.system, messages: r.messages)),
         ]
-        body[profile.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = .number(Double(r.maxTokens))
+        if let maxTokens = r.maxTokens ?? profile.maxTokens, maxTokens > 0 {
+            body[profile.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = .number(Double(maxTokens))
+        }
         if let t = r.temperature ?? profile.temperature { body["temperature"] = .number(t) }
         if !r.tools.isEmpty {
             body["tools"] = .array(r.tools.map { tool in
@@ -82,12 +84,11 @@ enum OpenAICodec {
     }
 
     static func mapFinish(_ s: String?, hasTools: Bool) -> StopReason {
-        if hasTools { return .toolUse }
         switch s {
-        case "tool_calls", "function_call": return .toolUse
         case "length": return .maxTokens
-        case "stop", nil: return .endTurn
-        default: return .endTurn
+        case "tool_calls", "function_call": return .toolUse
+        case "stop", nil: return hasTools ? .toolUse : .endTurn
+        default: return hasTools ? .toolUse : .endTurn
         }
     }
 

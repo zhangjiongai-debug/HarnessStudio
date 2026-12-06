@@ -6,7 +6,6 @@ struct HarnessSettings: Codable, Equatable {
     var autoExtractMemory = true
     var contextCharLimit = 100_000
     var maxTurns = 80
-    var maxTokens = 8192
     var goalBlockCap = 8
     var autoWake = true
     var shellHooksEnabled = true
@@ -22,7 +21,6 @@ struct HarnessSettings: Codable, Equatable {
         autoExtractMemory = try c.decodeIfPresent(Bool.self, forKey: .autoExtractMemory) ?? d.autoExtractMemory
         contextCharLimit = try c.decodeIfPresent(Int.self, forKey: .contextCharLimit) ?? d.contextCharLimit
         maxTurns = try c.decodeIfPresent(Int.self, forKey: .maxTurns) ?? d.maxTurns
-        maxTokens = try c.decodeIfPresent(Int.self, forKey: .maxTokens) ?? d.maxTokens
         goalBlockCap = try c.decodeIfPresent(Int.self, forKey: .goalBlockCap) ?? d.goalBlockCap
         autoWake = try c.decodeIfPresent(Bool.self, forKey: .autoWake) ?? d.autoWake
         shellHooksEnabled = try c.decodeIfPresent(Bool.self, forKey: .shellHooksEnabled) ?? d.shellHooksEnabled

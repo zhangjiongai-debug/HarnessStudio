@@ -19,7 +19,9 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     var kind: ProviderKind
     var baseURL: String
     var model: String
-    var maxTokens: Int = 8192
+    /// Per-profile output token cap. `nil` means auto: OpenAI-compatible omits `max_tokens` so the server uses
+    /// the model's native default; Anthropic (where `max_tokens` is required) picks a model-appropriate default.
+    var maxTokens: Int? = nil
     var temperature: Double? = nil
     var stream: Bool = true
     /// Newer OpenAI models want `max_completion_tokens` instead of `max_tokens`.
@@ -31,13 +33,30 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     var cachedModels: [CatalogModel]? = nil
     var cachedModelsAt: Date? = nil
 
+    /// Stored under `maxOutputTokens` so legacy profiles (which serialized an unused `maxTokens: 8192`)
+    /// seamlessly migrate to `nil` (auto / server default) on upgrade.
+    private enum CodingKeys: String, CodingKey {
+        case id, name, kind, baseURL, model
+        case maxTokens = "maxOutputTokens"
+        case temperature, stream, useMaxCompletionTokens, extraHeaders, supportsVision, cachedModels, cachedModelsAt
+    }
+
     /// Trims the model id (and base URL) so typoed spaces don't get sent to the API.
     func normalized() -> ProviderProfile {
         var p = self
         p.model = p.model.trimmingCharacters(in: .whitespacesAndNewlines)
         p.baseURL = p.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         p.name = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let m = p.maxTokens, m <= 0 { p.maxTokens = nil }
         return p
+    }
+
+    /// Fallback used only for Anthropic Messages API (which requires an integer `max_tokens` field) when `maxTokens == nil`.
+    static func defaultAnthropicMaxTokens(model: String) -> Int {
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["claude-3-opus", "claude-3-haiku", "claude-3-sonnet"].contains(where: { m.contains($0) }) { return 4096 }
+        if m.contains("claude-3-5") || (m.contains("deepseek-chat") && !m.contains("v4")) { return 8192 }
+        return 32000
     }
 
     var acceptsImages: Bool { supportsVision ?? Self.guessVision(model: model) }

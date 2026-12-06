@@ -3,9 +3,11 @@ import Foundation
 /// Anthropic Messages API wire format.
 enum AnthropicCodec {
     static func encodeRequest(_ r: ModelRequest, profile: ProviderProfile, stream: Bool) -> JSONValue {
+        let maxTokens = (r.maxTokens ?? profile.maxTokens).flatMap { $0 > 0 ? $0 : nil }
+            ?? ProviderProfile.defaultAnthropicMaxTokens(model: profile.model)
         var body: [String: JSONValue] = [
             "model": .string(profile.model),
-            "max_tokens": .number(Double(r.maxTokens)),
+            "max_tokens": .number(Double(maxTokens)),
             "messages": .array(encodeMessages(r.messages)),
         ]
         if !r.system.isEmpty { body["system"] = .string(r.system) }

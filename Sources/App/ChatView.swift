@@ -802,6 +802,7 @@ struct MessageView: View {
         if t.hasPrefix("<background-results>") { return "后台任务结果" }
         if t.hasPrefix("<team-events>") { return "团队消息" }
         if t.hasPrefix("[Goal evaluator]") { return "目标评估" }
+        if t.hasPrefix("[Max tokens reached]") { return "输出截断续跑" }
         if t.hasPrefix("[Context compacted]") || t.hasPrefix("[Reactive compact]") || t.hasPrefix("[Compacted on request]") || t.hasPrefix("[Manual compact]") { return "上下文摘要" }
         if t.range(of: #"^\[\d+ messages archived"#, options: .regularExpression) != nil { return "已归档" }
         if t.hasPrefix("[Scheduled") { return "定时任务" }

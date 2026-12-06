@@ -153,6 +153,6 @@ struct ModelRequest: Sendable {
     var system: String
     var messages: [ChatMessage]
     var tools: [ToolSpec]
-    var maxTokens: Int
-    var temperature: Double?
+    var maxTokens: Int? = nil
+    var temperature: Double? = nil
 }

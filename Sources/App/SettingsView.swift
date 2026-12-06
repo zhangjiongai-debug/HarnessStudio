@@ -90,6 +90,8 @@ struct ProfileEditor: View {
     @State private var keySaved = false
     @State private var testing = false
     @State private var testResult = ""
+    @State private var useMaxTokens = false
+    @State private var customMaxTokens = 32768
     @State private var useTemperature = false
     @State private var temperature = 0.7
     @State private var headersText = ""
@@ -162,6 +164,41 @@ struct ProfileEditor: View {
             if profile.kind == .openAICompatible {
                 Toggle("使用 max_completion_tokens（新版 OpenAI 模型）", isOn: $profile.useMaxCompletionTokens)
             }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Toggle("指定单次输出上限", isOn: $useMaxTokens)
+                    Spacer()
+                    if useMaxTokens {
+                        TextField("Tokens", value: $customMaxTokens, format: .number.grouping(.never))
+                            .multilineTextAlignment(.trailing)
+                            .monospacedDigit()
+                            .frame(width: 84)
+                        Stepper("", value: $customMaxTokens, in: 256...262_144, step: 1024)
+                            .labelsHidden()
+                        Menu {
+                            ForEach([4096, 8192, 16384, 32768, 65536, 131072], id: \.self) { preset in
+                                Button("\(preset) tokens") { customMaxTokens = preset }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.up.chevron.down")
+                        }
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .help("常用输出上限预设")
+                    } else {
+                        Text(profile.kind == .openAICompatible
+                             ? "自动（不传）"
+                             : "自动（\(ProviderProfile.defaultAnthropicMaxTokens(model: profile.model))）")
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+                Text(profile.kind == .openAICompatible
+                     ? "关闭时不发送 max_tokens / max_completion_tokens，交由服务端使用该模型的原生默认上限。"
+                     : "Anthropic Messages 协议要求必传 max_tokens；关闭时按模型自动选择默认上限。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             HStack {
                 Toggle("指定温度", isOn: $useTemperature)
                 if useTemperature { Slider(value: $temperature, in: 0...2, step: 0.1); Text(String(format: "%.1f", temperature)).frame(width: 30) }
@@ -183,6 +220,8 @@ struct ProfileEditor: View {
         .onAppear {
             apiKey = KeychainStore.load(account: profile.id.uuidString) ?? ""
             keySaved = !apiKey.isEmpty
+            useMaxTokens = profile.maxTokens != nil
+            customMaxTokens = profile.maxTokens ?? 32768
             useTemperature = profile.temperature != nil
             temperature = profile.temperature ?? 0.7
             headersText = profile.extraHeaders.map { "\($0.key): \($0.value)" }.sorted().joined(separator: "\n")
@@ -192,6 +231,7 @@ struct ProfileEditor: View {
 
     private func collect() -> ProviderProfile {
         var p = profile
+        p.maxTokens = useMaxTokens ? max(256, customMaxTokens) : nil
         p.temperature = useTemperature ? temperature : nil
         var h: [String: String] = [:]
         for line in headersText.components(separatedBy: "\n") {
@@ -306,9 +346,10 @@ struct GeneralSettingsView: View {
             }
             Section("运行") {
                 Stepper("最大轮数：\(model.config.settings.maxTurns)", value: binding(\.maxTurns), in: 5...500, step: 5)
-                Stepper("单次输出上限：\(model.config.settings.maxTokens) tokens", value: binding(\.maxTokens), in: 512...64000, step: 512)
                 Stepper("上下文压缩阈值：\(model.config.settings.contextCharLimit / 1000)k 字符", value: binding(\.contextCharLimit), in: 20_000...1_000_000, step: 10_000)
                 Toggle("后台任务/团队消息完成后自动唤醒智能体", isOn: binding(\.autoWake))
+                Text("单次输出 token 上限跟随每个模型独立配置（设置 → 模型，默认自动）。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("记忆") {
                 Toggle("启用记忆", isOn: binding(\.memoryEnabled))

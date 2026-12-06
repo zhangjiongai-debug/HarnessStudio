@@ -29,6 +29,18 @@ enum ProviderError: Error, LocalizedError, Equatable {
         return ["context_length_exceeded", "prompt is too long", "maximum context length", "context length",
                 "too many tokens", "input is too long", "context window", "超出", "too long"].contains { t.contains($0) }
     }
+
+    /// True when an endpoint rejected `max_tokens` / `max_completion_tokens` for exceeding the model's output limit.
+    var isInvalidMaxTokens: Bool {
+        let text: String
+        switch self {
+        case .http(let status, let b) where status == 400 || status == 422: text = b
+        case .api(let s): text = s
+        default: return false
+        }
+        let t = text.lowercased()
+        return t.contains("max_tokens") || t.contains("max_completion_tokens")
+    }
 }
 
 typealias DeltaHandler = @MainActor (StreamDelta) -> Void
@@ -80,6 +92,23 @@ final class HTTPModelProvider: ModelProvider {
     }
 
     func complete(_ request: ModelRequest, onDelta: DeltaHandler?) async throws -> ModelResponse {
+        do {
+            return try await completeOnce(request, onDelta: onDelta)
+        } catch let err as ProviderError
+            where profile.kind == .anthropic && request.maxTokens == nil && profile.maxTokens == nil && err.isInvalidMaxTokens {
+            // Anthropic requires `max_tokens`; if an older/compatible model caps below 32k, step down automatically.
+            let initial = ProviderProfile.defaultAnthropicMaxTokens(model: profile.model)
+            for fallback in [8192, 4096] where fallback < initial {
+                var retry = request
+                retry.maxTokens = fallback
+                do { return try await completeOnce(retry, onDelta: onDelta) }
+                catch let retryErr as ProviderError where retryErr.isInvalidMaxTokens { continue }
+            }
+            throw err
+        }
+    }
+
+    private func completeOnce(_ request: ModelRequest, onDelta: DeltaHandler?) async throws -> ModelResponse {
         let stream = profile.stream
         let urlRequest = try buildURLRequest(request, stream: stream)
         if !stream {

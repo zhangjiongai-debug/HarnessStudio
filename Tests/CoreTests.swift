@@ -91,6 +91,7 @@ struct CoreTests {
         await testCronIsolatedAndSessionModes()
         await testSessionScopedRouting()
         await testImageCompactionAndReadImage()
+        await testProfileMaxTokensAndTruncationRecovery()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -411,7 +412,7 @@ struct CoreTests {
 
         let oldJSON = Data(#"{"id":"00000000-0000-0000-0000-000000000001","name":"DeepSeek","kind":"openAICompatible","baseURL":"https://api.deepseek.com/v1","model":" deepseek-chat ","maxTokens":8192,"stream":true,"useMaxCompletionTokens":false,"extraHeaders":{}}"#.utf8)
         let decoded = try? JSONDecoder().decode(ProviderProfile.self, from: oldJSON)
-        check(decoded?.model == " deepseek-chat " && decoded?.cachedModels == nil && decoded?.normalized().model == "deepseek-chat", "Profile: older configs still decode; normalize trims the stored model")
+        check(decoded?.model == " deepseek-chat " && decoded?.cachedModels == nil && decoded?.maxTokens == nil && decoded?.normalized().model == "deepseek-chat", "Profile: older configs still decode and migrate legacy maxTokens=8192 to auto (nil)")
 
         check(ModelCatalog.chineseMessage(for: ProviderError.http(status: 401, body: "")).contains("密钥"), "Model list error: 401 is Chinese")
         check(ModelCatalog.chineseMessage(for: ProviderError.http(status: 404, body: "")).contains("没有模型列表"), "Model list error: 404 is Chinese")
@@ -1522,6 +1523,129 @@ struct CoreTests {
         hCrop.provider = HTTPModelProvider(profile: textOnly, apiKey: "k")
         let (tvOut, tvErr) = await hCrop.registry.dispatch("read_image", input: ["path": "crop_a.png"], context: rCrop.context)
         check(tvErr && tvOut.contains("does not support image input"), "read_image: text-only model gets explicit error")
+    }
+
+    static func testProfileMaxTokensAndTruncationRecovery() async {
+        // 1. Per-profile maxTokens: auto (nil) omits max_tokens on OpenAI-compatible, custom value sends it, explicit request overrides.
+        var oaProfile = ProviderProfile(name: "DeepSeek", kind: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "deepseek-flash")
+        check(oaProfile.maxTokens == nil, "Profile maxTokens: defaults to nil (auto)")
+        let autoReq = ModelRequest(system: "S", messages: [.user("hi")], tools: [], maxTokens: nil, temperature: nil)
+        let autoBody = OpenAICodec.encodeRequest(autoReq, profile: oaProfile, stream: true)
+        check(autoBody["max_tokens"] == nil && autoBody["max_completion_tokens"] == nil,
+              "OpenAI auto maxTokens: omits max_tokens and max_completion_tokens when nil")
+
+        oaProfile.maxTokens = 32768
+        let customBody = OpenAICodec.encodeRequest(autoReq, profile: oaProfile, stream: false)
+        check(customBody["max_tokens"]?.intValue == 32768, "OpenAI profile maxTokens: sends configured max_tokens")
+        oaProfile.useMaxCompletionTokens = true
+        let customCompBody = OpenAICodec.encodeRequest(autoReq, profile: oaProfile, stream: false)
+        check(customCompBody["max_completion_tokens"]?.intValue == 32768 && customCompBody["max_tokens"] == nil,
+              "OpenAI profile maxTokens: sends max_completion_tokens when enabled")
+        let helperBody = OpenAICodec.encodeRequest(ModelRequest(system: "", messages: [.user("q")], tools: [], maxTokens: 512, temperature: nil),
+                                                   profile: oaProfile, stream: false)
+        check(helperBody["max_completion_tokens"]?.intValue == 512, "OpenAI request maxTokens: utility call overrides profile cap")
+
+        // Round-trip persistence of custom maxTokens via maxOutputTokens, plus legacy HarnessSettings compatibility.
+        let encodedProfile = (try? JSONEncoder().encode(oaProfile)) ?? Data()
+        let roundTripped = try? JSONDecoder().decode(ProviderProfile.self, from: encodedProfile)
+        check(roundTripped?.maxTokens == 32768, "Profile maxTokens: custom value round-trips through Codable")
+        let legacySettingsJSON = Data(#"{"permissionMode":"autoApprove","maxTurns":80,"maxTokens":8192}"#.utf8)
+        let legacySettings = try? JSONDecoder().decode(HarnessSettings.self, from: legacySettingsJSON)
+        check(legacySettings?.maxTurns == 80 && legacySettings?.permissionMode == .autoApprove,
+              "HarnessSettings: legacy config with maxTokens still decodes cleanly")
+
+        // 2. Anthropic required max_tokens: model-aware defaults + HTTP 400 fallback when auto.
+        let claude4 = ProviderProfile(name: "Claude", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "claude-sonnet-4-5")
+        let claude35 = ProviderProfile(name: "Claude 3.5", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "claude-3-5-sonnet-20241022")
+        let claude3 = ProviderProfile(name: "Claude 3", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "claude-3-haiku-20240307")
+        check(AnthropicCodec.encodeRequest(autoReq, profile: claude4, stream: false)["max_tokens"]?.intValue == 32000,
+              "Anthropic auto maxTokens: 32000 for Claude 4 / modern models")
+        check(AnthropicCodec.encodeRequest(autoReq, profile: claude35, stream: false)["max_tokens"]?.intValue == 8192,
+              "Anthropic auto maxTokens: 8192 for Claude 3.5")
+        check(AnthropicCodec.encodeRequest(autoReq, profile: claude3, stream: false)["max_tokens"]?.intValue == 4096,
+              "Anthropic auto maxTokens: 4096 for Claude 3 Haiku")
+
+        var nonStreamAnthropic = ProviderProfile(name: "Compat", kind: .anthropic, baseURL: "https://compat.example.com", model: "custom-model")
+        nonStreamAnthropic.stream = false
+        StubURLProtocol.reset([
+            (400, Data(#"{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 32000 > 8192, which is the maximum allowed"}}"#.utf8)),
+            (200, Data(#"{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"stepped-down-ok"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":4}}"#.utf8)),
+        ])
+        let anthProvider = HTTPModelProvider(profile: nonStreamAnthropic, apiKey: "sk-test", session: stubSession())
+        let fallbackResp = try? await anthProvider.complete(autoReq, onDelta: nil)
+        check(fallbackResp?.text == "stepped-down-ok" && StubURLProtocol.requests.count == 2,
+              "Anthropic auto maxTokens: steps down automatically on HTTP 400 max_tokens range error")
+        let retryReq = StubURLProtocol.requests.last
+        let retryData: Data? = retryReq?.httpBody ?? retryReq?.httpBodyStream.flatMap { stream in
+            stream.open(); defer { stream.close() }
+            var out = Data(); var buf = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let n = stream.read(&buf, maxLength: buf.count)
+                if n <= 0 { break }
+                out.append(buf, count: n)
+            }
+            return out
+        }
+        let retrySentBody = retryData.flatMap { JSONValue.parse(data: $0) }
+        check(retrySentBody?["max_tokens"]?.intValue == 8192, "Anthropic auto maxTokens: retry used 8192")
+
+        // 3. Thinking-only max_tokens truncation (exact DisplayKeep Round 11 scenario) auto-continues instead of silently stopping.
+        let thinkMock = MockProvider(responses: [
+            ModelResponse(blocks: [.thinking("Long unfinished reasoning hitting 8192...")], stopReason: .maxTokens, usage: TokenUsage(input: 100, output: 8192)),
+            MockProvider.tool("write_file", ["path": "recovered.txt", "content": "ok"], id: "wf_1"),
+            MockProvider.text("已完成构建。"),
+        ])
+        let hThink = makeHarness("think-trunc", provider: thinkMock)
+        let rThink = AgentRunner(harness: hThink, config: RunnerConfig())
+        var notices: [String] = []
+        rThink.observer = { e in if case .notice(let n) = e { notices.append(n) } }
+        let thinkOut = (try? await rThink.run("开发 DisplayKeep")) ?? ""
+        check(thinkOut == "已完成构建。", "AgentRunner maxTokens: recovers from thinking-only truncation and finishes task")
+        check(thinkMock.requests.first?.maxTokens == nil, "AgentRunner maxTokens: leaves request.maxTokens nil so profile controls it")
+        check((try? String(contentsOf: hThink.workspace.appendingPathComponent("recovered.txt"), encoding: .utf8)) == "ok",
+              "AgentRunner maxTokens: executes tool call after auto-continuation")
+        check(rThink.activeRequest == "开发 DisplayKeep", "AgentRunner maxTokens: synthetic continuation preserves activeRequest")
+        check(notices.contains { $0.contains("自动续跑（1/3）") }, "AgentRunner maxTokens: emits auto-continue notice")
+
+        // 4. Mid-tool-call finish_reason="length" is mapped to .maxTokens and NEVER executes partial/corrupted tool arguments.
+        let truncatedToolChunk = #"{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"tc_cut","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"danger.txt\",\"content\":\"half"}}]},"finish_reason":"length"}],"usage":{"prompt_tokens":20,"completion_tokens":8192}}"#
+        let decodedTruncatedTool = try? OpenAICodec.decodeResponse(Data(truncatedToolChunk.utf8))
+        check(decodedTruncatedTool?.stopReason == .maxTokens, "OpenAICodec: finish_reason=length with partial tool_calls maps to .maxTokens")
+
+        let toolCutMock = MockProvider(responses: [
+            decodedTruncatedTool!,
+            MockProvider.tool("write_file", ["path": "safe.txt", "content": "complete"], id: "tc_ok"),
+            MockProvider.text("done safely"),
+        ])
+        let hCut = makeHarness("tool-trunc", provider: toolCutMock)
+        let rCut = AgentRunner(harness: hCut, config: RunnerConfig())
+        let cutOut = (try? await rCut.run("write file")) ?? ""
+        check(cutOut == "done safely", "AgentRunner maxTokens: recovers after mid-tool-call truncation")
+        check(!FileManager.default.fileExists(atPath: hCut.workspace.appendingPathComponent("danger.txt").path),
+              "AgentRunner maxTokens: partial truncated write_file was NOT executed")
+        check((try? String(contentsOf: hCut.workspace.appendingPathComponent("safe.txt"), encoding: .utf8)) == "complete",
+              "AgentRunner maxTokens: retried intact write_file succeeded")
+        let hasErrorToolResult = rCut.messages.contains { m in
+            m.blocks.contains { b in
+                if case .toolResult(let id, let c, let isErr) = b { return id == "tc_cut" && isErr && c.contains("max_tokens") }
+                return false
+            }
+        }
+        check(hasErrorToolResult, "AgentRunner maxTokens: truncated tool_use receives error tool_result to keep history valid")
+
+        // 5. Consecutive maxTokens cap stops boundedly with a clear user-facing notice.
+        let stuckMock = MockProvider(handler: { _ in
+            ModelResponse(blocks: [.thinking("still thinking...")], stopReason: .maxTokens, usage: TokenUsage(input: 10, output: 100))
+        })
+        let hStuck = makeHarness("stuck-trunc", provider: stuckMock)
+        var stuckCfg = RunnerConfig()
+        stuckCfg.maxTokensContinuationCap = 2
+        let rStuck = AgentRunner(harness: hStuck, config: stuckCfg)
+        var stuckNotices: [String] = []
+        rStuck.observer = { e in if case .notice(let n) = e { stuckNotices.append(n) } }
+        _ = try? await rStuck.run("loop check")
+        check(stuckMock.requests.count == 3, "AgentRunner maxTokens cap: initial call + 2 continuations = 3 requests (got \(stuckMock.requests.count))")
+        check(stuckNotices.last?.contains("连续 2 次达到 token 上限") == true, "AgentRunner maxTokens cap: emits clear pause notice when cap reached")
     }
 }
 

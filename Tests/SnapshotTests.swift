@@ -120,6 +120,18 @@ struct SnapshotTests {
         let radar = WorkspaceRegistry.normalize(radarURL.path)
         _ = model.newSession(title: "生成分层规格示意图", in: radar, select: false)
         _ = model.newSession(title: "生成规格示意图", in: radar, select: false)
+        // Fill beyond the sidebar's default 5-session preview to exercise「更多…」and newest-first order.
+        for i in 3...7 {
+            _ = model.newSession(title: "会话 \(i)", in: radar, select: false)
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        model.selectedSessionID = model.sessions(in: radar).first?.id
+        print("radar session order: \(model.sessions(in: radar).map(\.record.title))")
+        UserDefaults.standard.removeObject(forKey: "sidebar.expandedSessionLists")
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-sidebar-more.png")
+        UserDefaults.standard.set(radar, forKey: "sidebar.expandedSessionLists")
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-sidebar-more-expanded.png")
+        UserDefaults.standard.removeObject(forKey: "sidebar.expandedSessionLists")
         let quant = WorkspaceRegistry.normalize(workspacesRoot.appendingPathComponent("quant-lab").path)
         _ = model.newSession(title: "生成 30×30×150 mm 模型", in: quant, select: false)
         snapshot(NewWorkspaceSheet().environmentObject(model), size: CGSize(width: 420, height: 200), path: "/tmp/harnessstudio-new-workspace.png")

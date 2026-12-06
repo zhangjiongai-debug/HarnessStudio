@@ -323,6 +323,8 @@ struct SidebarView: View {
     @AppStorage("sidebar.workspacesExpanded") private var workspacesExpanded = true
     // 记录被折叠的工作区；未记录的工作区默认展开其会话。
     @AppStorage("sidebar.collapsedWorkspaces") private var collapsedStore = ""
+    // 记录已展开全部会话的工作区；未记录的工作区默认只显示最新 5 个。
+    @AppStorage("sidebar.expandedSessionLists") private var expandedSessionListsStore = ""
     @State private var renaming: UUID?
     @State private var renameText = ""
     @State private var trashingWorkspace: String?
@@ -331,12 +333,26 @@ struct SidebarView: View {
         Set(collapsedStore.split(separator: "\n").map(String.init))
     }
 
+    private var expandedSessionLists: Set<String> {
+        Set(expandedSessionListsStore.split(separator: "\n").map(String.init))
+    }
+
+    private let collapsedSessionLimit = 5
+
     private func isExpanded(_ ws: String) -> Bool { !collapsedWorkspaces.contains(ws) }
+
+    private func isSessionListExpanded(_ ws: String) -> Bool { expandedSessionLists.contains(ws) }
 
     private func setExpanded(_ expanded: Bool, for ws: String) {
         var set = collapsedWorkspaces
         if expanded { set.remove(ws) } else { set.insert(ws) }
         collapsedStore = set.sorted().joined(separator: "\n")
+    }
+
+    private func setSessionListExpanded(_ expanded: Bool, for ws: String) {
+        var set = expandedSessionLists
+        if expanded { set.insert(ws) } else { set.remove(ws) }
+        expandedSessionListsStore = set.sorted().joined(separator: "\n")
     }
 
     private func reveal(_ ws: String) {
@@ -369,9 +385,15 @@ struct SidebarView: View {
                                     .foregroundStyle(.tertiary)
                                     .frame(minHeight: 27)
                                     .listRowInsets(chatInsets)
-                            }
-                            ForEach(sessions) { s in
-                                sessionRow(s, in: ws)
+                            } else {
+                                let showAll = isSessionListExpanded(ws) || sessions.count <= collapsedSessionLimit
+                                let visible = showAll ? sessions : Array(sessions.prefix(collapsedSessionLimit))
+                                ForEach(visible) { s in
+                                    sessionRow(s, in: ws)
+                                }
+                                if sessions.count > collapsedSessionLimit {
+                                    sessionListToggleRow(ws, total: sessions.count, expanded: showAll)
+                                }
                             }
                         }
                     }
@@ -431,6 +453,17 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        // 若通过其他入口选中了被「更多…」隐藏的会话，自动展开该工作区的全部会话。
+        .onChange(of: model.selectedSessionID) { _, id in
+            guard let id,
+                  let session = model.sessions.first(where: { $0.id == id }),
+                  !isSessionListExpanded(session.workspacePath) else { return }
+            let list = model.sessions(in: session.workspacePath)
+            guard let index = list.firstIndex(where: { $0.id == id }), index >= collapsedSessionLimit else { return }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                setSessionListExpanded(true, for: session.workspacePath)
+            }
+        }
         // Needed on the sidebar column AND on the split view: each owns a system toggle.
         .modifier(HideDefaultSidebarToggle())
         .sheet(item: Binding(get: { renaming.map { IdentifiedUUID(id: $0) } }, set: { renaming = $0?.id })) { item in
@@ -550,6 +583,37 @@ struct SidebarView: View {
                 Divider()
                 Button("删除", role: .destructive) { model.deleteSession(s.id) }
             }
+    }
+
+    /// 「更多…」/「收起」行，用于在每个工作区下展开或收起全部会话。
+    @ViewBuilder
+    private func sessionListToggleRow(_ ws: String, total: Int, expanded: Bool) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) {
+                setSessionListExpanded(!expanded, for: ws)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: expanded ? "chevron.up" : "ellipsis")
+                    .font(.system(size: 10, weight: .semibold))
+                    .frame(width: 12)
+                Text(expanded ? "收起" : "更多…")
+                    .font(.callout)
+                if !expanded {
+                    Text("共 \(total) 个")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowInsets(chatInsets)
+        .help(expanded ? "收起会话列表" : "显示全部 \(total) 个会话")
     }
 }
 

@@ -435,7 +435,14 @@ final class AppModel: ObservableObject {
 
     func sessions(in workspacePath: String) -> [SessionController] {
         let norm = WorkspaceRegistry.normalize(workspacePath)
-        return sessions.filter { $0.workspacePath == norm }
+        return sessions
+            .filter { $0.workspacePath == norm }
+            .sorted { lhs, rhs in
+                if lhs.record.updatedAt != rhs.record.updatedAt {
+                    return lhs.record.updatedAt > rhs.record.updatedAt
+                }
+                return lhs.record.createdAt > rhs.record.createdAt
+            }
     }
 
     func loadSessions() {

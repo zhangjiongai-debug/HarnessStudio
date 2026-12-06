@@ -291,12 +291,12 @@ private struct SidebarHoverAction<Content: View>: View {
     let symbol: String
     let title: String
     let action: () -> Void
-    @ViewBuilder let content: () -> Content
+    @ViewBuilder let content: (Bool) -> Content
     @State private var hovered = false
 
     var body: some View {
         HStack(spacing: 0) {
-            content()
+            content(hovered)
             if hovered {
                 Button(action: action) {
                     Image(systemName: symbol)
@@ -314,6 +314,7 @@ private struct SidebarHoverAction<Content: View>: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
+        .onHover { hovered = $0 }
         .background(HoverTracker(hovering: $hovered))
     }
 }
@@ -401,7 +402,7 @@ struct SidebarView: View {
             } header: {
                 SidebarHoverAction(symbol: "plus", title: "新建工作区", action: {
                     model.showNewWorkspaceSheet = true
-                }) {
+                }) { _ in
                     Button {
                         withAnimation(.easeInOut(duration: 0.15)) {
                             workspacesExpanded.toggle()
@@ -504,7 +505,7 @@ struct SidebarView: View {
         SidebarHoverAction(symbol: "square.and.pencil", title: "新建会话", action: {
             reveal(ws)
             model.newSession(in: ws, select: true)
-        }) {
+        }) { hovered in
             Button {
                 if !active { model.selectWorkspace(ws) }
                 withAnimation(.easeInOut(duration: 0.15)) {
@@ -537,6 +538,7 @@ struct SidebarView: View {
                         .foregroundStyle(.secondary)
                     }
                 }
+                .foregroundStyle(SidebarRowText.color(emphasized: active || hovered))
                 .padding(.horizontal, 8)
                 .frame(minHeight: 30)
                 .contentShape(Rectangle())
@@ -570,13 +572,17 @@ struct SidebarView: View {
         EdgeInsets(top: 1, leading: 33, bottom: 1, trailing: 8)
     }
 
+    /// 会话行让内容铺满整行（悬停热区覆盖整行），缩进改由行内 padding 完成。
+    private var sessionRowInsets: EdgeInsets {
+        EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8)
+    }
+
     /// 会话行缩进显示在所属工作区下面；点击其他工作区的会话会自动切过去。
     @ViewBuilder
     private func sessionRow(_ s: SessionController, in ws: String) -> some View {
-        SessionRow(session: s)
+        SessionRow(session: s, selected: model.selectedSessionID == s.id)
             .tag(s.id)
-            .frame(minHeight: 27)
-            .listRowInsets(chatInsets)
+            .listRowInsets(sessionRowInsets)
             .contextMenu {
                 Button("重命名") { renaming = s.id; renameText = s.record.title }
                 Button("复制") { model.duplicateSession(s.id) }
@@ -701,8 +707,18 @@ struct NewWorkspaceSheet: View {
 
 struct IdentifiedUUID: Identifiable { let id: UUID }
 
+/// 左栏工作区名/会话名的文字色：平时略灰，选中或鼠标划过时为纯白，便于区分。
+enum SidebarRowText {
+    static func color(emphasized: Bool) -> Color {
+        emphasized ? .white : Color.white.opacity(0.62)
+    }
+}
+
 struct SessionRow: View {
     @ObservedObject var session: SessionController
+    var selected: Bool = false
+    @State private var hovered = false
+
     var body: some View {
         HStack {
             Text(session.record.title)
@@ -712,6 +728,12 @@ struct SessionRow: View {
             if session.isRunning { ProgressView().controlSize(.small) }
             if session.record.goal != nil { Image(systemName: "target").foregroundStyle(.orange).help("有活动目标") }
         }
+        .foregroundStyle(SidebarRowText.color(emphasized: selected || hovered))
+        .padding(.leading, 25)
+        // 铺满整行并让悬停热区覆盖整行（缩进由 padding 完成）。
+        .frame(maxWidth: .infinity, minHeight: 27, alignment: .leading)
+        .contentShape(Rectangle())
+        .background(HoverTracker(hovering: $hovered))
     }
 }
 

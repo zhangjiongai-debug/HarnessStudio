@@ -75,17 +75,48 @@ extension Harness {
             return "Wrote \(content.utf8.count) bytes to \(p)"
         }
 
-        r.register("edit_file", "Replace exact text in a file once.",
-                   schema: Schema.object(["path": Schema.string(), "old_text": Schema.string(), "new_text": Schema.string()], required: ["path", "old_text", "new_text"]),
+        r.register("edit_file", "Replace exact text in a file. Pass old_text + new_text for a single replacement, or edits=[{old_text, new_text}, ...] to apply multiple replacements in one file atomically.",
+                   schema: Schema.object([
+                       "path": Schema.string(),
+                       "old_text": Schema.string("Exact text to replace (single-edit mode)"),
+                       "new_text": Schema.string("Replacement text (single-edit mode)"),
+                       "edits": Schema.array(of: Schema.object(["old_text": Schema.string(), "new_text": Schema.string()], required: ["old_text", "new_text"]), "Multiple sequential replacements in the same file"),
+                   ], required: ["path"]),
                    mutating: true) { input, ctx in
-            guard let p = input["path"]?.stringValue, let old = input["old_text"]?.stringValue, let new = input["new_text"]?.stringValue else {
-                return "Error: path, old_text and new_text are required"
+            guard let p = input["path"]?.stringValue, !p.isEmpty else {
+                return "Error: path is required"
+            }
+            var rawEdits = input["edits"]
+            if case .string(let s) = rawEdits { rawEdits = JSONValue.parse(s) }
+            var pairs: [(old: String, new: String)] = []
+            var batchMode = false
+            if let list = rawEdits?.arrayValue, !list.isEmpty {
+                batchMode = true
+                for (i, item) in list.enumerated() {
+                    guard let old = item["old_text"]?.stringValue, let new = item["new_text"]?.stringValue else {
+                        return "Error: edits[\(i)] requires old_text and new_text"
+                    }
+                    if old.isEmpty { return "Error: edits[\(i)] old_text must not be empty" }
+                    pairs.append((old, new))
+                }
+            } else if let old = input["old_text"]?.stringValue, let new = input["new_text"]?.stringValue {
+                if old.isEmpty { return "Error: old_text must not be empty" }
+                pairs.append((old, new))
+            } else {
+                return "Error: path, old_text and new_text (or non-empty edits) are required"
             }
             let url = PathTools.resolve(p, cwd: ctx.cwd)
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "Error: cannot read \(p)" }
-            guard let range = text.range(of: old) else { return "Error: text not found in \(p)" }
-            try text.replacingCharacters(in: range, with: new).write(to: url, atomically: true, encoding: .utf8)
-            return "Edited \(p)"
+            guard var text = try? String(contentsOf: url, encoding: .utf8) else { return "Error: cannot read \(p)" }
+            for (i, pair) in pairs.enumerated() {
+                guard let range = text.range(of: pair.old) else {
+                    return batchMode
+                        ? "Error: edits[\(i)] text not found in \(p) (no changes written)"
+                        : "Error: text not found in \(p)"
+                }
+                text.replaceSubrange(range, with: pair.new)
+            }
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return pairs.count == 1 ? "Edited \(p)" : "Edited \(p) (\(pairs.count) edits)"
         }
 
         r.register("glob", "Find files matching a glob pattern; ** matches recursively.",
@@ -96,6 +127,31 @@ extension Harness {
             var shown = Array(matches.prefix(200))
             if matches.count > 200 { shown.append("... (more matches omitted; narrow the pattern)") }
             return shown.joined(separator: "\n")
+        }
+
+        r.register("grep", "Search file contents by regex or literal text (skips binaries, .git, .build, node_modules). Prefer this over bash grep/rg.",
+                   schema: Schema.object([
+                       "pattern": Schema.string("Regular expression or literal search text"),
+                       "path": Schema.string("Optional file or directory path (defaults to working directory)"),
+                       "include": Schema.string("Optional file glob filter, e.g. '*.swift' or 'Sources/**/*.swift'"),
+                       "case_insensitive": Schema.boolean("Case-insensitive search, default false"),
+                       "literal": Schema.boolean("Match pattern as literal text instead of regex, default false"),
+                       "context": Schema.integer("Surrounding context lines (0-5), default 0"),
+                       "limit": Schema.integer("Max matches to return (1-500), default 100"),
+                   ], required: ["pattern"])) { input, ctx in
+            guard let pattern = input["pattern"]?.stringValue, !pattern.isEmpty else { return "Error: pattern is required" }
+            let rawPath = input["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let target = (rawPath?.isEmpty == false) ? PathTools.resolve(rawPath!, cwd: ctx.cwd) : ctx.cwd
+            return PathTools.grep(.init(
+                pattern: pattern,
+                target: target,
+                root: ctx.cwd,
+                include: input["include"]?.stringValue,
+                caseInsensitive: input["case_insensitive"]?.boolValue ?? false,
+                literal: input["literal"]?.boolValue ?? false,
+                contextLines: input["context"]?.intValue ?? 0,
+                limit: input["limit"]?.intValue ?? 100
+            ))
         }
 
         // s05 planning

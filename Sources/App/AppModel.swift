@@ -187,6 +187,9 @@ final class AppModel: ObservableObject {
     func updateSettings(_ s: HarnessSettings) {
         config.settings = s
         for h in harnesses.values { h.settings = s }
+        for session in sessions where !session.isRunning {
+            session.runner.config.maxTurns = s.effectiveInteractiveMaxTurns
+        }
         saveConfig()
         bump()
     }
@@ -667,7 +670,7 @@ final class SessionController: ObservableObject, Identifiable {
     }
 
     private func configureRunner() {
-        runner.config.maxTurns = app.config.settings.maxTurns
+        runner.config.maxTurns = app.config.settings.effectiveInteractiveMaxTurns
         runner.todo.set(record.todos)
         if let g = record.goal { try? runner.goal.set(g) }
         runner.goal.onChange = { [weak self] in
@@ -767,7 +770,7 @@ final class SessionController: ObservableObject, Identifiable {
         app.applyProvider()
         // 一次新的运行开始即视为最近活动：左栏把该会话排到最上面。
         markActivity()
-        runner.config.maxTurns = app.config.settings.maxTurns
+        runner.config.maxTurns = app.config.settings.effectiveInteractiveMaxTurns
         record.progress = RunProgress(limit: runner.config.maxTurns)
         if input != nil { runner.todo.set([]) }
         isRunning = true

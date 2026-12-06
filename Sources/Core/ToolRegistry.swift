@@ -263,4 +263,154 @@ enum PathTools {
         }
         return out.sorted()
     }
+
+    struct GrepOptions {
+        var pattern: String
+        var target: URL
+        var root: URL
+        var include: String? = nil
+        var caseInsensitive: Bool = false
+        var literal: Bool = false
+        var contextLines: Int = 0
+        var limit: Int = 100
+    }
+
+    static func grep(_ opts: GrepOptions) -> String {
+        let rawPattern = opts.pattern
+        guard !rawPattern.isEmpty else { return "Error: pattern is required" }
+        let regexOptions: NSRegularExpression.Options = opts.caseInsensitive ? [.caseInsensitive] : []
+        var fellBackToLiteral = false
+        let regex: NSRegularExpression
+        if opts.literal {
+            guard let compiled = try? NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: rawPattern), options: regexOptions) else {
+                return "Error: invalid search pattern"
+            }
+            regex = compiled
+        } else if let compiled = try? NSRegularExpression(pattern: rawPattern, options: regexOptions) {
+            regex = compiled
+        } else if let fallback = try? NSRegularExpression(pattern: NSRegularExpression.escapedPattern(for: rawPattern), options: regexOptions) {
+            regex = fallback
+            fellBackToLiteral = true
+        } else {
+            return "Error: invalid regular expression '\(rawPattern)'"
+        }
+
+        let includeFilter: NSRegularExpression? = {
+            guard let inc = opts.include?.trimmingCharacters(in: .whitespacesAndNewlines), !inc.isEmpty else { return nil }
+            let normalized = inc.contains("/") ? inc : "**/\(inc)"
+            return globRegex(normalized)
+        }()
+
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: opts.target.path, isDirectory: &isDir) else {
+            return "Error: path not found: \(opts.target.path)"
+        }
+
+        let rootPath = opts.root.standardizedFileURL.resolvingSymlinksInPath().path
+        func displayPath(for fileURL: URL) -> String {
+            let full = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+            if full == rootPath { return fileURL.lastPathComponent }
+            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            if full.hasPrefix(prefix) { return String(full.dropFirst(prefix.count)) }
+            return full
+        }
+
+        var candidateFiles: [URL] = []
+        if isDir.boolValue {
+            let includeHidden = (opts.include?.hasPrefix(".") == true) || (opts.include?.contains("/.") == true) || opts.target.lastPathComponent.hasPrefix(".")
+            let skippedDirs: Set<String> = [".git", ".build", "node_modules", ".transcripts", ".task_outputs", "dist", "DerivedData"]
+            if let enumerator = fm.enumerator(at: opts.target, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+                                              options: includeHidden ? [] : [.skipsHiddenFiles]) {
+                var visited = 0
+                for case let url as URL in enumerator {
+                    visited += 1
+                    if visited > 100_000 { break }
+                    let name = url.lastPathComponent
+                    if skippedDirs.contains(name) {
+                        enumerator.skipDescendants()
+                        continue
+                    }
+                    let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
+                    if vals?.isDirectory == true { continue }
+                    if let size = vals?.fileSize, size > 2_000_000 { continue }
+                    if let includeFilter {
+                        let rel = displayPath(for: url)
+                        let range = NSRange(rel.startIndex..., in: rel)
+                        if includeFilter.firstMatch(in: rel, range: range) == nil { continue }
+                    }
+                    candidateFiles.append(url)
+                }
+            }
+            candidateFiles.sort { displayPath(for: $0) < displayPath(for: $1) }
+        } else {
+            candidateFiles = [opts.target]
+        }
+
+        let ctx = min(max(opts.contextLines, 0), 5)
+        let cap = min(max(opts.limit, 1), 500)
+        var outputLines: [String] = []
+        if fellBackToLiteral {
+            outputLines.append("(note: invalid regex '\(rawPattern)', matched literally)")
+        }
+        var totalMatches = 0
+        var matchedFiles = 0
+
+        func clipLine(_ line: String) -> String {
+            line.count > 500 ? String(line.prefix(500)) + "…" : line
+        }
+
+        for fileURL in candidateFiles {
+            guard let data = try? Data(contentsOf: fileURL, options: [.mappedIfSafe]) else { continue }
+            if data.isEmpty || data.prefix(4096).contains(0) { continue }
+            guard let text = String(data: data, encoding: .utf8) else { continue }
+            let lines = text.components(separatedBy: "\n")
+            var matchedIndices: [Int] = []
+            for (idx, line) in lines.enumerated() {
+                let nsRange = NSRange(line.startIndex..., in: line)
+                if regex.firstMatch(in: line, range: nsRange) != nil {
+                    matchedIndices.append(idx)
+                }
+            }
+            guard !matchedIndices.isEmpty else { continue }
+            matchedFiles += 1
+            let label = displayPath(for: fileURL)
+
+            if totalMatches < cap {
+                let allowedInFile = min(matchedIndices.count, cap - totalMatches)
+                let slice = matchedIndices.prefix(allowedInFile)
+                if ctx == 0 {
+                    for idx in slice {
+                        outputLines.append("\(label):\(idx + 1): \(clipLine(lines[idx]))")
+                    }
+                } else {
+                    let matchSet = Set(slice)
+                    var windows: [(Int, Int)] = []
+                    for idx in slice {
+                        let lo = max(0, idx - ctx)
+                        let hi = min(lines.count - 1, idx + ctx)
+                        if let last = windows.last, lo <= last.1 + 1 {
+                            windows[windows.count - 1] = (last.0, max(last.1, hi))
+                        } else {
+                            windows.append((lo, hi))
+                        }
+                    }
+                    for (wIdx, win) in windows.enumerated() {
+                        if wIdx > 0 { outputLines.append("--") }
+                        for i in win.0...win.1 {
+                            let sep = matchSet.contains(i) ? ":" : "-"
+                            outputLines.append("\(label)\(sep)\(i + 1)\(sep) \(clipLine(lines[i]))")
+                        }
+                    }
+                }
+            }
+            totalMatches += matchedIndices.count
+        }
+
+        if totalMatches == 0 { return "(no matches)" }
+        if totalMatches > cap {
+            outputLines.append("... (\(totalMatches - cap) more matches across \(matchedFiles) files; narrow pattern, path, or include)")
+        }
+        return outputLines.joined(separator: "\n")
+    }
 }

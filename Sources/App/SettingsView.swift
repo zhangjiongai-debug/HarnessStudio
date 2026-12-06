@@ -345,7 +345,24 @@ struct GeneralSettingsView: View {
                 Picker("模式", selection: binding(\.permissionMode)) { ForEach(PermissionMode.allCases) { Text($0.displayName).tag($0) } }
             }
             Section("运行") {
-                Stepper("最大轮数：\(model.config.settings.maxTurns)", value: binding(\.maxTurns), in: 5...500, step: 5)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Toggle("限制交互会话最大轮数", isOn: binding(\.limitTurns))
+                        Spacer()
+                        if model.config.settings.limitTurns {
+                            Stepper("\(model.config.settings.maxTurns) 轮", value: binding(\.maxTurns), in: 5...500, step: 5)
+                                .monospacedDigit()
+                        } else {
+                            Text("不限（默认）")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("关闭时交互会话不设固定轮数上限，由死循环保护拦截重复空转。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Toggle("死循环保护（连续重复调用或空转时询问/暂停）", isOn: binding(\.doomLoopProtection))
+                Stepper("后台定时任务轮数上限：\(model.config.settings.backgroundMaxTurns) 轮", value: binding(\.backgroundMaxTurns), in: 10...500, step: 10)
                 Stepper("上下文压缩阈值：\(model.config.settings.contextCharLimit / 1000)k 字符", value: binding(\.contextCharLimit), in: 20_000...1_000_000, step: 10_000)
                 Toggle("后台任务/团队消息完成后自动唤醒智能体", isOn: binding(\.autoWake))
                 Text("单次输出 token 上限跟随每个模型独立配置（设置 → 模型，默认自动）。")

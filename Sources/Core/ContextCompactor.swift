@@ -144,10 +144,21 @@ final class ContextCompactor {
             if let off = input["offset"]?.intValue { details.append("offset=\(off)") }
             if let lim = input["limit"]?.intValue { details.append("limit=\(lim)") }
             return "\(name)(\(details.joined(separator: ", ")))"
-        case "write_file", "edit_file":
-            return "\(name)(\(clip(input["path"]?.stringValue ?? "?", 90)))"
+        case "write_file":
+            return "write_file(\(clip(input["path"]?.stringValue ?? "?", 90)))"
+        case "edit_file":
+            let path = clip(input["path"]?.stringValue ?? "?", 90)
+            if let count = input["edits"]?.arrayValue?.count, count > 1 {
+                return "edit_file(\(path), \(count) edits)"
+            }
+            return "edit_file(\(path))"
         case "glob":
             return "glob(\(clip(input["pattern"]?.stringValue ?? "?")))"
+        case "grep":
+            var details = [clip(input["pattern"]?.stringValue ?? "?", 60)]
+            if let p = input["path"]?.stringValue, !p.isEmpty { details.append("path=\(clip(p, 50))") }
+            if let inc = input["include"]?.stringValue, !inc.isEmpty { details.append("include=\(clip(inc, 30))") }
+            return "grep(\(details.joined(separator: ", ")))"
         case "bash":
             return "bash(\(clip(input["command"]?.stringValue ?? "?", 90)))"
         case "load_skill":
@@ -238,6 +249,11 @@ final class ContextCompactor {
                         if let p = input["path"]?.stringValue { ArchiveDigest.appendUnique(p, to: &d.filesModified) }
                     case "glob":
                         if let pat = input["pattern"]?.stringValue { ArchiveDigest.appendUnique("glob(\(pat))", to: &d.commands, cap: 20) }
+                    case "grep":
+                        if let pat = input["pattern"]?.stringValue {
+                            let scope = input["path"]?.stringValue.map { " in \($0)" } ?? ""
+                            ArchiveDigest.appendUnique("grep(\(pat)\(scope))", to: &d.commands, cap: 20)
+                        }
                     case "bash":
                         if let cmd = input["command"]?.stringValue {
                             let one = cmd.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)

@@ -251,7 +251,7 @@ struct ChatView: View {
                     }
                     if let run = record.progress {
                         HStack {
-                            Text("第 \(run.round) / \(run.limit) 轮")
+                            Text(run.limit > 0 ? "第 \(run.round) / \(run.limit) 轮" : "第 \(run.round) 轮")
                             if session.isRunning {
                                 TimelineView(.periodic(from: run.startedAt, by: 1)) { tick in
                                     elapsed(from: run.startedAt, to: tick.date)
@@ -298,7 +298,7 @@ struct ChatView: View {
     }
 
     static func isResumablePauseNotice(_ text: String) -> Bool {
-        text.hasPrefix("已达到最大轮数") || (text.contains("达到 token 上限") && text.contains("已暂停"))
+        AgentRunner.isResumablePauseNotice(text)
     }
 
     private var subtitle: String {
@@ -1055,6 +1055,8 @@ struct MessageView: View {
         if t.hasPrefix("[Context compacted]") || t.hasPrefix("[Reactive compact]") || t.hasPrefix("[Compacted on request]") || t.hasPrefix("[Manual compact]") { return "上下文摘要" }
         if t.range(of: #"^\[\d+ messages archived"#, options: .regularExpression) != nil { return "已归档" }
         if t.hasPrefix("[Continue]") { return "继续执行" }
+        if t.hasPrefix("[Loop guard]") { return "循环保护" }
+        if t.hasPrefix("[Turn limit reached]") { return "轮数上限" }
         if t.hasPrefix("[Scheduled") { return "定时任务" }
         return "系统注入"
     }
@@ -1089,6 +1091,15 @@ struct ToolCallCard: View {
             let done = todos.filter { $0["status"]?.stringValue == "completed" }.count
             return "\(todos.count) 项待办，已完成 \(done) 项"
         }
+        if name == "grep", let pat = v["pattern"]?.stringValue {
+            var label = pat.replacingOccurrences(of: "\n", with: " ")
+            if let path = v["path"]?.stringValue, !path.isEmpty { label += " · \(path)" }
+            else if let inc = v["include"]?.stringValue, !inc.isEmpty { label += " · \(inc)" }
+            return label
+        }
+        if name == "edit_file", let path = v["path"]?.stringValue, let edits = v["edits"]?.arrayValue, edits.count > 1 {
+            return "\(path)（\(edits.count) 处修改）"
+        }
         for key in ["command", "path", "pattern", "prompt", "subject", "name", "task_id", "cron", "to"] {
             if let s = v[key]?.stringValue { return s.replacingOccurrences(of: "\n", with: " ") }
         }
@@ -1102,6 +1113,7 @@ struct ToolCallCard: View {
         case "read_image": return "photo"
         case "write_file", "edit_file": return "square.and.pencil"
         case "glob": return "magnifyingglass"
+        case "grep": return "doc.text.magnifyingglass"
         case "todo_write": return "checklist"
         case "task": return "person.crop.circle.badge.plus"
         case "load_skill": return "book"

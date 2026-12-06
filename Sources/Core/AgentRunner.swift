@@ -16,8 +16,11 @@ enum AgentEvent {
 struct RunnerConfig {
     var name: String = "lead"
     var role: RunnerRole = .main
+    /// Maximum rounds per run; `<= 0` means unlimited (guarded by doom-loop / stall detection).
     var maxTurns: Int = 80
     var maxTokensContinuationCap: Int = 3
+    /// False for headless/unattended runs (e.g. isolated cron) that should auto-pause instead of waiting on UI prompts.
+    var interactive: Bool = true
     var excludedTools: Set<String> = []
     var onlyTools: Set<String>? = nil
     var extraSystem: String = ""
@@ -30,16 +33,30 @@ struct RunnerConfig {
 
 enum RunnerRole { case main, subagent, teammate }
 
-/// Detects repetitive or stalled read-only exploration so the agent transitions from endless
-/// re-reading to explicit conclusions and concrete implementation.
+/// Detects repetitive tool doom-loops and stalled read-only exploration so interactive sessions can run
+/// without an arbitrary low turn ceiling while remaining protected against runaway loops.
 struct InvestigationStallTracker {
+    struct Escalation: Equatable {
+        var reason: String
+        var summary: String
+        var isProlongedInvestigation: Bool
+    }
+
+    struct Inspection {
+        var warning: String? = nil
+        var escalation: Escalation? = nil
+    }
+
     var consecutiveReadOnlyRounds = 0
     var exactSignatures: [String: Int] = [:]
     var fileReadCounts: [String: Int] = [:]
+    var totalRepeatedLookups = 0
+    var lastRoundSignature = ""
+    var consecutiveIdenticalRounds = 0
     var lastCompletedTodos = 0
 
     static let readOnlyTools: Set<String> = [
-        "read_file", "read_image", "glob", "load_skill",
+        "read_file", "read_image", "glob", "grep", "load_skill",
         "memory_search", "list_tasks", "get_task", "goal_status", "check_background"
     ]
     static let neutralMetaTools: Set<String> = ["todo_write", "compact", "list_crons", "list_teammates"]
@@ -77,22 +94,44 @@ struct InvestigationStallTracker {
         return true
     }
 
-    mutating func reset() {
+    mutating func resetInvestigation() {
         consecutiveReadOnlyRounds = 0
         exactSignatures.removeAll()
         fileReadCounts.removeAll()
+        totalRepeatedLookups = 0
     }
 
-    mutating func recordRound(calls: [(id: String, name: String, input: JSONValue)], completedTodos: Int) -> String? {
-        guard !calls.isEmpty else { return nil }
+    mutating func reset() {
+        resetInvestigation()
+        lastRoundSignature = ""
+        consecutiveIdenticalRounds = 0
+    }
+
+    mutating func acknowledgeEscalation() {
+        consecutiveIdenticalRounds = 0
+        consecutiveReadOnlyRounds = 0
+        totalRepeatedLookups = 0
+    }
+
+    mutating func recordRound(calls: [(id: String, name: String, input: JSONValue, isError: Bool)], completedTodos: Int) -> Inspection {
+        guard !calls.isEmpty else { return Inspection() }
         let todoAdvanced = completedTodos > lastCompletedTodos
         lastCompletedTodos = completedTodos
+
+        let roundSig = calls.map { "\($0.name):\($0.input.jsonString())" }.joined(separator: "||")
+        if roundSig == lastRoundSignature {
+            consecutiveIdenticalRounds += 1
+        } else {
+            lastRoundSignature = roundSig
+            consecutiveIdenticalRounds = 1
+        }
+        let callSummary = calls.map { ContextCompactor.describeToolCall($0.name, $0.input) }.joined(separator: ", ")
 
         var sawAction = false
         var sawInvestigation = false
         var duplicateLabels: [String] = []
 
-        for (_, name, input) in calls {
+        for (_, name, input, isError) in calls {
             if Self.neutralMetaTools.contains(name) { continue }
             if name == "bash" {
                 let cmd = input["command"]?.stringValue ?? ""
@@ -102,8 +141,11 @@ struct InvestigationStallTracker {
                     let sig = "bash:\(norm)"
                     let count = (exactSignatures[sig] ?? 0) + 1
                     exactSignatures[sig] = count
-                    if count >= 2 { duplicateLabels.append("bash(\(String(norm.prefix(60)))) ×\(count)") }
-                } else {
+                    if count >= 2 {
+                        totalRepeatedLookups += 1
+                        duplicateLabels.append("bash(\(String(norm.prefix(60)))) ×\(count)")
+                    }
+                } else if !isError {
                     sawAction = true
                 }
                 continue
@@ -123,14 +165,21 @@ struct InvestigationStallTracker {
                     exactSignatures[sig] = sCount
                     let short = URL(fileURLWithPath: path).lastPathComponent
                     if sCount >= 2 {
+                        totalRepeatedLookups += 1
                         duplicateLabels.append("\(name)(\(short), offset=\(off)) ×\(sCount)")
                     } else if fCount == 4 || (fCount >= 7 && fCount % 3 == 1) {
+                        if fCount >= 5 { totalRepeatedLookups += 1 }
                         duplicateLabels.append("\(short) read \(fCount) times")
                     }
                     continue
                 case "glob":
                     let pat = input["pattern"]?.stringValue ?? "?"
                     sig = "glob:\(pat)"
+                case "grep":
+                    let pat = input["pattern"]?.stringValue ?? "?"
+                    let path = input["path"]?.stringValue ?? ""
+                    let inc = input["include"]?.stringValue ?? ""
+                    sig = "grep:\(pat):\(path):\(inc)"
                 case "load_skill":
                     let sk = input["name"]?.stringValue ?? "?"
                     sig = "load_skill:\(sk)"
@@ -140,31 +189,72 @@ struct InvestigationStallTracker {
                 let count = (exactSignatures[sig] ?? 0) + 1
                 exactSignatures[sig] = count
                 if count >= 2 {
+                    totalRepeatedLookups += 1
                     duplicateLabels.append("\(ContextCompactor.describeToolCall(name, input)) ×\(count)")
                 }
-            } else {
+            } else if !isError {
                 sawAction = true
             }
         }
 
-        if sawAction {
-            reset()
-            return nil
+        var escalation: Escalation? = nil
+        if consecutiveIdenticalRounds >= 3 {
+            escalation = Escalation(
+                reason: "检测到连续 \(consecutiveIdenticalRounds) 轮完全相同的工具调用（疑似死循环）",
+                summary: "\(String(callSummary.prefix(140))) ×\(consecutiveIdenticalRounds)",
+                isProlongedInvestigation: false
+            )
         }
-        guard sawInvestigation else { return nil }
+
+        if sawAction {
+            resetInvestigation()
+            if consecutiveIdenticalRounds >= 2 {
+                let warn = """
+                <stall-guard>
+                Identical tool call repeated \(consecutiveIdenticalRounds) rounds in a row (\(callSummary)).
+                Do NOT repeat the exact same call without changing inputs or addressing the underlying cause.
+                </stall-guard>
+                """
+                return Inspection(warning: warn, escalation: escalation)
+            }
+            return Inspection(warning: nil, escalation: escalation)
+        }
+        guard sawInvestigation else {
+            if consecutiveIdenticalRounds >= 2 {
+                let warn = """
+                <stall-guard>
+                Identical tool call repeated \(consecutiveIdenticalRounds) rounds in a row (\(callSummary)).
+                Advance to the next concrete action instead of repeating the same call.
+                </stall-guard>
+                """
+                return Inspection(warning: warn, escalation: escalation)
+            }
+            return Inspection(warning: nil, escalation: escalation)
+        }
         if todoAdvanced {
             consecutiveReadOnlyRounds = max(0, consecutiveReadOnlyRounds - 2)
         } else {
             consecutiveReadOnlyRounds += 1
         }
 
+        if escalation == nil && consecutiveReadOnlyRounds >= 20 && totalRepeatedLookups >= 3 {
+            escalation = Escalation(
+                reason: "已连续 \(consecutiveReadOnlyRounds) 轮只读探索且多次重读相同内容（疑似调查循环）",
+                summary: "连续 \(consecutiveReadOnlyRounds) 轮只读探索 · 重复查阅 \(totalRepeatedLookups) 次",
+                isProlongedInvestigation: true
+            )
+        }
+
         let prolongedStall = consecutiveReadOnlyRounds >= 8 && (consecutiveReadOnlyRounds - 8) % 6 == 0
-        guard !duplicateLabels.isEmpty || prolongedStall else { return nil }
+        guard !duplicateLabels.isEmpty || prolongedStall || consecutiveIdenticalRounds >= 2 else {
+            return Inspection(warning: nil, escalation: escalation)
+        }
 
         var reasons: [String] = []
         if !duplicateLabels.isEmpty { reasons.append("repeated lookups: \(duplicateLabels.joined(separator: ", "))") }
+        else if consecutiveIdenticalRounds >= 2 { reasons.append("identical call repeated \(consecutiveIdenticalRounds)x: \(callSummary)") }
         if consecutiveReadOnlyRounds >= 8 { reasons.append("\(consecutiveReadOnlyRounds) consecutive read-only rounds without edits") }
-        return """
+        let warning = """
         <stall-guard>
         Repetitive or prolonged investigation detected (\(reasons.joined(separator: "; "))).
         Do NOT re-read files or re-run searches you already inspected.
@@ -174,6 +264,7 @@ struct InvestigationStallTracker {
         If no concrete blocker remains, proceed immediately to edit_file / write_file (or give your final answer if no code edit is needed).
         </stall-guard>
         """
+        return Inspection(warning: warning, escalation: escalation)
     }
 }
 
@@ -203,6 +294,13 @@ final class AgentRunner {
         todo.onChange = { [weak self] items in self?.observer?(.todosChanged(items)) }
         goal.blockCap = harness.settings.goalBlockCap
         harness.track(self)
+    }
+
+    static func isResumablePauseNotice(_ text: String) -> Bool {
+        text.hasPrefix("已达到最大轮数")
+            || (text.contains("达到 token 上限") && text.contains("已暂停"))
+            || (text.contains("死循环") && text.contains("已暂停"))
+            || (text.contains("调查循环") && text.contains("已暂停"))
     }
 
     var name: String { config.name }
@@ -278,6 +376,7 @@ final class AgentRunner {
         var turns = 0
         var advanceTurn = true
         var sentInitialTodoReminder = false
+        var doomLoopBypassed = false
         var stallTracker = InvestigationStallTracker()
         stallTracker.lastCompletedTodos = todo.items.filter { $0.status == "completed" }.count
         var finalText = ""
@@ -287,21 +386,21 @@ final class AgentRunner {
             append(ChatMessage.user("[Continue] Resume from your summary above and proceed directly with the next concrete step.", synthetic: true))
         }
 
-        while true {
+        runLoop: while true {
             try Task.checkCancellation()
             if advanceTurn {
                 turns += 1
-                if turns > config.maxTurns {
-                    if let handoff = await generateTurnLimitHandoff() {
+                if config.maxTurns > 0 && turns > config.maxTurns {
+                    if let handoff = await generatePauseHandoff(reasonPrompt: "[Turn limit reached] You have reached the \(config.maxTurns)-turn limit for this run.") {
                         append(ChatMessage.assistant(handoff))
                         finalText = handoff
                     } else {
                         finalText = "Stopped after \(config.maxTurns) turns."
                     }
                     emit(.notice("已达到最大轮数 \(config.maxTurns)，停止"))
-                    break
+                    break runLoop
                 }
-                emit(.roundStarted(turns, limit: config.maxTurns))
+                emit(.roundStarted(turns, limit: max(0, config.maxTurns)))
             }
             advanceTurn = true
 
@@ -412,11 +511,13 @@ final class AgentRunner {
             }
 
             var results: [ContentBlock] = []
+            var executedCalls: [(id: String, name: String, input: JSONValue, isError: Bool)] = []
             var toolImages: [ImageRef] = []
             var usedTodo = false
             for (id, name, input) in calls {
                 if Task.isCancelled {
                     results.append(.toolResult(toolUseId: id, content: "Error: cancelled by user", isError: true))
+                    executedCalls.append((id: id, name: name, input: input, isError: true))
                     continue
                 }
                 let info = ToolCallInfo(id: id, name: name, input: input, agentName: config.name, cwd: cwd, sessionID: effectiveRootSessionID)
@@ -442,6 +543,7 @@ final class AgentRunner {
                 if name == "todo_write" { usedTodo = true }
                 emit(.toolFinished(id: id, name: name, output: output, isError: isError))
                 results.append(.toolResult(toolUseId: id, content: output, isError: isError))
+                executedCalls.append((id: id, name: name, input: effective.input, isError: isError))
             }
             results += toolImages.map { ContentBlock.image($0) }
             roundsSinceTodo = usedTodo ? 0 : roundsSinceTodo + 1
@@ -453,10 +555,54 @@ final class AgentRunner {
                 sentInitialTodoReminder = true
             }
             let completedTodos = todo.items.filter { $0.status == "completed" }.count
-            if let stallWarning = stallTracker.recordRound(calls: calls, completedTodos: completedTodos) {
+            let inspection = stallTracker.recordRound(calls: executedCalls, completedTodos: completedTodos)
+            if let stallWarning = inspection.warning {
                 results.append(.text(stallWarning))
             }
             append(ChatMessage(role: .user, blocks: results))
+
+            if harness.settings.doomLoopProtection, !doomLoopBypassed, let esc = inspection.escalation {
+                let severe = stallTracker.consecutiveIdenticalRounds >= 4 || esc.isProlongedInvestigation
+                if config.interactive, let handler = harness.approvalHandler,
+                   (harness.settings.permissionMode == .ask || severe) {
+                    let req = ApprovalRequest(
+                        agentName: config.name,
+                        toolName: "doom_loop",
+                        input: ["command": .string(esc.summary)],
+                        reason: esc.reason,
+                        sessionID: effectiveRootSessionID,
+                        workspacePath: harness.workspace.path
+                    )
+                    switch await handler(req) {
+                    case .allowOnce:
+                        stallTracker.acknowledgeEscalation()
+                    case .allowAlways:
+                        doomLoopBypassed = true
+                        stallTracker.acknowledgeEscalation()
+                    case .deny:
+                        try Task.checkCancellation()
+                        let pauseNotice = esc.isProlongedInvestigation ? "检测到重复调查循环，已暂停" : "检测到重复调用死循环，已暂停"
+                        if let handoff = await generatePauseHandoff(reasonPrompt: "[Loop guard] Execution was paused due to repetitive calls (\(esc.summary)).") {
+                            append(ChatMessage.assistant(handoff))
+                            finalText = handoff
+                        } else {
+                            finalText = pauseNotice
+                        }
+                        emit(.notice(pauseNotice))
+                        break runLoop
+                    }
+                } else if severe && (config.maxTurns <= 0 || !config.interactive) {
+                    let pauseNotice = esc.isProlongedInvestigation ? "检测到重复调查循环，已自动暂停" : "检测到重复调用死循环，已自动暂停"
+                    if let handoff = await generatePauseHandoff(reasonPrompt: "[Loop guard] Execution was paused automatically due to repetitive calls (\(esc.summary)).") {
+                        append(ChatMessage.assistant(handoff))
+                        finalText = handoff
+                    } else {
+                        finalText = pauseNotice
+                    }
+                    emit(.notice(pauseNotice))
+                    break runLoop
+                }
+            }
 
             if compactRequested {
                 compactRequested = false
@@ -476,15 +622,15 @@ final class AgentRunner {
         return finalText
     }
 
-    /// Requests one final tool-free handoff summary when the turn budget is exhausted mid-work,
+    /// Requests one final tool-free handoff summary when execution pauses mid-work (turn limit or loop guard),
     /// so the user sees confirmed findings and can resume cleanly instead of a blank cutoff.
-    private func generateTurnLimitHandoff() async -> String? {
+    private func generatePauseHandoff(reasonPrompt: String) async -> String? {
         guard config.role == .main,
               let provider = harness.provider,
               messages.last?.role != .assistant else { return nil }
         let base = await harness.compactor.prepare(messages, activeRequest: activeRequest)
         let prompt = ChatMessage.user(
-            "[Turn limit reached] You have reached the \(config.maxTurns)-turn limit for this run. Without calling any tools, write a concise handoff summary in the user's language: (1) confirmed findings and any files modified so far, and (2) the exact next concrete step to resume from.",
+            "\(reasonPrompt) Without calling any tools, write a concise handoff summary in the user's language: (1) confirmed findings and any files modified so far, and (2) the exact next concrete step to resume from.",
             synthetic: true
         )
         let req = ModelRequest(

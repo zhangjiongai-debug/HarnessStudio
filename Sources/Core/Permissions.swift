@@ -59,8 +59,8 @@ struct PermissionPolicy {
 
     static let denyList = ["rm -rf /", "rm -rf ~", "sudo ", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda", ":(){ :|:& };:"]
     static let destructiveFragments = ["rm ", "> /etc/", "chmod 777", "git push --force", "git reset --hard", "git clean -f"]
-    static let pathTools: Set<String> = ["read_file", "read_image", "write_file", "edit_file"]
-    static let readOnlyTools: Set<String> = ["read_file", "read_image", "glob", "list_tasks", "get_task", "load_skill", "todo_write", "list_crons",
+    static let pathTools: Set<String> = ["read_file", "read_image", "write_file", "edit_file", "grep"]
+    static let readOnlyTools: Set<String> = ["read_file", "read_image", "glob", "grep", "list_tasks", "get_task", "load_skill", "todo_write", "list_crons",
                                              "list_teammates", "check_background", "compact", "task", "memory_search", "goal_status"]
 
     static func checkDenyList(_ command: String) -> String? {
@@ -97,10 +97,10 @@ struct PermissionPolicy {
         }
         // Gate 2: rules.
         var reason: String?
-        if Self.pathTools.contains(tool), let p = input["path"]?.stringValue {
-            let url = PathTools.resolve(p, cwd: cwd)
+        if Self.pathTools.contains(tool), let raw = input["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let url = PathTools.resolve(raw, cwd: cwd)
             if !PathTools.isInside(url, root: workspace) && !PathTools.isInside(url, root: cwd) {
-                reason = (tool == "read_file" || tool == "read_image") ? "读取工作区之外的文件" : "写入工作区之外的文件"
+                reason = (tool == "read_file" || tool == "read_image" || tool == "grep") ? "读取工作区之外的文件" : "写入工作区之外的文件"
             }
         }
         if tool == "bash" || tool == "background_run", Self.isDestructive(input["command"]?.stringValue ?? "") {

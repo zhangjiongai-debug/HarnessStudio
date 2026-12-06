@@ -5,10 +5,19 @@ struct HarnessSettings: Codable, Equatable {
     var memoryEnabled = true
     var autoExtractMemory = true
     var contextCharLimit = 100_000
-    var maxTurns = 80
+    /// False by default: interactive main sessions run without a fixed turn ceiling and rely on loop/stall guards.
+    var limitTurns = false
+    var maxTurns = 120
+    /// Independent hard turn ceiling for unattended background/isolated cron runs.
+    var backgroundMaxTurns = 80
+    var doomLoopProtection = true
     var goalBlockCap = 8
     var autoWake = true
     var shellHooksEnabled = true
+
+    var effectiveInteractiveMaxTurns: Int {
+        limitTurns ? max(1, maxTurns) : 0
+    }
 
     init() {}
 
@@ -20,7 +29,10 @@ struct HarnessSettings: Codable, Equatable {
         memoryEnabled = try c.decodeIfPresent(Bool.self, forKey: .memoryEnabled) ?? d.memoryEnabled
         autoExtractMemory = try c.decodeIfPresent(Bool.self, forKey: .autoExtractMemory) ?? d.autoExtractMemory
         contextCharLimit = try c.decodeIfPresent(Int.self, forKey: .contextCharLimit) ?? d.contextCharLimit
+        limitTurns = try c.decodeIfPresent(Bool.self, forKey: .limitTurns) ?? d.limitTurns
         maxTurns = try c.decodeIfPresent(Int.self, forKey: .maxTurns) ?? d.maxTurns
+        backgroundMaxTurns = try c.decodeIfPresent(Int.self, forKey: .backgroundMaxTurns) ?? d.backgroundMaxTurns
+        doomLoopProtection = try c.decodeIfPresent(Bool.self, forKey: .doomLoopProtection) ?? d.doomLoopProtection
         goalBlockCap = try c.decodeIfPresent(Int.self, forKey: .goalBlockCap) ?? d.goalBlockCap
         autoWake = try c.decodeIfPresent(Bool.self, forKey: .autoWake) ?? d.autoWake
         shellHooksEnabled = try c.decodeIfPresent(Bool.self, forKey: .shellHooksEnabled) ?? d.shellHooksEnabled
@@ -232,7 +244,8 @@ final class Harness {
         var cfg = RunnerConfig()
         cfg.name = "cron-\(job.id)"
         cfg.role = .main
-        cfg.maxTurns = settings.maxTurns
+        cfg.maxTurns = max(5, settings.backgroundMaxTurns)
+        cfg.interactive = false
         cfg.useMemory = true
         cfg.autoExtractMemory = false
         cfg.stream = false
@@ -309,7 +322,8 @@ final class Harness {
             parts.append("""
             Planning: for multi-step work, publish the steps with todo_write before investigating. Use the user's language. Mark each finished step completed and the next one in_progress as you advance.
             Investigation: before calling tools, briefly state in text what you already confirmed and what specific gap the next call resolves. Do not re-read the same file range or re-run searches already confirmed; once you have enough facts to implement the change, edit the code and verify.
-            Subagents: use `task` to delegate an isolated subtask; it runs with fresh context and returns only its summary.
+            Efficiency: batch independent read-only lookups (grep, glob, read_file) in the same turn rather than one tool call per turn. Prefer the native `grep` tool over shell grep/rg, read complete relevant sections (200-400 lines) instead of tiny slices, and pass `edits=[...]` to `edit_file` when making multiple replacements in the same file.
+            Subagents: use `task` to delegate an isolated subtask or broad multi-file search; it runs with fresh context and returns only its summary.
             Task graph: durable or dependency-ordered work goes in create_task/update_task/claim_task/complete_task (stored in .tasks/).
             Background: for slow commands call bash with run_in_background=true; results arrive later in <background-results>.
             Scheduling: schedule_cron runs a prompt on a 5-field cron schedule (default mode='isolated' runs each trigger in a clean headless context; mode='session' posts into the current session).
@@ -317,7 +331,7 @@ final class Harness {
             Context: call `compact` when the conversation gets long.
             """)
         case .subagent:
-            parts.append("You are a subagent at \(workspace.path). Environment: \(Self.environmentLine). Complete the given task with tools, then reply with a concise summary of what you found or did. Do not ask questions.")
+            parts.append("You are a subagent at \(workspace.path). Environment: \(Self.environmentLine). Complete the given task with tools (batching independent grep/glob/read_file calls in the same turn when possible), then reply with a concise summary of what you found or did. Do not ask questions.")
         case .teammate:
             parts.append("You are a teammate agent working in \(runner.cwd.path). Environment: \(Self.environmentLine).")
         }
@@ -339,12 +353,16 @@ final class Harness {
             if let g = runner.goal.condition { parts.append("Active goal (an independent evaluator checks it when you stop): \(g)") }
             if !runner.todo.items.isEmpty { parts.append("Current todos:\n\(runner.todo.render())") }
         }
-        if let t = turnInfo, t.limit > 0 {
-            let remaining = max(0, t.limit - t.current)
-            if t.current >= max(t.limit - 2, (t.limit * 4) / 5 + 1) {
-                parts.append("Turn budget warning: round \(t.current) of \(t.limit) (\(remaining) remaining). Stop open-ended exploration now; complete pending edits/checks or summarize confirmed state and next steps.")
+        if let t = turnInfo {
+            if t.limit > 0 {
+                let remaining = max(0, t.limit - t.current)
+                if t.current >= max(t.limit - 2, (t.limit * 4) / 5 + 1) {
+                    parts.append("Turn budget warning: round \(t.current) of \(t.limit) (\(remaining) remaining). Stop open-ended exploration now; complete pending edits/checks or summarize confirmed state and next steps.")
+                } else {
+                    parts.append("Turn budget: round \(t.current) of \(t.limit).")
+                }
             } else {
-                parts.append("Turn budget: round \(t.current) of \(t.limit).")
+                parts.append("Turn: round \(t.current).")
             }
         }
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm (zzz)"
@@ -401,7 +419,7 @@ final class Harness {
         cfg.maxTurns = 30
         cfg.useMemory = false
         cfg.stream = false
-        cfg.onlyTools = ["bash", "read_file", "read_image", "write_file", "edit_file", "glob", "load_skill", "check_background"]
+        cfg.onlyTools = ["bash", "read_file", "read_image", "write_file", "edit_file", "glob", "grep", "load_skill", "check_background"]
         cfg.rootSessionID = parent.rootSessionID ?? parent.sessionID
         cfg.rootAgentName = parent.rootAgentName ?? rootAgent(parent.agentName)
         let sub = AgentRunner(harness: self, config: cfg)

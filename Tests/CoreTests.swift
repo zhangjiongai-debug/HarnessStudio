@@ -94,6 +94,7 @@ struct CoreTests {
         await testImageCompactionAndReadImage()
         await testProfileMaxTokensAndTruncationRecovery()
         await testArchiveDigestStallGuardAndTurnHandoff()
+        await testUnlimitedTurnsDoomLoopGrepAndMultiEdit()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -1817,6 +1818,168 @@ struct CoreTests {
         let resumedOut = (try? await rHandoff.run(nil)) ?? ""
         check(resumedOut == "已完成后续修改。" && rHandoff.messages.contains { $0.text.contains("[Continue]") },
               "Turn handoff: run(nil) injects [Continue] after handoff summary and finishes cleanly")
+    }
+
+    static func testUnlimitedTurnsDoomLoopGrepAndMultiEdit() async {
+        // 1. Settings defaults & legacy upgrade: interactive sessions default to unlimited (0), background crons stay bounded.
+        let freshSettings = HarnessSettings()
+        check(freshSettings.limitTurns == false && freshSettings.effectiveInteractiveMaxTurns == 0 && freshSettings.backgroundMaxTurns == 80,
+              "HarnessSettings: interactive turns unlimited by default while backgroundMaxTurns defaults to 80")
+        let upgraded = try? JSONDecoder().decode(HarnessSettings.self, from: Data(#"{"permissionMode":"ask","maxTurns":80}"#.utf8))
+        check(upgraded?.limitTurns == false && upgraded?.effectiveInteractiveMaxTurns == 0 && upgraded?.maxTurns == 80,
+              "HarnessSettings: legacy config with maxTurns=80 upgrades seamlessly to unlimited interactive turns")
+        var cappedSettings = HarnessSettings()
+        cappedSettings.limitTurns = true
+        cappedSettings.maxTurns = 150
+        check(cappedSettings.effectiveInteractiveMaxTurns == 150, "HarnessSettings: enabling limitTurns enforces configured maxTurns")
+
+        // 2. Native grep tool + multi-edit edit_file atomicity + readOnly permission compatibility.
+        let hTools = makeHarness("grep-multiedit", provider: nil, mode: .readOnly)
+        let subDir = hTools.workspace.appendingPathComponent("Sources/Feature")
+        try? FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+        let targetSwift = subDir.appendingPathComponent("Alpha.swift")
+        try? """
+        import Foundation
+        struct Alpha {
+            func greet() -> String { "hello" }
+            func count() -> Int { 1 }
+        }
+        """.write(to: targetSwift, atomically: true, encoding: .utf8)
+        try? "ignored\n".write(to: subDir.appendingPathComponent("notes.txt"), atomically: true, encoding: .utf8)
+        let buildDir = hTools.workspace.appendingPathComponent(".build")
+        try? FileManager.default.createDirectory(at: buildDir, withIntermediateDirectories: true)
+        try? "func greet() -> String { \"build\" }\n".write(to: buildDir.appendingPathComponent("Generated.swift"), atomically: true, encoding: .utf8)
+
+        let ctx = ToolContext(cwd: hTools.workspace, agentName: "lead")
+        let (grepOut, grepErr) = await hTools.registry.dispatch("grep", input: ["pattern": "func greet(", "include": "*.swift", "context": 1], context: ctx)
+        check(!grepErr && grepOut.contains("Sources/Feature/Alpha.swift:3:") && !grepOut.contains("Generated.swift"),
+              "grep: searches nested *.swift, skips .build, and falls back to literal match on unescaped '('")
+
+        let roPolicy = PermissionPolicy(workspace: hTools.workspace, mode: .readOnly)
+        check(roPolicy.evaluate(tool: "grep", input: ["pattern": "Alpha"], cwd: hTools.workspace, mutating: false) == .allow,
+              "Permissions: grep allowed in readOnly mode inside workspace")
+        let askPolicy = PermissionPolicy(workspace: hTools.workspace, mode: .ask)
+        if case .ask(let reason) = askPolicy.evaluate(tool: "grep", input: ["pattern": "root", "path": "/etc"], cwd: hTools.workspace, mutating: false) {
+            check(reason.contains("读取工作区之外"), "Permissions: grep outside workspace asks for read approval")
+        } else {
+            check(false, "Permissions: grep outside workspace should ask")
+        }
+
+        // Switch to autoApprove to test atomic multi-edit edit_file.
+        hTools.settings.permissionMode = .autoApprove
+        let (_, badBatchErr) = await hTools.registry.dispatch("edit_file", input: [
+            "path": "Sources/Feature/Alpha.swift",
+            "edits": [
+                ["old_text": "\"hello\"", "new_text": "\"partial\""],
+                ["old_text": "DOES_NOT_EXIST", "new_text": "2"],
+            ],
+        ], context: ctx)
+        let untouched = (try? String(contentsOf: targetSwift, encoding: .utf8)) ?? ""
+        check(badBatchErr && untouched.contains("\"hello\"") && !untouched.contains("\"partial\""),
+              "edit_file: failed batch edit rolls back atomically without writing partial changes")
+
+        let (goodBatchOut, goodBatchErr) = await hTools.registry.dispatch("edit_file", input: [
+            "path": "Sources/Feature/Alpha.swift",
+            "edits": [
+                ["old_text": "\"hello\"", "new_text": "\"hi\""],
+                ["old_text": "{ 1 }", "new_text": "{ 42 }"],
+            ],
+        ], context: ctx)
+        let updatedText = (try? String(contentsOf: targetSwift, encoding: .utf8)) ?? ""
+        check(!goodBatchErr && goodBatchOut.contains("(2 edits)") && updatedText.contains("\"hi\"") && updatedText.contains("{ 42 }"),
+              "edit_file: applies multiple edits in a single atomic call")
+
+        // 3. Unlimited interactive run (maxTurns = 0) advances cleanly with distinct steps and no false budget warning.
+        var stepIdx = 0
+        let distinctMock = MockProvider(handler: { req in
+            stepIdx += 1
+            if stepIdx == 1 {
+                check(req.system.contains("Turn: round 1.") && !req.system.contains("Turn budget"),
+                      "Unlimited turns: system prompt reports round without fixed ceiling")
+            }
+            if stepIdx <= 5 {
+                return MockProvider.tool("grep", ["pattern": .string("step_\(stepIdx)")], id: "ug_\(stepIdx)")
+            }
+            return MockProvider.text("All steps done.")
+        })
+        let hUnlimited = makeHarness("unlimited-run", provider: distinctMock)
+        var unlimitedCfg = RunnerConfig()
+        unlimitedCfg.maxTurns = 0
+        let rUnlimited = AgentRunner(harness: hUnlimited, config: unlimitedCfg)
+        var observedLimits: [Int] = []
+        rUnlimited.observer = { event in if case .roundStarted(_, let limit) = event { observedLimits.append(limit) } }
+        let unlimOut = (try? await rUnlimited.run("multi step")) ?? ""
+        check(unlimOut == "All steps done." && observedLimits == [0, 0, 0, 0, 0, 0],
+              "Unlimited turns: completes multi-round work with limit=0")
+
+        // 4. Doom-loop approval in .ask mode: 3 identical calls ask user; allowOnce continues, deny pauses resumably.
+        var askRound = 0
+        let doomAskMock = MockProvider(handler: { req in
+            askRound += 1
+            if req.tools.isEmpty {
+                return MockProvider.text("已暂停重复调用，等待下一步指示。")
+            }
+            if askRound <= 3 || (askRound >= 5 && askRound <= 7) {
+                return MockProvider.tool("grep", ["pattern": "same_symbol"], id: "dl_\(askRound)")
+            }
+            if askRound == 4 {
+                // After allowOnce, agent tries one different lookup before looping again in rounds 5..7.
+                return MockProvider.tool("grep", ["pattern": "other_symbol"], id: "dl_other")
+            }
+            return MockProvider.text("unreachable")
+        })
+        let hDoomAsk = makeHarness("doom-ask", provider: doomAskMock, mode: .ask)
+        var doomApprovals: [ApprovalRequest] = []
+        hDoomAsk.approvalHandler = { req in
+            doomApprovals.append(req)
+            return doomApprovals.count == 1 ? .allowOnce : .deny
+        }
+        var doomAskCfg = RunnerConfig()
+        doomAskCfg.maxTurns = 0
+        let rDoomAsk = AgentRunner(harness: hDoomAsk, config: doomAskCfg)
+        var doomNotices: [String] = []
+        rDoomAsk.observer = { event in if case .notice(let n) = event { doomNotices.append(n) } }
+        let doomPausedOut = (try? await rDoomAsk.run("find symbol")) ?? ""
+        check(doomApprovals.count == 2 && doomApprovals[0].toolName == "doom_loop",
+              "Doom-loop guard: asks via approvalHandler on 3 consecutive identical calls")
+        check(doomPausedOut == "已暂停重复调用，等待下一步指示。"
+              && doomNotices.last.map { AgentRunner.isResumablePauseNotice($0) } == true,
+              "Doom-loop guard: denying doom_loop writes handoff summary and emits resumable pause notice")
+
+        // 5. Unlimited headless/autoApprove without approvalHandler still auto-pauses on severe doom loop (4x identical).
+        var headlessCalls = 0
+        let headlessLoopMock = MockProvider(handler: { req in
+            headlessCalls += 1
+            if req.tools.isEmpty { return MockProvider.text("自动暂停交接摘要。") }
+            return MockProvider.tool("grep", ["pattern": "stuck_forever"], id: "hl_\(headlessCalls)")
+        })
+        let hHeadless = makeHarness("doom-headless", provider: headlessLoopMock, mode: .autoApprove)
+        var headlessCfg = RunnerConfig()
+        headlessCfg.maxTurns = 0
+        let rHeadless = AgentRunner(harness: hHeadless, config: headlessCfg)
+        var headlessNotices: [String] = []
+        rHeadless.observer = { event in if case .notice(let n) = event { headlessNotices.append(n) } }
+        let headlessOut = (try? await rHeadless.run("loop forever")) ?? ""
+        check(headlessCalls == 5 && headlessOut == "自动暂停交接摘要。" && headlessNotices.last?.contains("死循环") == true,
+              "Doom-loop guard: unlimited run without approvalHandler auto-pauses after 4 identical tool rounds + 1 handoff call (got \(headlessCalls))")
+
+        // 6. Isolated cron uses backgroundMaxTurns independently when interactive sessions are unlimited.
+        var cronToolRounds = 0
+        let cronLoopMock = MockProvider(handler: { req in
+            if req.tools.isEmpty { return MockProvider.text("定时任务达到轮数上限小结。") }
+            cronToolRounds += 1
+            return MockProvider.tool("grep", ["pattern": .string("distinct_\(cronToolRounds)")], id: "cr_\(cronToolRounds)")
+        })
+        let hCron = makeHarness("cron-cap", provider: cronLoopMock, mode: .autoApprove)
+        hCron.settings.limitTurns = false
+        hCron.settings.backgroundMaxTurns = 6
+        if let cronJob = try? hCron.cron.schedule(cron: "*/5 * * * *", prompt: "check status", mode: .isolated) {
+            let rec = await hCron.runIsolatedCron(cronJob)
+            check(cronToolRounds == 6 && rec?.status == "completed" && rec?.summary.contains("定时任务达到轮数上限小结") == true,
+                  "Isolated cron: enforces backgroundMaxTurns=6 independently of unlimited interactive setting (got \(cronToolRounds))")
+        } else {
+            check(false, "Isolated cron: schedule failed")
+        }
     }
 }
 

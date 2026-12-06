@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func revealOrOpenMainWindow() {
         let windows = Self.mainWindows()
         if let window = windows.first {
+            MainWindowChrome.shared.cancelPendingHide()
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
             for extra in windows.dropFirst() { extra.orderOut(nil) }
@@ -64,39 +65,6 @@ enum MainWindowOpener {
     static let shared = Hook()
     final class Hook {
         var open: (() -> Void)?
-    }
-}
-
-/// Hide the main window on red-close / ⌘W instead of destroying it, so a later
-/// Dock click can order the same window front (and cannot create a second one).
-private final class MainWindowChrome: NSObject, NSWindowDelegate {
-    static let shared = MainWindowChrome()
-    private weak var window: NSWindow?
-    private weak var original: NSWindowDelegate?
-
-    func attach(to window: NSWindow) {
-        window.isReleasedWhenClosed = false
-        if self.window === window, window.delegate === self { return }
-        if window.delegate !== self {
-            original = window.delegate
-            window.delegate = self
-        }
-        self.window = window
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if original?.windowShouldClose?(sender) == false { return false }
-        sender.orderOut(nil)
-        return false
-    }
-
-    override func responds(to aSelector: Selector) -> Bool {
-        if super.responds(to: aSelector) { return true }
-        return original?.responds(to: aSelector) ?? false
-    }
-
-    override func forwardingTarget(for aSelector: Selector) -> Any? {
-        original
     }
 }
 

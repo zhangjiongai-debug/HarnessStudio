@@ -1255,6 +1255,8 @@ struct CoreTests {
         check(!MainWindowPolicy.shouldCreateWindow(existingCount: 1, openInFlight: false), "Reopen: reuses an existing window")
         check(!MainWindowPolicy.shouldCreateWindow(existingCount: 0, openInFlight: true), "Reopen: a second Dock click while opening does not create another window")
         check(!MainWindowPolicy.shouldCreateWindow(existingCount: 2, openInFlight: false), "Reopen: never creates when any main window already exists")
+        check(MainWindowPolicy.closeAction(isFullScreen: true) == .exitFullScreenThenHide, "Close: a fullscreen window exits fullscreen before hiding (no black screen)")
+        check(MainWindowPolicy.closeAction(isFullScreen: false) == .hideNow, "Close: a windowed window hides immediately")
     }
 
     static func testSidebarToggleLayout() {

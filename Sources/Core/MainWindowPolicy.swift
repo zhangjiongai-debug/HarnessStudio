@@ -26,4 +26,17 @@ enum MainWindowPolicy {
     static func shouldCreateWindow(existingCount: Int, openInFlight: Bool) -> Bool {
         existingCount == 0 && !openInFlight
     }
+
+    enum CloseAction: Equatable {
+        /// The window is in a normal space: hiding it immediately is correct.
+        case hideNow
+        /// A fullscreen window owns a Space. Ordering it out first leaves that
+        /// Space on screen as a black hole, so exit fullscreen and hide only
+        /// once the transition has finished.
+        case exitFullScreenThenHide
+    }
+
+    static func closeAction(isFullScreen: Bool) -> CloseAction {
+        isFullScreen ? .exitFullScreenThenHide : .hideNow
+    }
 }

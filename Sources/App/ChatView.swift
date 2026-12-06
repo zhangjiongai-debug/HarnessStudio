@@ -231,12 +231,23 @@ struct ChatView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 let record = session.record
-                if record.messages.isEmpty && record.notices.isEmpty && record.progress == nil {
+                if record.messages.isEmpty && record.notices.isEmpty && record.progress == nil && session.compactStartedAt == nil {
                     emptyState
                 } else {
                     if let request = record.messages.last(where: { $0.isTaskAnchor }) {
                         Text(request.taskRequest).font(.headline).textSelection(.enabled)
                         ForEach(request.taskImages, id: \.path) { AttachmentThumb(ref: $0, side: 120) }
+                    }
+                    if let compactStart = session.compactStartedAt {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在压缩上下文…")
+                            TimelineView(.periodic(from: compactStart, by: 1)) { tick in
+                                Text(SessionController.durationText(since: compactStart, to: tick.date))
+                            }
+                        }
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                     }
                     if let run = record.progress {
                         HStack {
@@ -921,7 +932,7 @@ struct DetailTimeline<Placeholder: View>: View {
         let res = results
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                if items.isEmpty && !session.isRunning { placeholder() }
+                if items.isEmpty && !session.isRunning && session.compactStartedAt == nil { placeholder() }
                 if items.count > visibleCount {
                     Button("显示更早的记录") { visibleCount += 24 }
                 }
@@ -933,6 +944,17 @@ struct DetailTimeline<Placeholder: View>: View {
                         let resumable = isLatest && !session.isRunning && ChatView.isResumablePauseNotice(notice.text)
                         NoticeRow(text: notice.text, date: notice.date, onContinue: resumable ? { session.continueRun() } : nil)
                     }
+                }
+                if let compactStart = session.compactStartedAt {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在压缩上下文…")
+                        TimelineView(.periodic(from: compactStart, by: 1)) { tick in
+                            Text(SessionController.durationText(since: compactStart, to: tick.date))
+                        }
+                    }
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
                 }
                 if session.isRunning {
                     StreamingView(stream: session.stream, known: Set(session.record.messages.flatMap { $0.toolUses.map(\.id) }))

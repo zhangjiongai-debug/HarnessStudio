@@ -585,7 +585,7 @@ struct SidebarView: View {
             }
     }
 
-    /// 「更多…」/「收起」行，用于在每个工作区下展开或收起全部会话。
+    /// 「…」/「收起」行：折叠时只显示深灰底的省略号，展开后显示「收起」。
     @ViewBuilder
     private func sessionListToggleRow(_ ws: String, total: Int, expanded: Bool) -> some View {
         Button {
@@ -594,17 +594,23 @@ struct SidebarView: View {
             }
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: expanded ? "chevron.up" : "ellipsis")
-                    .font(.system(size: 10, weight: .semibold))
-                    .frame(width: 12)
-                Text(expanded ? "收起" : "更多…")
-                    .font(.callout)
-                if !expanded {
-                    Text("共 \(total) 个")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                if expanded {
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(width: 12)
+                    Text("收起")
+                        .font(.callout)
+                    Spacer(minLength: 0)
+                } else {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 11, weight: .semibold))
+                        .frame(width: 26, height: 16)
+                        .background(
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(Color.gray.opacity(0.3))
+                        )
+                    Spacer(minLength: 0)
                 }
-                Spacer(minLength: 0)
             }
             .foregroundStyle(.secondary)
             .padding(.horizontal, 8)

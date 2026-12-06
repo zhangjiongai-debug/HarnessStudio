@@ -630,6 +630,8 @@ final class SessionStream: ObservableObject {
 final class SessionController: ObservableObject, Identifiable {
     @Published var record: SessionRecord
     @Published var isRunning = false
+    /// 非 nil 表示正在压缩上下文，用于展示进行中提示与实时耗时。
+    @Published var compactStartedAt: Date?
     let stream = SessionStream()
     @Published var queued: [UserInput] = []
     unowned let app: AppModel
@@ -801,12 +803,15 @@ final class SessionController: ObservableObject, Identifiable {
             save()
             return true
         case "/compact":
-            guard !isRunning else { return true }
+            guard !isRunning, compactStartedAt == nil else { return true }
+            let started = Date()
+            compactStartedAt = started
             Task { @MainActor in
                 let ms = await sessionHarness.compactor.compactHistory(runner.messages, activeRequest: runner.activeRequest, label: "Manual compact")
                 runner.messages = ms
                 record.messages = ms
-                record.notices.append(ChatNotice(text: "已手动压缩上下文"))
+                record.notices.append(ChatNotice(text: "上下文压缩完成（\(Self.durationText(since: started))）"))
+                compactStartedAt = nil
                 save()
             }
             return true
@@ -823,6 +828,13 @@ final class SessionController: ObservableObject, Identifiable {
         default:
             return false
         }
+    }
+
+    /// 压缩耗时的人类可读文本，例如「用时 12 秒」「用时 1 分 03 秒」。
+    static func durationText(since start: Date, to end: Date = Date()) -> String {
+        let seconds = max(0, Int(end.timeIntervalSince(start)))
+        if seconds < 60 { return "用时 \(seconds) 秒" }
+        return String(format: "用时 %d 分 %02d 秒", seconds / 60, seconds % 60)
     }
 
     func setGoal(_ text: String?) {

@@ -119,7 +119,8 @@ struct ChatView: View {
                     }
                     if let notice = record.notices.last(where: { $0.visibleInProgress }),
                        notice.date >= (record.progress?.startedAt ?? .distantPast) {
-                        NoticeRow(text: notice.text, date: notice.date)
+                        let resumable = !session.isRunning && Self.isResumablePauseNotice(notice.text)
+                        NoticeRow(text: notice.text, date: notice.date, onContinue: resumable ? { session.continueRun() } : nil)
                     }
                 }
             }
@@ -131,6 +132,10 @@ struct ChatView: View {
     private func elapsed(from start: Date, to end: Date) -> some View {
         let seconds = max(0, Int(end.timeIntervalSince(start)))
         return Text("耗时 " + String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
+    }
+
+    static func isResumablePauseNotice(_ text: String) -> Bool {
+        text.hasPrefix("已达到最大轮数") || (text.contains("达到 token 上限") && text.contains("已暂停"))
     }
 
     private var subtitle: String {
@@ -709,7 +714,10 @@ struct DetailTimeline<Placeholder: View>: View {
                 ForEach(items.suffix(visibleCount)) { item in
                     switch item {
                     case .message(let message): MessageView(message: message, results: res, session: session)
-                    case .notice(let notice): NoticeRow(text: notice.text, date: notice.date)
+                    case .notice(let notice):
+                        let isLatest = notice.id == session.record.notices.last?.id
+                        let resumable = isLatest && !session.isRunning && ChatView.isResumablePauseNotice(notice.text)
+                        NoticeRow(text: notice.text, date: notice.date, onContinue: resumable ? { session.continueRun() } : nil)
                     }
                 }
                 if session.isRunning {
@@ -727,10 +735,15 @@ struct DetailTimeline<Placeholder: View>: View {
 struct NoticeRow: View {
     var text: String
     var date: Date
+    var onContinue: (() -> Void)? = nil
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Image(systemName: "info.circle").foregroundStyle(.secondary)
             Text(text).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            if let onContinue {
+                Button("继续运行", action: onContinue)
+                    .controlSize(.small)
+            }
             Spacer()
             Text(date, format: .dateTime.hour().minute().second()).font(.caption2).foregroundStyle(.tertiary)
         }
@@ -805,6 +818,7 @@ struct MessageView: View {
         if t.hasPrefix("[Max tokens reached]") { return "输出截断续跑" }
         if t.hasPrefix("[Context compacted]") || t.hasPrefix("[Reactive compact]") || t.hasPrefix("[Compacted on request]") || t.hasPrefix("[Manual compact]") { return "上下文摘要" }
         if t.range(of: #"^\[\d+ messages archived"#, options: .regularExpression) != nil { return "已归档" }
+        if t.hasPrefix("[Continue]") { return "继续执行" }
         if t.hasPrefix("[Scheduled") { return "定时任务" }
         return "系统注入"
     }

@@ -38,15 +38,57 @@ enum AnthropicCodec {
         }
     }
 
+    /// Extracts a concise trailing conclusion when a model puts all reasoning in `thinking`
+    /// and emits tool calls without any `text` block (preventing total amnesia on replay).
+    static func condensedThinkingNote(_ thinking: String, maxChars: Int = 320) -> String? {
+        let paragraphs = thinking
+            .components(separatedBy: "\n\n")
+            .map { $0.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !paragraphs.isEmpty else { return nil }
+        var picked: [String] = []
+        var total = 0
+        for p in paragraphs.reversed() {
+            if picked.isEmpty {
+                let clipped = p.count > maxChars ? String(p.suffix(maxChars)) : p
+                picked.append(clipped)
+                total += clipped.count
+            } else if total + 3 + p.count <= maxChars {
+                picked.append(p)
+                total += 3 + p.count
+            } else {
+                break
+            }
+        }
+        let joined = picked.reversed().joined(separator: " | ")
+        return joined.isEmpty ? nil : "[Reasoning note] \(joined)"
+    }
+
     /// Merges consecutive same-role messages (the API requires alternation) and orders
     /// tool_result blocks first, then images, then text in a user turn.
     static func encodeMessages(_ messages: [ChatMessage]) -> [JSONValue] {
         var merged: [(ChatRole, [ContentBlock])] = []
         for m in messages {
+            var msgBlocks = m.blocks
+            if m.role == .assistant, m.hasToolUse {
+                let hasVisibleText = msgBlocks.contains {
+                    if case .text(let t) = $0 { return !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    return false
+                }
+                if !hasVisibleText {
+                    let combinedThinking = msgBlocks.compactMap { b -> String? in
+                        if case .thinking(let t) = b { return t }
+                        return nil
+                    }.joined(separator: "\n\n")
+                    if let note = condensedThinkingNote(combinedThinking) {
+                        msgBlocks.insert(.text(note), at: 0)
+                    }
+                }
+            }
             if let last = merged.last, last.0 == m.role {
-                merged[merged.count - 1].1.append(contentsOf: m.blocks)
+                merged[merged.count - 1].1.append(contentsOf: msgBlocks)
             } else {
-                merged.append((m.role, m.blocks))
+                merged.append((m.role, msgBlocks))
             }
         }
         return merged.map { role, blocks in

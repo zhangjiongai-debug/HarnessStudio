@@ -45,7 +45,11 @@ enum WakeReason: Equatable {
 final class Harness {
     let workspace: URL
     var settings: HarnessSettings { didSet { applySettings() } }
-    var provider: ModelProvider?
+    var provider: ModelProvider? {
+        didSet {
+            compactor.includeThinkingInEstimate = ((provider as? HTTPModelProvider)?.profile.kind != .anthropic)
+        }
+    }
     /// Optional separate model for the goal evaluator; falls back to `provider`.
     var evaluatorProvider: ModelProvider?
 
@@ -89,6 +93,9 @@ final class Harness {
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         compactor = ContextCompactor(transcriptDir: workspace.appendingPathComponent(".transcripts"),
                                      toolResultsDir: workspace.appendingPathComponent(".task_outputs/tool-results"))
+        compactor.keepRecentResults = 8
+        compactor.snipTrigger = 96
+        compactor.snipTarget = 52
         memory = MemoryStore(directory: workspace.appendingPathComponent(".memory"))
         tasks = TaskStore(directory: workspace.appendingPathComponent(".tasks"))
         cron = CronScheduler(durableURL: workspace.appendingPathComponent(".scheduled_tasks.json"),
@@ -293,7 +300,7 @@ final class Harness {
 
     static var environmentLine: String { "macOS; the bash tool runs zsh (login shell) in the agent's working directory" }
 
-    func systemPrompt(for runner: AgentRunner, relevantMemories: String = "") -> String {
+    func systemPrompt(for runner: AgentRunner, relevantMemories: String = "", turnInfo: (current: Int, limit: Int)? = nil) -> String {
         let cfg = runner.config
         var parts: [String] = []
         switch cfg.role {
@@ -301,6 +308,7 @@ final class Harness {
             parts.append("You are HarnessStudio, a coding agent at \(workspace.path). Environment: \(Self.environmentLine). Use tools to solve tasks. Act, don't just explain. Reply in the user's language.")
             parts.append("""
             Planning: for multi-step work, publish the steps with todo_write before investigating. Use the user's language. Mark each finished step completed and the next one in_progress as you advance.
+            Investigation: before calling tools, briefly state in text what you already confirmed and what specific gap the next call resolves. Do not re-read the same file range or re-run searches already confirmed; once you have enough facts to implement the change, edit the code and verify.
             Subagents: use `task` to delegate an isolated subtask; it runs with fresh context and returns only its summary.
             Task graph: durable or dependency-ordered work goes in create_task/update_task/claim_task/complete_task (stored in .tasks/).
             Background: for slow commands call bash with run_in_background=true; results arrive later in <background-results>.
@@ -330,6 +338,14 @@ final class Harness {
             }
             if let g = runner.goal.condition { parts.append("Active goal (an independent evaluator checks it when you stop): \(g)") }
             if !runner.todo.items.isEmpty { parts.append("Current todos:\n\(runner.todo.render())") }
+        }
+        if let t = turnInfo, t.limit > 0 {
+            let remaining = max(0, t.limit - t.current)
+            if t.current >= max(t.limit - 2, (t.limit * 4) / 5 + 1) {
+                parts.append("Turn budget warning: round \(t.current) of \(t.limit) (\(remaining) remaining). Stop open-ended exploration now; complete pending edits/checks or summarize confirmed state and next steps.")
+            } else {
+                parts.append("Turn budget: round \(t.current) of \(t.limit).")
+            }
         }
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm (zzz)"
         parts.append("Current time: \(f.string(from: Date()))")

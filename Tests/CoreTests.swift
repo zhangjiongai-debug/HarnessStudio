@@ -92,6 +92,7 @@ struct CoreTests {
         await testSessionScopedRouting()
         await testImageCompactionAndReadImage()
         await testProfileMaxTokensAndTruncationRecovery()
+        await testArchiveDigestStallGuardAndTurnHandoff()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -1646,6 +1647,151 @@ struct CoreTests {
         _ = try? await rStuck.run("loop check")
         check(stuckMock.requests.count == 3, "AgentRunner maxTokens cap: initial call + 2 continuations = 3 requests (got \(stuckMock.requests.count))")
         check(stuckNotices.last?.contains("连续 2 次达到 token 上限") == true, "AgentRunner maxTokens cap: emits clear pause notice when cap reached")
+    }
+
+    static func testArchiveDigestStallGuardAndTurnHandoff() async {
+        let ws = tempWorkspace("digest-stall")
+        let c = ContextCompactor(transcriptDir: ws.appendingPathComponent(".transcripts"),
+                                 toolResultsDir: ws.appendingPathComponent(".task_outputs/tool-results"))
+
+        // 1. snipCompact retains cumulative structured work digest across multiple compactions.
+        c.snipTrigger = 14
+        c.snipTarget = 8
+        var history: [ChatMessage] = [
+            .user("清理未使用的新会话"),
+            ChatMessage(role: .assistant, blocks: [.text("先加载技能。"), .toolUse(id: "s0", name: "load_skill", input: ["name": "HarnessStudioDevelop"])]),
+            ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "s0", content: "skill rules", isError: false)]),
+            ChatMessage(role: .assistant, blocks: [
+                .thinking("Confirmed newSession is at AppModel.swift line 485; next inspect ContentView."),
+                .toolUse(id: "r1", name: "read_file", input: ["path": "Sources/App/AppModel.swift", "offset": 480, "limit": 60]),
+            ]),
+            ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "r1", content: "func newSession() {}", isError: false)]),
+            ChatMessage(role: .assistant, blocks: [.toolUse(id: "b1", name: "bash", input: ["command": "grep -rn newSession Sources"])]),
+            ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "b1", content: "Sources/App/ContentView.swift:351", isError: false)]),
+        ]
+        for i in 0..<5 { history += toolRound(i + 10, size: 40) }
+        let snipped1 = c.snipCompact(history)
+        guard let marker1 = snipped1.first(where: { c.isArchiveMarker($0) }) else {
+            check(false, "Archive digest: first snip produces archive marker")
+            return
+        }
+        check(marker1.text.contains("AppModel.swift (lines 480-539)") && marker1.text.contains("grep -rn newSession Sources"),
+              "Archive digest: preserves inspected file line range and search command")
+        check(marker1.text.contains("Confirmed newSession is at AppModel.swift line 485"),
+              "Archive digest: extracts trailing conclusion from thinking-only turn")
+        check(c.snipCompact(snipped1) == snipped1, "Archive digest: snipCompact remains idempotent with multi-line digest")
+
+        var history2 = snipped1
+        history2 += [
+            ChatMessage(role: .assistant, blocks: [.toolUse(id: "e1", name: "edit_file", input: ["path": "Sources/App/AppModel.swift", "old_text": "a", "new_text": "b"])]),
+            ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "e1", content: "Edited", isError: false)]),
+        ]
+        for i in 0..<4 { history2 += toolRound(i + 30, size: 40) }
+        let snipped2 = c.snipCompact(history2)
+        let marker2 = snipped2.first(where: { c.isArchiveMarker($0) })
+        func archivedHeaderCount(_ text: String?) -> Int {
+            guard let t = text, let r = t.range(of: #"^\[\d+"#, options: .regularExpression) else { return 0 }
+            return Int(t[r].dropFirst()) ?? 0
+        }
+        let count1 = archivedHeaderCount(marker1.text)
+        let count2 = archivedHeaderCount(marker2?.text)
+        check(count2 > count1 && marker2?.text.contains("AppModel.swift (lines 480-539)") == true && marker2?.text.contains("Files modified: Sources/App/AppModel.swift") == true,
+              "Archive digest: cumulative count grows (\(count1) -> \(count2)) and carries forward earlier inspected & modified files")
+
+        // 2. microCompact preserves tool signature + preview while remaining compatible with persistedPath.
+        let microMsgs: [ChatMessage] = [
+            .user("inspect"),
+            ChatMessage(role: .assistant, blocks: [.toolUse(id: "mc_read", name: "read_file", input: ["path": "Sources/App/AppModel.swift", "offset": 450, "limit": 160])]),
+            ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "mc_read", content: "func newSession() {\n" + String(repeating: "let line = 1\n", count: 80), isError: false)]),
+        ] + (0..<4).flatMap { toolRound($0 + 50, size: 30) }
+        let microOut = c.microCompact(microMsgs)
+        if case .toolResult(_, let mcText, _)? = microOut[2].blocks.first {
+            check(mcText.hasPrefix("[Earlier tool result saved at ") && mcText.contains("Tool: read_file(Sources/App/AppModel.swift, offset=450, limit=160)") && mcText.contains("Preview: func newSession()"),
+                  "microCompact: retains tool call signature, line window, and content preview")
+            check(c.persistedPath(mcText) != nil, "microCompact: persistedPath still resolves multi-line marker")
+        } else {
+            check(false, "microCompact: expected compacted tool result")
+        }
+
+        // 3. AnthropicCodec replays condensed thinking note on textless tool_use and excludes stripped raw thinking from budget.
+        let bigThinking = String(repeating: "Exploring background details.\n\n", count: 400) + "Decision: prune unused sessions inside newSession."
+        let thinkToolMsg = ChatMessage(role: .assistant, blocks: [
+            .thinking(bigThinking),
+            .toolUse(id: "tu_m4", name: "read_file", input: ["path": "AppModel.swift"]),
+        ])
+        let anthWire = AnthropicCodec.encodeMessages([.user("go"), thinkToolMsg])
+        let asstContent = anthWire[1]["content"]?.arrayValue ?? []
+        check(asstContent.count == 2 && asstContent[0]["type"]?.stringValue == "text"
+              && asstContent[0]["text"]?.stringValue?.contains("Decision: prune unused sessions") == true
+              && !asstContent.contains(where: { $0["type"]?.stringValue == "thinking" }),
+              "AnthropicCodec: textless thinking+tool_use replays condensed [Reasoning note] text without unsigned thinking block")
+        let fullEst = ContextCompactor.estimateChars([thinkToolMsg], includeThinking: true)
+        let anthEst = ContextCompactor.estimateChars([thinkToolMsg], includeThinking: false)
+        check(anthEst < 600 && fullEst > 10_000, "ContextCompactor: Anthropic estimate excludes stripped raw thinking (\(anthEst) vs \(fullEst))")
+        let anthHarness = makeHarness("anth-est", provider: HTTPModelProvider(profile: ProviderProfile(name: "M4", kind: .anthropic, baseURL: "https://api.minimax.cn/anthropic", model: "MiniMax-M4"), apiKey: "k"))
+        check(anthHarness.compactor.includeThinkingInEstimate == false, "Harness: sets includeThinkingInEstimate=false for Anthropic provider")
+
+        // 4. InvestigationStallTracker + empty-todo reminder in AgentRunner.
+        check(InvestigationStallTracker.isReadOnlyShell("cd /tmp && grep -rn newSession Sources 2>/dev/null | head -30"),
+              "StallTracker: pure grep/sed/head pipeline recognized as read-only")
+        check(!InvestigationStallTracker.isReadOnlyShell("./scripts/run_tests.sh") && !InvestigationStallTracker.isReadOnlyShell("echo a > out.txt"),
+              "StallTracker: test execution and file redirection recognized as mutating/verification")
+
+        let stallMock = MockProvider(responses: [
+            MockProvider.tool("read_file", ["path": "Sample.swift", "offset": 1, "limit": 20], id: "dup1"),
+            MockProvider.tool("read_file", ["path": "Sample.swift", "offset": 1, "limit": 20], id: "dup2"),
+            MockProvider.tool("glob", ["pattern": "*.swift"], id: "g_a"),
+            MockProvider.tool("glob", ["pattern": "*.md"], id: "g_b"),
+            MockProvider.tool("edit_file", ["path": "Sample.swift", "old_text": "struct Sample {}", "new_text": "struct Sample { var x = 1 }"], id: "ed1"),
+            MockProvider.tool("read_file", ["path": "Sample.swift", "offset": 1, "limit": 20], id: "verify1"),
+            MockProvider.text("Updated Sample."),
+        ])
+        let hStall = makeHarness("stall-loop", provider: stallMock)
+        try? "struct Sample {}\n".write(to: hStall.workspace.appendingPathComponent("Sample.swift"), atomically: true, encoding: .utf8)
+        let rStall = AgentRunner(harness: hStall, config: RunnerConfig())
+        _ = try? await rStall.run("update Sample")
+        let dup2Msg = rStall.messages.first { $0.blocks.contains { if case .toolResult("dup2", _, _) = $0 { return true }; return false } }
+        let verifyMsg = rStall.messages.first { $0.blocks.contains { if case .toolResult("verify1", _, _) = $0 { return true }; return false } }
+        check(dup2Msg?.text.contains("<stall-guard>") == true, "StallTracker: injects <stall-guard> immediately on duplicate read_file window")
+        check(verifyMsg?.text.contains("<stall-guard>") != true, "StallTracker: edit_file resets read history so post-edit verification is not flagged")
+        check(rStall.messages.contains { $0.text.contains("Multi-step work in progress without a plan") },
+              "AgentRunner: reminds main agent to create todo plan at round 4 when todos are empty")
+
+        // 5. Turn budget decoupling + graceful handoff on maxTurns + clean continueRun().
+        var step = 0
+        let handoffMock = MockProvider(handler: { req in
+            step += 1
+            if step == 1 {
+                // Truncated reasoning should NOT consume turn 2 of maxTurns=2.
+                return ModelResponse(blocks: [.thinking("long reasoning...")], stopReason: .maxTokens, usage: TokenUsage(input: 10, output: 100))
+            }
+            if step == 2 {
+                return MockProvider.tool("glob", ["pattern": "*.swift"], id: "h_g1")
+            }
+            if step == 3 {
+                // Round 2 of 2: check turn budget warning in system prompt.
+                check(req.system.contains("Turn budget warning: round 2 of 2"), "Turn budget: injects warning near maxTurns")
+                return MockProvider.tool("glob", ["pattern": "*.md"], id: "h_g2")
+            }
+            if step == 4 {
+                check(req.tools.isEmpty, "Turn handoff: final summary request disables tools")
+                return MockProvider.text("已确认文件结构，下一步修改 Sample.swift。")
+            }
+            return MockProvider.text("已完成后续修改。")
+        })
+        let hHandoff = makeHarness("handoff", provider: handoffMock)
+        var handoffCfg = RunnerConfig()
+        handoffCfg.maxTurns = 2
+        let rHandoff = AgentRunner(harness: hHandoff, config: handoffCfg)
+        var startedRounds: [Int] = []
+        rHandoff.observer = { if case .roundStarted(let r, _) = $0 { startedRounds.append(r) } }
+        let pausedOut = (try? await rHandoff.run("investigate and edit")) ?? ""
+        check(startedRounds == [1, 2], "Turn budget: maxTokens continuation did not consume an extra round (\(startedRounds))")
+        check(pausedOut == "已确认文件结构，下一步修改 Sample.swift。" && rHandoff.messages.last?.role == .assistant,
+              "Turn handoff: appends assistant handoff summary when maxTurns is reached")
+        let resumedOut = (try? await rHandoff.run(nil)) ?? ""
+        check(resumedOut == "已完成后续修改。" && rHandoff.messages.contains { $0.text.contains("[Continue]") },
+              "Turn handoff: run(nil) injects [Continue] after handoff summary and finishes cleanly")
     }
 }
 

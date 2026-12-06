@@ -681,7 +681,9 @@ struct CoreTests {
         let all = SlashCommandCatalog.matches(for: "/")
         check(all.map(\.command) == ["/goal", "/goal clear", "/compact", "/clear"], "Slash: bare / lists every command")
         check(all.first?.insertion == "/goal ", "Slash: /goal inserts a trailing space for the condition")
+        check(all.first?.needsArgument == true, "Slash: /goal waits for its condition")
         check(all.first(where: { $0.command == "/goal clear" })?.insertion == "/goal clear", "Slash: /goal clear inserts the full command")
+        check(all.filter { $0.command != "/goal" }.allSatisfy { !$0.needsArgument }, "Slash: complete commands run immediately")
 
         check(SlashCommandCatalog.matches(for: "/g").map(\.command) == ["/goal", "/goal clear"], "Slash: prefix filters by command")
         check(SlashCommandCatalog.matches(for: "/GOAL").map(\.command) == ["/goal", "/goal clear"], "Slash: prefix matching is case-insensitive")

@@ -12,6 +12,10 @@ struct SlashCommand: Identifiable, Equatable {
     let symbol: String
 
     var id: String { command }
+
+    /// True when choosing the entry only fills a template and waits for the
+    /// user to type the argument (currently only /goal).
+    var needsArgument: Bool { insertion.hasSuffix(" ") }
 }
 
 /// The slash commands the composer understands. Kept in Core so the pure

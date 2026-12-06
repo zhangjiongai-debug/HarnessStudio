@@ -24,6 +24,9 @@ final class SlashCommandMenuModel: ObservableObject {
 
     var input: Binding<String>?
     var focusComposer: (() -> Void)?
+    /// Called with the chosen command. ChatView uses this to run complete
+    /// commands right away instead of only filling the composer.
+    var onExecute: ((SlashCommand) -> Void)?
     private var dismissed = false
 
     /// Recompute matches for the current composer text.
@@ -50,19 +53,34 @@ final class SlashCommandMenuModel: ObservableObject {
         selected = (selected + delta + matches.count) % matches.count
     }
 
-    /// Fill the composer with the command template instead of running it, so the
-    /// user can finish typing arguments (or press ⌘Enter to run it as-is).
+    /// Choosing an entry fills the composer and lets ChatView decide: complete
+    /// commands run immediately, while /goal waits for the condition.
     func choose(_ command: SlashCommand) {
-        input?.wrappedValue = command.insertion
         dismissed = true
         matches = []
         selected = 0
-        focusComposer?()
+        guard let onExecute else {
+            input?.wrappedValue = command.insertion
+            focusComposer?()
+            return
+        }
+        onExecute(command)
     }
 
     func chooseSelected() {
         guard matches.indices.contains(selected) else { return }
         choose(matches[selected])
+    }
+
+    /// Tab-completion: fill the template without running it.
+    func fillSelected() {
+        guard matches.indices.contains(selected) else { return }
+        let command = matches[selected]
+        input?.wrappedValue = command.insertion
+        dismissed = true
+        matches = []
+        selected = 0
+        focusComposer?()
     }
 
     func dismiss() {
@@ -75,6 +93,11 @@ final class SlashCommandMenuModel: ObservableObject {
 struct SlashCommandMenuView: View {
     @ObservedObject var menu: SlashCommandMenuModel
 
+    private var enterHint: String {
+        guard menu.matches.indices.contains(menu.selected) else { return "Enter 运行" }
+        return menu.matches[menu.selected].needsArgument ? "Enter 填入条件" : "Enter 运行"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
@@ -82,7 +105,7 @@ struct SlashCommandMenuView: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 12)
-                Text("↑↓ 选择　Enter 填入　Esc 关闭")
+                Text("↑↓ 选择　\(enterHint)　Esc 关闭")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -412,6 +435,7 @@ struct ChatView: View {
         .onAppear {
             slashMenu.input = $input
             slashMenu.focusComposer = { composerFocused = true }
+            slashMenu.onExecute = { runSlashCommand($0) }
             slashMenu.sync(for: input)
             installPasteMonitor()
         }
@@ -549,9 +573,29 @@ struct ChatView: View {
     }
 
     private func submit() {
-        if session.send(input, images: attachments) {
+        _ = submit(input, images: attachments)
+    }
+
+    @discardableResult
+    private func submit(_ text: String, images: [ImageRef]) -> Bool {
+        guard session.send(text, images: images) else { return false }
+        if input == text { input = "" }
+        attachments = []
+        return true
+    }
+
+    /// Menu selection runs complete commands immediately. The one exception is
+    /// /goal, which fills the template so the goal condition can be typed first.
+    private func runSlashCommand(_ command: SlashCommand) {
+        guard !command.needsArgument else {
+            input = command.insertion
+            composerFocused = true
+            return
+        }
+        // Commands run on their own: drop the partial token and never let a
+        // pending attachment turn a command into an ordinary prompt.
+        if session.send(command.insertion, images: []) {
             input = ""
-            attachments = []
         }
     }
 
@@ -635,7 +679,7 @@ struct ChatView: View {
                     slashMenu.move(1)
                     return nil
                 case 48: // Tab
-                    slashMenu.chooseSelected()
+                    slashMenu.fillSelected()
                     return nil
                 case 36, 76: // Return / keypad Enter
                     if event.modifierFlags.contains(.shift) { break }

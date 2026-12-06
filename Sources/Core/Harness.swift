@@ -86,7 +86,7 @@ final class Harness {
     var onStateChange: (() -> Void)?
     private(set) var activity: [ActivityEntry] = []
     private var subagentCounter = 0
-    private var cronTasks: [String: Task<Void, Never>] = [:]
+    private var cronTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
     struct WeakRunner { weak var value: AgentRunner? }
     private(set) var runners: [WeakRunner] = []
 
@@ -184,7 +184,7 @@ final class Harness {
 
     func shutdown() {
         cron.stop()
-        for (_, task) in cronTasks { task.cancel() }
+        for (_, entry) in cronTasks { entry.task.cancel() }
         cronTasks.removeAll()
         for r in cron.runs where r.status == "running" {
             cron.finishRun(r.id, status: "cancelled", summary: "Cancelled on shutdown")
@@ -194,13 +194,44 @@ final class Harness {
         for j in background.all where j.status == "running" { background.cancel(j.id) }
     }
 
+    func isCronRunning(_ id: String) -> Bool {
+        cron.isRunning(id) || cronTasks[id] != nil
+    }
+
+    @discardableResult
+    func stopCronRun(_ id: String) -> Bool {
+        var stopped = false
+        if let entry = cronTasks.removeValue(forKey: id) {
+            entry.task.cancel()
+            stopped = true
+        }
+        for r in cron.runs where r.jobID == id && r.status == "running" {
+            cron.finishRun(r.id, status: "cancelled", summary: "已手动停止")
+            stopped = true
+        }
+        if stopped {
+            log("定时", "已停止 \(id) 本次运行")
+            onStateChange?()
+        }
+        return stopped
+    }
+
+    @discardableResult
+    func setCronEnabled(_ id: String, enabled: Bool) -> Bool {
+        guard cron.setEnabled(id, enabled: enabled) else { return false }
+        if !enabled { _ = stopCronRun(id) }
+        log("定时", "\(enabled ? "已启用" : "已禁用") \(id)")
+        onStateChange?()
+        return true
+    }
+
     @discardableResult
     func cancelCron(_ id: String) -> String {
-        if let t = cronTasks.removeValue(forKey: id) {
-            t.cancel()
-            for r in cron.runs where r.jobID == id && r.status == "running" {
-                cron.finishRun(r.id, status: "cancelled", summary: "Cancelled by user")
-            }
+        if let entry = cronTasks.removeValue(forKey: id) {
+            entry.task.cancel()
+        }
+        for r in cron.runs where r.jobID == id && r.status == "running" {
+            cron.finishRun(r.id, status: "cancelled", summary: "Cancelled by user")
         }
         return cron.cancel(id)
     }
@@ -209,16 +240,24 @@ final class Harness {
         log("定时", "触发 \(job.id)（\(job.mode.shortLabel)）：\(job.prompt.prefix(60))")
         switch job.mode {
         case .isolated:
-            guard !cron.isRunning(job.id) && cronTasks[job.id] == nil else {
+            guard !isCronRunning(job.id) else {
                 log("定时", "跳过 \(job.id)：上一轮仍在运行")
                 return
             }
-            cronTasks[job.id] = Task { @MainActor [weak self] in
+            let token = UUID()
+            let task = Task { @MainActor [weak self] in
                 guard let self else { return }
+                defer {
+                    if self.cronTasks[job.id]?.token == token {
+                        self.cronTasks[job.id] = nil
+                    }
+                    self.onStateChange?()
+                }
+                guard !Task.isCancelled else { return }
                 _ = await self.runIsolatedCron(job)
-                self.cronTasks[job.id] = nil
-                self.onStateChange?()
             }
+            cronTasks[job.id] = (token, task)
+            onStateChange?()
         case .session:
             let runID = cron.beginRun(for: job)
             onWake?(.cron(job))
@@ -236,6 +275,7 @@ final class Harness {
     /// Runs one scheduled job in a fresh headless context so recurring automations never bloat interactive sessions.
     @discardableResult
     func runIsolatedCron(_ job: CronJob) async -> CronRunRecord? {
+        guard !Task.isCancelled else { return nil }
         guard !cron.isRunning(job.id) else {
             log("定时", "跳过 \(job.id)：上一轮仍在运行")
             return nil
@@ -268,8 +308,13 @@ final class Harness {
             cron.finishRun(runID, status: "cancelled", summary: "已取消", usage: runner.usage)
             log("定时", "已取消 \(job.id)")
         } catch {
-            cron.finishRun(runID, status: "failed", summary: error.localizedDescription, usage: runner.usage)
-            log("定时", "失败 \(job.id)：\(error.localizedDescription)")
+            if Task.isCancelled {
+                cron.finishRun(runID, status: "cancelled", summary: "已取消", usage: runner.usage)
+                log("定时", "已取消 \(job.id)")
+            } else {
+                cron.finishRun(runID, status: "failed", summary: error.localizedDescription, usage: runner.usage)
+                log("定时", "失败 \(job.id)：\(error.localizedDescription)")
+            }
         }
         return cron.runs.first { $0.id == runID }
     }

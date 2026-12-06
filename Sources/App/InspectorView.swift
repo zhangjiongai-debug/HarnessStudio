@@ -793,29 +793,47 @@ struct SchedulePanel: View {
                 Divider()
                 if sched.jobs.isEmpty { Text("暂无定时任务").foregroundStyle(.secondary) }
                 ForEach(sched.jobs) { j in
-                    let running = sched.isRunning(j.id)
+                    let running = model.harness.isCronRunning(j.id)
                     HStack(alignment: .top) {
                         VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(j.cron).font(.callout.monospaced().bold())
+                                    .foregroundStyle(j.enabled ? .primary : .secondary)
                                 Text(j.mode.shortLabel)
                                     .font(.caption2)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1)
                                     .background(Capsule().fill(Color.accentColor.opacity(0.15)))
+                                if !j.enabled {
+                                    Text("已禁用")
+                                        .font(.caption2)
+                                        .foregroundStyle(.orange)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.orange.opacity(0.15)))
+                                }
                                 if running { ProgressView().controlSize(.small) }
                             }
                             Text(j.prompt).font(.callout)
-                            Text("\(j.recurring ? "重复" : "一次") · \(j.durable ? "持久" : "仅本次运行") · 上次 \(j.lastFired ?? "未触发")").font(.caption).foregroundStyle(.secondary)
+                                .foregroundStyle(j.enabled ? .primary : .secondary)
+                            Text("\(j.enabled ? "已启用" : "已禁用") · \(j.recurring ? "重复" : "一次") · \(j.durable ? "持久" : "仅本次运行") · 上次 \(j.lastFired ?? "未触发")").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("立即运行") { model.harness.triggerCronNow(j.id) }
-                            .controlSize(.small)
-                            .disabled(running)
-                        Button { model.harness.cancelCron(j.id) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                        HStack(spacing: 6) {
+                            if running {
+                                Button("停止", role: .destructive) { model.harness.stopCronRun(j.id) }
+                                    .controlSize(.small)
+                            } else {
+                                Button("立即运行") { model.harness.triggerCronNow(j.id) }
+                                    .controlSize(.small)
+                            }
+                            Button(j.enabled ? "禁用" : "启用") { model.harness.setCronEnabled(j.id, enabled: !j.enabled) }
+                                .controlSize(.small)
+                            Button { model.harness.cancelCron(j.id) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
+                        }
                     }
                     .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.07)))
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(j.enabled ? 0.07 : 0.04)))
                 }
                 if !sched.runs.isEmpty {
                     Divider()

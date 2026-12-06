@@ -112,18 +112,20 @@ struct CronJob: Codable, Identifiable, Equatable {
     var prompt: String
     var recurring: Bool
     var durable: Bool
+    var enabled: Bool = true
     var mode: CronMode = .isolated
     var sessionID: UUID? = nil
     var lastFired: String?
     var createdAt = Date()
 
     init(id: String, cron: String, prompt: String, recurring: Bool, durable: Bool,
-         mode: CronMode = .isolated, sessionID: UUID? = nil, lastFired: String? = nil, createdAt: Date = Date()) {
+         enabled: Bool = true, mode: CronMode = .isolated, sessionID: UUID? = nil, lastFired: String? = nil, createdAt: Date = Date()) {
         self.id = id
         self.cron = cron
         self.prompt = prompt
         self.recurring = recurring
         self.durable = durable
+        self.enabled = enabled
         self.mode = mode
         self.sessionID = sessionID
         self.lastFired = lastFired
@@ -137,6 +139,7 @@ struct CronJob: Codable, Identifiable, Equatable {
         prompt = try c.decode(String.self, forKey: .prompt)
         recurring = try c.decodeIfPresent(Bool.self, forKey: .recurring) ?? true
         durable = try c.decodeIfPresent(Bool.self, forKey: .durable) ?? true
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         mode = try c.decodeIfPresent(CronMode.self, forKey: .mode) ?? .isolated
         sessionID = try c.decodeIfPresent(UUID.self, forKey: .sessionID)
         lastFired = try c.decodeIfPresent(String.self, forKey: .lastFired)
@@ -300,6 +303,13 @@ final class CronScheduler {
 
     func finishRun(_ runID: String, status: String, summary: String, usage: TokenUsage = TokenUsage()) {
         guard let i = runs.firstIndex(where: { $0.id == runID }) else { return }
+        guard runs[i].status == "running" else {
+            if runs[i].usage == TokenUsage() && usage != TokenUsage() {
+                runs[i].usage = usage
+                saveRuns()
+            }
+            return
+        }
         runs[i].status = status
         runs[i].summary = String(summary.prefix(10_000))
         runs[i].finishedAt = Date()
@@ -321,6 +331,16 @@ final class CronScheduler {
     }
 
     @discardableResult
+    func setEnabled(_ id: String, enabled: Bool) -> Bool {
+        guard let i = jobs.firstIndex(where: { $0.id == id }) else { return false }
+        if jobs[i].enabled != enabled {
+            jobs[i].enabled = enabled
+            save()
+        }
+        return true
+    }
+
+    @discardableResult
     func cancel(_ id: String) -> String {
         guard jobs.contains(where: { $0.id == id }) else { return "Job \(id) not found" }
         jobs.removeAll { $0.id == id }
@@ -333,7 +353,7 @@ final class CronScheduler {
     func poll(at date: Date = Date()) -> [CronJob] {
         let marker = Cron.minuteMarker(date)
         var fired: [CronJob] = []
-        for i in jobs.indices where jobs[i].lastFired != marker && Cron.matches(jobs[i].cron, date) {
+        for i in jobs.indices where jobs[i].enabled && jobs[i].lastFired != marker && Cron.matches(jobs[i].cron, date) {
             jobs[i].lastFired = marker
             fired.append(jobs[i])
         }
@@ -355,8 +375,9 @@ final class CronScheduler {
 
     func render() -> String {
         jobs.isEmpty ? "No cron jobs." : jobs.map { j in
+            let state = j.enabled ? "" : " disabled"
             let lastRun = runs.first { $0.jobID == j.id }.map { " last_run=\($0.status)" } ?? ""
-            return "\(j.id) [\(j.cron)] \(j.mode.rawValue) \(j.recurring ? "recurring" : "once")\(j.durable ? " durable" : "")\(lastRun): \(j.prompt.prefix(80))"
+            return "\(j.id) [\(j.cron)] \(j.mode.rawValue)\(state) \(j.recurring ? "recurring" : "once")\(j.durable ? " durable" : "")\(lastRun): \(j.prompt.prefix(80))"
         }.joined(separator: "\n")
     }
 }

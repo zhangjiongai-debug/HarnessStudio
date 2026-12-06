@@ -657,7 +657,21 @@ struct CoreTests {
         check(fired == ["daily report", "once"], "Cron: fires once per minute (\(fired))")
         check(sched.jobs.count == 1, "Cron: one-shot job removed after firing")
         let reloaded = CronScheduler(durableURL: ws.appendingPathComponent(".scheduled_tasks.json"))
-        check(reloaded.jobs.count == 1 && reloaded.jobs[0].prompt == "daily report", "Cron: durable jobs reload")
+        check(reloaded.jobs.count == 1 && reloaded.jobs[0].prompt == "daily report" && reloaded.jobs[0].enabled, "Cron: durable jobs reload enabled by default")
+
+        // Disable / re-enable persists and gates poll()
+        let jobID = reloaded.jobs[0].id
+        check(reloaded.setEnabled(jobID, enabled: false), "Cron: setEnabled(false) succeeds")
+        let reloadedDisabled = CronScheduler(durableURL: ws.appendingPathComponent(".scheduled_tasks.json"))
+        check(reloadedDisabled.jobs.first?.enabled == false && reloadedDisabled.render().contains("disabled"), "Cron: disabled state persists and renders")
+        var firedWhileDisabled: [String] = []
+        reloadedDisabled.onDue = { firedWhileDisabled.append($0.id) }
+        let tuesday9 = monday9.addingTimeInterval(24 * 3600)
+        reloadedDisabled.poll(at: tuesday9)
+        check(firedWhileDisabled.isEmpty, "Cron: disabled job is skipped by poll")
+        check(reloadedDisabled.setEnabled(jobID, enabled: true), "Cron: setEnabled(true) re-enables job")
+        reloadedDisabled.poll(at: tuesday9)
+        check(firedWhileDisabled == [jobID], "Cron: re-enabled job fires again")
     }
 
     static func testWorkflowTemplate() {
@@ -1367,6 +1381,43 @@ struct CoreTests {
 
         h.dispatchCron(sesJob)
         check(wakes == [.cron(sesJob)], "Cron session: emits targeted cron wake with bound sessionID")
+
+        // stopCronRun cancels an in-flight run without removing the job; setCronEnabled(false) also stops any active run.
+        let manualRunID = h.cron.beginRun(for: isoJob)
+        check(h.cron.isRunning(isoJob.id), "Cron stop: run starts in running state")
+        check(h.stopCronRun(isoJob.id), "Cron stop: stopCronRun returns true when stopping active run")
+        check(!h.cron.isRunning(isoJob.id) && h.cron.runs.first(where: { $0.id == manualRunID })?.status == "cancelled", "Cron stop: marks active run cancelled")
+        check(h.cron.jobs.contains(where: { $0.id == isoJob.id }), "Cron stop: preserves cron job definition")
+        let run2ID = h.cron.beginRun(for: isoJob)
+        check(h.setCronEnabled(isoJob.id, enabled: false), "Cron disable: setCronEnabled(false) succeeds")
+        check(!h.cron.isRunning(isoJob.id) && h.cron.runs.first(where: { $0.id == run2ID })?.status == "cancelled", "Cron disable: also stops in-flight run")
+        check(h.cron.jobs.first(where: { $0.id == isoJob.id })?.enabled == false, "Cron disable: job marked disabled and retained")
+
+        // Real async dispatchCron + stopCronRun preserves manual-stop summary and never clobbers an immediate re-trigger.
+        _ = h.setCronEnabled(isoJob.id, enabled: true)
+        var asyncCall = 0
+        mock.handler = { req in
+            asyncCall += 1
+            if asyncCall == 1 {
+                return MockProvider.tool("bash", ["command": "sleep 0.4"], id: "cs1")
+            }
+            if req.messages.contains(where: { $0.hasToolUse }) {
+                return MockProvider.text("slow first run")
+            }
+            return MockProvider.text("retriggered second run")
+        }
+        check(h.triggerCronNow(isoJob.id), "Cron async stop: triggerCronNow starts task")
+        check(h.isCronRunning(isoJob.id), "Cron async stop: isCronRunning immediately true")
+        for _ in 0..<40 { if asyncCall >= 1 && h.cron.isRunning(isoJob.id) { break }; try? await Task.sleep(nanoseconds: 10_000_000) }
+        let stoppedRunID = h.cron.runs.first(where: { $0.jobID == isoJob.id && $0.status == "running" })?.id
+        check(stoppedRunID != nil && h.stopCronRun(isoJob.id), "Cron async stop: cancels in-flight async task")
+        check(h.triggerCronNow(isoJob.id), "Cron async stop: immediate re-trigger succeeds after stop")
+        for _ in 0..<60 { if !h.isCronRunning(isoJob.id) { break }; try? await Task.sleep(nanoseconds: 20_000_000) }
+        try? await Task.sleep(nanoseconds: 500_000_000) // Wait past sleep 0.4 so unwinding Task 1 finishes
+        let firstRec = h.cron.runs.first { $0.id == stoppedRunID }
+        let latestRec = h.cron.runs.first { $0.jobID == isoJob.id }
+        check(firstRec?.status == "cancelled" && firstRec?.summary == "已手动停止", "Cron async stop: unwinding task preserves manual stop summary")
+        check(latestRec?.status == "completed" && latestRec?.summary == "retriggered second run", "Cron async stop: re-triggered run completes cleanly")
     }
 
     static func testSessionScopedRouting() async {

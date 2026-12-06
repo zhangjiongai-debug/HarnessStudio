@@ -397,9 +397,21 @@ final class AppModel: ObservableObject {
     // MARK: Approvals
 
     func requestApproval(_ req: ApprovalRequest) async -> ApprovalAnswer {
-        NSApp.requestUserAttention(.informationalRequest)
-        return await withCheckedContinuation { cont in
-            pendingApprovals.append(PendingApproval(request: req, continuation: cont))
+        guard !Task.isCancelled else { return .deny }
+        let id = req.id
+        return await withTaskCancellationHandler {
+            NSApp?.requestUserAttention(.informationalRequest)
+            return await withCheckedContinuation { cont in
+                if Task.isCancelled {
+                    cont.resume(returning: .deny)
+                } else {
+                    pendingApprovals.append(PendingApproval(request: req, continuation: cont))
+                }
+            }
+        } onCancel: { [weak self] in
+            Task { @MainActor in
+                self?.resolveApproval(id, .deny)
+            }
         }
     }
 

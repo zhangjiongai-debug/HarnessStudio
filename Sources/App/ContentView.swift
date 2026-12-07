@@ -366,9 +366,18 @@ struct SidebarView: View {
             // 新建会话放在左栏最上方，工作区列表整体下移。
             Section {
                 Button { model.newSession() } label: {
-                    Label("新建会话", systemImage: "plus.bubble")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
+                    // Label 的图标会被 accentColor 染成蓝色；改用显式 HStack，
+                    // 与其他侧栏行图标保持同一灰白色。
+                    HStack(spacing: 8) {
+                        Image(systemName: "plus.bubble")
+                            .font(.system(size: 14))
+                            .frame(width: 17)
+                            .accessibilityHidden(true)
+                        Text("新建会话")
+                    }
+                    .foregroundStyle(SidebarRowText.color(emphasized: false))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))

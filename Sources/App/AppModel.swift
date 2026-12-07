@@ -62,7 +62,16 @@ struct ChatNotice: Codable, Identifiable, Equatable {
     var text: String
 
     var visibleInProgress: Bool {
-        let progressDetails = ["已调取相关记忆", "提示过长，执行被动压缩后重试", "单次输出达到上限，自动续跑", "目标未达成，继续：", "目标：暂缓评估"]
+        let progressDetails = [
+            "已调取相关记忆",
+            "提示过长，执行被动压缩后重试",
+            "单次输出达到上限，自动续跑",
+            "检测到格式异常的工具调用，自动重试",
+            "检测到空白回复，自动继续",
+            "待办事项仍在进行中，自动继续",
+            "目标未达成，继续：",
+            "目标：暂缓评估",
+        ]
         return !progressDetails.contains(where: { text.hasPrefix($0) })
     }
 }

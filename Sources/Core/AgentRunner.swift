@@ -19,6 +19,8 @@ struct RunnerConfig {
     /// Maximum rounds per run; `<= 0` means unlimited (guarded by doom-loop / stall detection).
     var maxTurns: Int = 80
     var maxTokensContinuationCap: Int = 3
+    var malformedToolCallRetryCap: Int = 2
+    var prematureStopRetryCap: Int = 1
     /// False for headless/unattended runs (e.g. isolated cron) that should auto-pause instead of waiting on UI prompts.
     var interactive: Bool = true
     var excludedTools: Set<String> = []
@@ -32,6 +34,115 @@ struct RunnerConfig {
 }
 
 enum RunnerRole { case main, subagent, teammate }
+
+/// Detects raw XML/DSML tool-call markup leaked into plain text (e.g. Qwen `<function=...>`, `<tool_call>`,
+/// DeepSeek `<｜DSML｜...>`, Anthropic `<antml:...>`) and premature mid-todo cutoffs when `finish_reason` is `stop`.
+enum ToolCallMarkupDetector {
+    /// Strips fenced Markdown code blocks and inline backtick spans so explanations of tool syntax do not false-positive.
+    static func stripCodeRegions(_ text: String) -> String {
+        var out: [String] = []
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 0
+        for line in text.components(separatedBy: "\n") {
+            let trimmedLeft = line.drop(while: { $0 == " " || $0 == "\t" })
+            if let first = trimmedLeft.first, first == "`" || first == "~" {
+                let run = trimmedLeft.prefix(while: { $0 == first }).count
+                if run >= 3 {
+                    if !inFence {
+                        inFence = true
+                        fenceChar = first
+                        fenceLen = run
+                        continue
+                    } else if first == fenceChar && run >= fenceLen
+                        && trimmedLeft.dropFirst(run).trimmingCharacters(in: .whitespaces).isEmpty {
+                        inFence = false
+                        continue
+                    }
+                }
+            }
+            guard !inFence else { continue }
+            let withoutInline = line.replacingOccurrences(of: #"`[^`\n]*`"#, with: "", options: .regularExpression)
+            out.append(withoutInline)
+        }
+        return out.joined(separator: "\n")
+    }
+
+    static func containsLeakedMarkup(text: String, toolNames: Set<String> = []) -> Bool {
+        let outside = stripCodeRegions(text)
+        guard outside.contains("<") else { return false }
+        let knownLower = Set(toolNames.map { $0.lowercased() })
+
+        // 1. Qwen / DashScope XML format: `<function=edit_file><parameter=...>` (including unclosed trailing markup).
+        if let regex = try? NSRegularExpression(pattern: #"<function=([A-Za-z0-9_.-]+)>"#),
+           let match = regex.firstMatch(in: outside, range: NSRange(outside.startIndex..., in: outside)),
+           let nameRange = Range(match.range(at: 1), in: outside) {
+            let fn = String(outside[nameRange]).lowercased()
+            if knownLower.contains(fn) || outside.contains("<parameter=") || outside.contains("</function>") {
+                return true
+            }
+        }
+        // 2. `<tool_call>` JSON/XML envelope leaked into content.
+        if outside.range(of: #"<tool_call>\s*(?:<function=|\{\s*"name"\s*:)"#, options: .regularExpression) != nil
+            || (outside.contains("<tool_call>") && outside.contains("</tool_call>")) {
+            return true
+        }
+        // 3. DeepSeek DSML / native tool tokens.
+        if outside.range(of: #"<[｜|]DSML[｜|](?:function_calls|invoke)\b|<[｜|]tool[▁_]calls?[▁_]begin[｜|]>"#, options: .regularExpression) != nil {
+            return true
+        }
+        // 4. Anthropic / compatible XML envelopes.
+        if outside.range(of: #"<antml:(?:function_calls|invoke)\b|<function_calls>\s*<invoke\b"#, options: .regularExpression) != nil {
+            return true
+        }
+        return false
+    }
+
+    static func containsLeakedMarkup(in response: ModelResponse, toolNames: Set<String>) -> Bool {
+        if containsLeakedMarkup(text: response.text, toolNames: toolNames) { return true }
+        // Some reasoning gateways trap tool-call XML inside `reasoning_content` and finish with empty `content`.
+        if response.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let thinking = response.blocks.compactMap { b -> String? in
+                if case .thinking(let t) = b { return t }
+                return nil
+            }.joined(separator: "\n")
+            if !thinking.isEmpty && containsLeakedMarkup(text: thinking, toolNames: toolNames) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Detects thinking-only blank stops and mid-step "dangling lead-in" stops while a todo item is `in_progress`.
+    static func isPrematureTodoStop(response: ModelResponse, hasInProgressTodo: Bool) -> (shouldContinue: Bool, isBlankTurn: Bool) {
+        let trimmed = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasThinking = response.blocks.contains {
+            if case .thinking(let t) = $0 { return !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            return false
+        }
+        if trimmed.isEmpty && hasThinking {
+            return (true, true)
+        }
+        guard hasInProgressTodo, !trimmed.isEmpty else { return (false, false) }
+        if trimmed.hasSuffix("?") || trimmed.hasSuffix("？") || trimmed.contains("```") {
+            return (false, false)
+        }
+        if trimmed.hasSuffix(":") || trimmed.hasSuffix("：") || trimmed.hasSuffix("...") || trimmed.hasSuffix("…") {
+            return (true, false)
+        }
+        if !trimmed.contains("\n"), trimmed.count <= 120 {
+            let doneHints = ["已完成", "修改完成", "已全部", "全部完成", "总结", "搞定", "All done", "Completed"]
+            if !doneHints.contains(where: { trimmed.contains($0) }) {
+                let leadHints = ["接下来", "下面我", "现在开始", "我先", "让我", "开始修改", "下一步", "正在",
+                                 "Let me ", "I will now ", "I'll now ", "Now I'll ", "Next, I'll "]
+                if leadHints.contains(where: { trimmed.contains($0) }) {
+                    return (true, false)
+                }
+            }
+        }
+        return (false, false)
+    }
+}
 
 /// Detects repetitive tool doom-loops and stalled read-only exploration so interactive sessions can run
 /// without an arbitrary low turn ceiling while remaining protected against runaway loops.
@@ -296,9 +407,12 @@ final class AgentRunner {
         harness.track(self)
     }
 
+    static let malformedToolCallPrompt = "[Malformed tool call] Your previous reply emitted raw or incomplete tool-call markup in plain text instead of a structured tool call, so nothing was executed. Re-issue the intended tool call using the structured tool-calling interface with complete, valid arguments."
+
     static func isResumablePauseNotice(_ text: String) -> Bool {
         text.hasPrefix("已达到最大轮数")
             || (text.contains("达到 token 上限") && text.contains("已暂停"))
+            || (text.contains("格式异常的工具调用") && text.contains("已暂停"))
             || (text.contains("死循环") && text.contains("已暂停"))
             || (text.contains("调查循环") && text.contains("已暂停"))
     }
@@ -373,6 +487,9 @@ final class AgentRunner {
 
         var reactiveRetries = 0
         var maxTokensContinuations = 0
+        var malformedToolRetries = 0
+        var prematureStopRetries = 0
+        var totalPrematureStopRetries = 0
         var turns = 0
         var advanceTurn = true
         var sentInitialTodoReminder = false
@@ -383,7 +500,14 @@ final class AgentRunner {
 
         if userText == nil, harness.pendingInjections(for: self).isEmpty,
            let last = messages.last, last.role == .assistant, !last.hasToolUse {
-            append(ChatMessage.user("[Continue] Resume from your summary above and proceed directly with the next concrete step.", synthetic: true))
+            let knownTools = Set(harness.toolSpecs(for: self).map(\.name))
+            if ToolCallMarkupDetector.containsLeakedMarkup(text: last.text, toolNames: knownTools) {
+                messages.removeLast()
+                emit(.messagesReplaced(messages))
+                append(ChatMessage.user(Self.malformedToolCallPrompt, synthetic: true))
+            } else {
+                append(ChatMessage.user("[Continue] Resume from your summary above and proceed directly with the next concrete step.", synthetic: true))
+            }
         }
 
         runLoop: while true {
@@ -491,6 +615,59 @@ final class AgentRunner {
             }
             maxTokensContinuations = 0
             if calls.isEmpty {
+                let knownTools = Set(tools.map(\.name))
+                if !tools.isEmpty && ToolCallMarkupDetector.containsLeakedMarkup(in: response, toolNames: knownTools) {
+                    // Roll back the corrupted assistant turn so broken XML/DSML tags never poison subsequent context.
+                    messages.removeLast()
+                    if malformedToolRetries < config.malformedToolCallRetryCap {
+                        malformedToolRetries += 1
+                        emit(.messagesReplaced(messages))
+                        emit(.notice("检测到格式异常的工具调用，自动重试（\(malformedToolRetries)/\(config.malformedToolCallRetryCap)）"))
+                        if !(messages.last?.synthetic == true && messages.last?.text == Self.malformedToolCallPrompt) {
+                            append(ChatMessage.user(Self.malformedToolCallPrompt, synthetic: true))
+                        }
+                        advanceTurn = false
+                        continue
+                    } else {
+                        if messages.last?.synthetic == true && messages.last?.text == Self.malformedToolCallPrompt {
+                            messages.removeLast()
+                        }
+                        emit(.messagesReplaced(messages))
+                        let pauseNotice = "模型连续返回格式异常的工具调用，已暂停；可点击继续重试或切换模型"
+                        if let handoff = await generatePauseHandoff(reasonPrompt: "[Malformed tool call] Execution was paused because the model repeatedly emitted raw tool-call markup instead of structured tool calls.") {
+                            append(ChatMessage.assistant(handoff))
+                            finalText = handoff
+                        } else {
+                            finalText = pauseNotice
+                        }
+                        emit(.notice(pauseNotice))
+                        break
+                    }
+                }
+                malformedToolRetries = 0
+
+                if !tools.isEmpty && config.role == .main
+                    && prematureStopRetries < config.prematureStopRetryCap
+                    && totalPrematureStopRetries < 3 {
+                    let hasInProgressTodo = todo.items.contains { $0.status == "in_progress" }
+                    let checkStop = ToolCallMarkupDetector.isPrematureTodoStop(response: response, hasInProgressTodo: hasInProgressTodo)
+                    if checkStop.shouldContinue {
+                        prematureStopRetries += 1
+                        totalPrematureStopRetries += 1
+                        if checkStop.isBlankTurn {
+                            messages.removeLast()
+                            emit(.messagesReplaced(messages))
+                            emit(.notice("检测到空白回复，自动继续（\(prematureStopRetries)/\(config.prematureStopRetryCap)）"))
+                            append(ChatMessage.user("[Incomplete turn] Your previous response ended after reasoning without emitting any tool call or visible reply. Proceed immediately with the intended tool call or concise response.", synthetic: true))
+                        } else {
+                            emit(.notice("待办事项仍在进行中，自动继续（\(prematureStopRetries)/\(config.prematureStopRetryCap)）"))
+                            append(ChatMessage.user("[Incomplete todos] You stopped without calling a tool while todo items are still in progress:\n\(todo.render())\nProceed immediately with the next concrete tool call. If all work is already complete, update todo_write to mark items completed and give a concise summary; if you need user confirmation or input, state your question clearly.", synthetic: true))
+                        }
+                        advanceTurn = false
+                        continue
+                    }
+                }
+
                 finalText = response.text
                 // s04/s17: Stop hooks may force the loop to continue (e.g. goal evaluator).
                 var force = await harness.hooks.runStop(messages, agent: config.name)
@@ -509,6 +686,8 @@ final class AgentRunner {
                 }
                 break
             }
+            malformedToolRetries = 0
+            prematureStopRetries = 0
 
             var results: [ContentBlock] = []
             var executedCalls: [(id: String, name: String, input: JSONValue, isError: Bool)] = []
@@ -647,7 +826,9 @@ final class AgentRunner {
         }
         guard let resp = try? await provider.complete(req, onDelta: deltaHandler) else { return nil }
         let clean = resp.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty, clean != "(mock: no more responses)" else { return nil }
+        guard !clean.isEmpty,
+              clean != "(mock: no more responses)",
+              !ToolCallMarkupDetector.containsLeakedMarkup(text: clean, toolNames: Set(harness.toolSpecs(for: self).map(\.name))) else { return nil }
         usage = usage + resp.usage
         emit(.usage(usage))
         return clean

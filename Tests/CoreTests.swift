@@ -95,6 +95,7 @@ struct CoreTests {
         await testProfileMaxTokensAndTruncationRecovery()
         await testArchiveDigestStallGuardAndTurnHandoff()
         await testUnlimitedTurnsDoomLoopGrepAndMultiEdit()
+        await testMalformedToolCallRollbackAndPrematureStopRecovery()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -2031,6 +2032,157 @@ struct CoreTests {
         } else {
             check(false, "Isolated cron: schedule failed")
         }
+    }
+
+    static func testMalformedToolCallRollbackAndPrematureStopRecovery() async {
+        let knownTools: Set<String> = ["edit_file", "write_file", "read_file", "grep", "bash", "todo_write"]
+
+        // 1. Detector catches Qwen / DeepSeek / Anthropic leaked markup while ignoring fenced & inline code explanations.
+        let qwenBroken = """
+
+        <function=edit_file>
+        <parameter=new_text>
+        HStack { Image(systemName: "plus.bubble") }
+        </parameter>
+        <parameter=old_text>
+        Label("新建会话", systemImage: "plus.bubble")
+        </parameter>
+        <parameter=path>
+        /tmp/ContentView.swift
+        </parameter>
+        </function>
+        parameter
+        """
+        check(ToolCallMarkupDetector.containsLeakedMarkup(text: qwenBroken, toolNames: knownTools),
+              "ToolCallMarkupDetector: detects Qwen <function=edit_file>...\\nparameter leaked markup")
+        check(ToolCallMarkupDetector.containsLeakedMarkup(text: "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"bash\">", toolNames: knownTools),
+              "ToolCallMarkupDetector: detects DeepSeek DSML leaked markup")
+        check(ToolCallMarkupDetector.containsLeakedMarkup(text: "<antml:function_calls><antml:invoke name=\"read_file\">", toolNames: knownTools),
+              "ToolCallMarkupDetector: detects Anthropic XML leaked markup")
+        let trappedInThink = ModelResponse(blocks: [.thinking("Let me edit:\n<tool_call>\n{\"name\":\"edit_file\"}")],
+                                           stopReason: .endTurn, usage: TokenUsage(input: 10, output: 20))
+        check(ToolCallMarkupDetector.containsLeakedMarkup(in: trappedInThink, toolNames: knownTools),
+              "ToolCallMarkupDetector: detects tool call trapped in thinking when visible text is empty")
+        let markdownExplanation = """
+        上次失败是因为模型输出了：
+        ```xml
+        <function=edit_file>
+        <parameter=path>ContentView.swift</parameter>
+        </function>
+        ```
+        行内引用 `<function=edit_file>` 或 `<｜DSML｜function_calls>` 也不应误判。
+        """
+        check(!ToolCallMarkupDetector.containsLeakedMarkup(text: markdownExplanation, toolNames: knownTools),
+              "ToolCallMarkupDetector: ignores tool tags inside Markdown code fences and inline backticks")
+
+        // 2. Exact qwen4-max Round 13 scenario: rolls back broken XML message (no context poisoning) and completes edit on retry.
+        let hEdit = makeHarness("malformed-qwen", provider: nil)
+        let targetURL = hEdit.workspace.appendingPathComponent("View.swift")
+        try? "Label(\"New\", systemImage: \"plus.bubble\")\n".write(to: targetURL, atomically: true, encoding: .utf8)
+        var qwenStep = 0
+        let qwenMock = MockProvider(handler: { req in
+            qwenStep += 1
+            if qwenStep == 1 {
+                return ModelResponse(blocks: [.thinking("Change Label to HStack"), .text(qwenBroken)],
+                                     stopReason: .endTurn, usage: TokenUsage(input: 50, output: 120))
+            }
+            if qwenStep == 2 {
+                let leakedInHistory = req.messages.contains { $0.text.contains("<function=edit_file>") }
+                check(!leakedInHistory, "Malformed retry: broken <function=edit_file> assistant turn was rolled back before retry")
+                return MockProvider.tool("edit_file", [
+                    "path": "View.swift",
+                    "old_text": "Label(\"New\", systemImage: \"plus.bubble\")",
+                    "new_text": "HStack { Text(\"New\") }",
+                ], id: "ef_ok")
+            }
+            return MockProvider.text("已将图标颜色改为与其他图标一致。")
+        })
+        hEdit.provider = qwenMock
+        var qwenCfg = RunnerConfig()
+        qwenCfg.maxTurns = 3
+        let rQwen = AgentRunner(harness: hEdit, config: qwenCfg)
+        var qwenRounds: [Int] = []
+        var qwenNotices: [String] = []
+        rQwen.observer = { e in
+            if case .roundStarted(let r, _) = e { qwenRounds.append(r) }
+            if case .notice(let n) = e { qwenNotices.append(n) }
+        }
+        let qwenOut = (try? await rQwen.run("改图标颜色")) ?? ""
+        let editedSwift = (try? String(contentsOf: targetURL, encoding: .utf8)) ?? ""
+        check(qwenOut == "已将图标颜色改为与其他图标一致。" && editedSwift.contains("HStack { Text(\"New\") }"),
+              "Malformed retry: recovers from leaked <function=edit_file> and applies edit")
+        check(qwenRounds == [1, 2], "Malformed retry: rollback retry does not consume extra round budget (\(qwenRounds))")
+        check(!rQwen.messages.contains { $0.text.contains("<function=edit_file>") },
+              "Malformed retry: final transcript remains free of broken XML")
+        check(qwenNotices.contains { $0.contains("检测到格式异常的工具调用，自动重试（1/2）") },
+              "Malformed retry: records auto-retry notice")
+
+        // 3. Exhausting malformed retry cap pauses resumably without leaving broken XML, and resuming older broken sessions cleans tail.
+        let brokenForever = MockProvider(handler: { req in
+            if req.tools.isEmpty { return MockProvider.text("模型工具格式异常，已保存前序定位结果，切换模型后可继续修改。") }
+            return ModelResponse(blocks: [.text(qwenBroken)], stopReason: .endTurn, usage: TokenUsage(input: 20, output: 40))
+        })
+        let hCap = makeHarness("malformed-cap", provider: brokenForever)
+        var capCfg = RunnerConfig()
+        capCfg.malformedToolCallRetryCap = 2
+        let rCap = AgentRunner(harness: hCap, config: capCfg)
+        var capNotices: [String] = []
+        rCap.observer = { if case .notice(let n) = $0 { capNotices.append(n) } }
+        let capOut = (try? await rCap.run("edit")) ?? ""
+        check(brokenForever.requests.count == 4, "Malformed cap: 1 initial + 2 retries + 1 tool-free handoff = 4 calls (got \(brokenForever.requests.count))")
+        check(capOut.contains("切换模型后可继续") && !rCap.messages.contains { $0.text.contains("<function=edit_file>") },
+              "Malformed cap: rolls back all broken XML turns and writes clean handoff summary")
+        check(capNotices.last.map { AgentRunner.isResumablePauseNotice($0) } == true,
+              "Malformed cap: pause notice is marked resumable for Continue button")
+
+        let hLegacy = makeHarness("legacy-broken", provider: MockProvider(responses: [MockProvider.text("继续完成修改。")]))
+        let legacyBrokenSession = AgentRunner(
+            harness: hLegacy,
+            config: RunnerConfig(),
+            messages: [.user("改颜色"), ChatMessage.assistant(qwenBroken)]
+        )
+        let legacyResumed = (try? await legacyBrokenSession.run(nil)) ?? ""
+        check(legacyResumed == "继续完成修改。" && !legacyBrokenSession.messages.contains { $0.text.contains("<function=edit_file>") },
+              "Malformed resume: run(nil) strips pre-existing trailing broken XML turn before continuing")
+
+        // 4. Thinking-only blank stop and mid-todo dangling lead-in auto-continue, while user questions stop immediately.
+        let blankThenDone = MockProvider(responses: [
+            ModelResponse(blocks: [.thinking("I should inspect and answer...")], stopReason: .endTurn, usage: TokenUsage(input: 10, output: 15)),
+            MockProvider.text("检查完毕。"),
+        ])
+        let hBlank = makeHarness("blank-stop", provider: blankThenDone)
+        let rBlank = AgentRunner(harness: hBlank, config: RunnerConfig())
+        let blankOut = (try? await rBlank.run("检查")) ?? ""
+        check(blankOut == "检查完毕。" && rBlank.messages.filter { $0.role == .assistant }.count == 1,
+              "Premature stop: rolls back thinking-only blank turn and completes cleanly")
+
+        let midTodoMock = MockProvider(responses: [
+            MockProvider.tool("todo_write", ["todos": [
+                ["content": "定位文件", "status": "completed"],
+                ["content": "修改图标颜色", "status": "in_progress"],
+            ]], id: "td_1"),
+            MockProvider.text("主仓库已确认，接下来修改图标颜色："),
+            MockProvider.tool("todo_write", ["todos": [
+                ["content": "定位文件", "status": "completed"],
+                ["content": "修改图标颜色", "status": "completed"],
+            ]], id: "td_2"),
+            MockProvider.text("全部修改已完成。"),
+        ])
+        let hMidTodo = makeHarness("mid-todo", provider: midTodoMock)
+        let rMidTodo = AgentRunner(harness: hMidTodo, config: RunnerConfig())
+        let midTodoOut = (try? await rMidTodo.run("修改图标")) ?? ""
+        check(midTodoOut == "全部修改已完成。" && !rMidTodo.todo.hasOpenItems,
+              "Premature stop: auto-continues when model stops after dangling colon lead-in with in_progress todo")
+
+        let questionMock = MockProvider(responses: [
+            MockProvider.tool("todo_write", ["todos": [["content": "确认目标目录", "status": "in_progress"]]], id: "td_q"),
+            MockProvider.text("发现了两个仓库目录，请问你要修改哪一个？"),
+        ])
+        let hQuestion = makeHarness("todo-question", provider: questionMock)
+        let rQuestion = AgentRunner(harness: hQuestion, config: RunnerConfig())
+        let questionOut = (try? await rQuestion.run("修改仓库")) ?? ""
+        check(questionOut == "发现了两个仓库目录，请问你要修改哪一个？" && questionMock.requests.count == 2,
+              "Premature stop: does not nudge when assistant asks user a question")
     }
 }
 

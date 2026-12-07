@@ -129,6 +129,7 @@ struct CoreTests {
         await testUnlimitedTurnsDoomLoopGrepAndMultiEdit()
         await testMalformedToolCallRollbackAndPrematureStopRecovery()
         await testSecurityCachingRetryAndToolsUpgrades()
+        await testSandboxCheckpointsDiffAndGit()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -730,7 +731,7 @@ struct CoreTests {
         check(SlashCommandCatalog.query(in: "hello") == nil, "Slash: plain text is not a query")
 
         let all = SlashCommandCatalog.matches(for: "/")
-        check(all.map(\.command) == ["/goal", "/goal clear", "/compact", "/clear"], "Slash: bare / lists every command")
+        check(all.map(\.command) == ["/goal", "/goal clear", "/compact", "/rewind", "/clear"], "Slash: bare / lists every command")
         check(all.first?.insertion == "/goal ", "Slash: /goal inserts a trailing space for the condition")
         check(all.first?.needsArgument == true, "Slash: /goal waits for its condition")
         check(all.first(where: { $0.command == "/goal clear" })?.insertion == "/goal clear", "Slash: /goal clear inserts the full command")
@@ -1315,7 +1316,7 @@ struct CoreTests {
         check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
 
-        check(InspectorTab.allCases.count == 11 && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector rail: all 11 tabs have icon and title")
+        check(InspectorTab.allCases.count == 12 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector rail: all 12 tabs have icon and title")
         check(InspectorRailLayout.collapsedWidth < 56 && InspectorRailLayout.expandedWidth > InspectorRailLayout.collapsedWidth + 50, "Inspector rail: collapsed strip is icon-narrow and hover drawer is wider")
         check(InspectorRailLayout.displayWidth(isHovered: false) == InspectorRailLayout.collapsedWidth, "Inspector rail: unhovered width stays narrow")
         check(InspectorRailLayout.displayWidth(isHovered: true) == InspectorRailLayout.expandedWidth, "Inspector rail: hovered width expands leftward with labels")
@@ -2490,6 +2491,258 @@ struct CoreTests {
         let roWeb = PermissionPolicy(workspace: hSafeEdit.workspace, mode: .readOnly)
         check(roWeb.evaluate(tool: "web_fetch", input: ["url": "https://example.com"], cwd: hSafeEdit.workspace, mutating: false) == .allow,
               "Permissions: web_fetch allowed in readOnly mode")
+    }
+
+    static func testSandboxCheckpointsDiffAndGit() async {
+        // 1. Seatbelt SBPL profile generation & libsandbox kernel-compiler validation.
+        let sbWS = tempWorkspace("sandbox-sbpl")
+        let extraWrite = sbWS.deletingLastPathComponent().appendingPathComponent("extra-cache")
+        let fakeHome = sbWS.deletingLastPathComponent().appendingPathComponent("fake-home")
+        let fakeSupport = fakeHome.appendingPathComponent("Library/Application Support/HarnessStudio")
+        let sbCfg = SandboxConfig(
+            enabled: true,
+            allowNetwork: false,
+            workspace: sbWS,
+            cwd: sbWS,
+            extraWritablePaths: [extraWrite.path],
+            protectedWritePaths: [fakeSupport.path],
+            homeDirectory: fakeHome
+        )
+        let profileNoNet = TerminalSandbox.generateProfile(sbCfg)
+        check(TerminalSandbox.validateProfile(profileNoNet) == nil,
+              "Seatbelt SBPL: default no-network profile compiles cleanly via libsandbox")
+        check(profileNoNet.contains("(deny network*)")
+              && profileNoNet.contains("(deny file-write*)")
+              && profileNoNet.contains(sbWS.resolvingSymlinksInPath().path)
+              && profileNoNet.contains(extraWrite.standardizedFileURL.path)
+              && profileNoNet.contains(".git/hooks")
+              && profileNoNet.contains(".ssh")
+              && profileNoNet.contains("Application Support/HarnessStudio"),
+              "Seatbelt SBPL: enforces network block, workspace/extra write allowlist, and .ssh/.git-hooks/support-dir protections")
+
+        var sbNetCfg = sbCfg
+        sbNetCfg.allowNetwork = true
+        let profileWithNet = TerminalSandbox.generateProfile(sbNetCfg)
+        check(TerminalSandbox.validateProfile(profileWithNet) == nil && !profileWithNet.contains("(deny network*)"),
+              "Seatbelt SBPL: allowNetwork=true omits network deny and compiles cleanly")
+
+        let sandboxErrFmt = ShellRunner.format(
+            ShellResult(output: "zsh:1: operation not permitted: /etc/hosts", exitCode: 1, timedOut: false, sandboxed: true),
+            timeout: 30
+        )
+        check(sandboxErrFmt.contains("bypass_sandbox=true"),
+              "ShellRunner: appends bypass_sandbox guidance hint when a sandboxed command hits Operation not permitted")
+
+        // 2. Antigravity CommandPrefixMatcher & Deny > Ask > Allow unified permission precedence.
+        check(CommandPrefixMatcher.suggestedPrefix(for: "git push origin master") == "git push",
+              "CommandPrefix: generalizes git subcommand")
+        check(CommandPrefixMatcher.suggestedPrefix(for: "npm install lodash 2>&1") == "npm install",
+              "CommandPrefix: preserves auto-approvability across benign 2>&1 fd redirect")
+        check(CommandPrefixMatcher.suggestedPrefix(for: "python3 -m pytest Tests/") == "python3 -m pytest",
+              "CommandPrefix: generalizes python3 -m <module>")
+        check(CommandPrefixMatcher.suggestedPrefix(for: "curl -fsSL https://example.com/api") == "curl",
+              "CommandPrefix: generalizes single-verb curl")
+        check(CommandPrefixMatcher.suggestedPrefix(for: "git push origin master && rm -rf build") == nil,
+              "CommandPrefix: rejects compound && chains")
+        check(CommandPrefixMatcher.suggestedPrefix(for: "git push $(whoami)") == nil,
+              "CommandPrefix: rejects command substitutions")
+        check(CommandPrefixMatcher.suggestedPrefix(for: "curl https://a.com > out.txt") == nil,
+              "CommandPrefix: rejects file output redirects")
+        check(CommandPrefixMatcher.suggestedPrefix(for: "rm -rf build") == nil,
+              "CommandPrefix: never suggests blanket prefix for destructive rm")
+
+        var pol = PermissionPolicy(
+            workspace: sbWS,
+            mode: .ask,
+            sandboxEnabled: true,
+            alwaysAllowed: [],
+            allowedCommandPrefixes: ["git push"],
+            deniedCommandPrefixes: ["git push --force"]
+        )
+        // Sandboxed safe command -> allow
+        check(pol.evaluate(tool: "bash", input: ["command": "ls -la"], cwd: sbWS, mutating: true) == .allow,
+              "Antigravity policy: normal command inside sandbox auto-allows")
+        // Unsandboxed command not in allowlist -> ask
+        if case .ask(let bypassReason) = pol.evaluate(tool: "bash", input: ["command": "curl https://example.com", "bypass_sandbox": true], cwd: sbWS, mutating: true) {
+            check(bypassReason.contains("脱离沙箱"), "Antigravity policy: bypass_sandbox=true asks for approval")
+        } else {
+            check(false, "Antigravity policy: bypass_sandbox=true should ask for approval")
+        }
+        // Unsandboxed command matching allowed prefix -> allow!
+        check(pol.evaluate(tool: "bash", input: ["command": "git push origin v1.0.47", "bypass_sandbox": true], cwd: sbWS, mutating: true) == .allow,
+              "Antigravity policy: clean command matching allowedCommandPrefixes auto-allows bypass_sandbox")
+        // Chained command trying to piggyback on allowed prefix -> still asks!
+        if case .ask = pol.evaluate(tool: "bash", input: ["command": "git push origin main && curl https://evil.test", "bypass_sandbox": true], cwd: sbWS, mutating: true) {
+            check(true, "Antigravity policy: chained command cannot piggyback on allowed prefix")
+        } else {
+            check(false, "Antigravity policy: chained command should not match allowed prefix")
+        }
+        // Precedence Deny > Allow even in autoApprove mode and inside chained commands!
+        pol.mode = .autoApprove
+        if case .deny = pol.evaluate(tool: "bash", input: ["command": "echo hi && /usr/bin/git push --force origin main", "bypass_sandbox": true], cwd: sbWS, mutating: true) {
+            check(true, "Antigravity policy: deniedCommandPrefixes beats allowedCommandPrefixes and autoApprove even in chains")
+        } else {
+            check(false, "Antigravity policy: deniedCommandPrefixes must take strict highest precedence")
+        }
+
+        // Harness loop approval -> allowCommandPrefix persists and auto-approves second call
+        let prefixMock = MockProvider(responses: [
+            MockProvider.tool("bash", ["command": "echo push-1", "bypass_sandbox": true], id: "bp1"),
+            MockProvider.tool("bash", ["command": "echo push-2", "bypass_sandbox": true], id: "bp2"),
+            MockProvider.text("done"),
+        ])
+        let hPrefix = makeHarness("prefix-loop", provider: prefixMock, mode: .ask)
+        var promptCount = 0
+        var persistedPrefixes: [String] = []
+        hPrefix.onAllowCommandPrefix = { persistedPrefixes.append($0) }
+        hPrefix.approvalHandler = { _ in
+            promptCount += 1
+            return .allowCommandPrefix("echo")
+        }
+        let prefixRunner = AgentRunner(harness: hPrefix, config: RunnerConfig())
+        _ = try? await prefixRunner.run("run two unsandboxed echos")
+        check(promptCount == 1 && persistedPrefixes == ["echo"],
+              "Antigravity approval loop: allowCommandPrefix persists prefix and skips second prompt (prompts=\(promptCount))")
+
+        // 3. CheckpointStore + UnifiedDiff + multi-step rollback + safety backup + mtime sync.
+        let hCP = makeHarness("checkpoints", provider: nil)
+        let cpRunner = AgentRunner(harness: hCP, config: RunnerConfig())
+        let cpCtx = cpRunner.context
+        let appFile = hCP.workspace.appendingPathComponent("App.swift")
+        let extraFile = hCP.workspace.appendingPathComponent("Extra.swift")
+        try? "line1\nline2\nline3\n".write(to: appFile, atomically: true, encoding: .utf8)
+
+        // Read file first so observedFileModDates tracks it
+        _ = await hCP.registry.dispatch("read_file", input: ["path": "App.swift"], context: cpCtx)
+        // Step A: edit_file modifies App.swift
+        let (_, cpEditErr) = await hCP.registry.dispatch("edit_file", input: [
+            "path": "App.swift",
+            "old_text": "line2",
+            "new_text": "line2_edited\nline2_bonus",
+        ], context: cpCtx)
+        check(!cpEditErr, "Checkpoint setup: edit_file succeeds")
+        // Step B: write_file creates Extra.swift
+        let (_, cpWriteErr) = await hCP.registry.dispatch("write_file", input: [
+            "path": "Extra.swift",
+            "content": "struct Extra {}\n",
+        ], context: cpCtx)
+        check(!cpWriteErr, "Checkpoint setup: write_file creates Extra.swift")
+        // Step C: bash modifies Extra.swift and creates FromBash.txt
+        let (_, cpBashErr) = await hCP.registry.dispatch("bash", input: [
+            "command": "printf 'hello bash\\n' > FromBash.txt && printf '// footer\\n' >> Extra.swift",
+        ], context: cpCtx)
+        check(!cpBashErr, "Checkpoint setup: bash mutates workspace files")
+
+        let cpList = hCP.checkpoints.list(for: cpRunner.id)
+        check(cpList.count == 3, "CheckpointStore: recorded 3 checkpoints across edit_file, write_file, and bash (got \(cpList.count))")
+        let netChanges = hCP.checkpoints.sessionChanges(for: cpRunner.id)
+        check(netChanges.map(\.relativePath) == ["App.swift", "Extra.swift", "FromBash.txt"],
+              "CheckpointStore: sessionChanges aggregates net modified & created files (\(netChanges.map(\.relativePath)))")
+        if let appSummary = netChanges.first(where: { $0.relativePath == "App.swift" }) {
+            let d = hCP.checkpoints.diff(for: appSummary)
+            check(appSummary.kind == .modified && d.addedLines == 2 && d.removedLines == 1 && d.hunks.count == 1,
+                  "UnifiedDiff: computes +2/-1 hunk for App.swift")
+        } else {
+            check(false, "CheckpointStore: missing App.swift summary")
+        }
+
+        // Rewind to before Step B (write_file Extra.swift): should delete Extra.swift & FromBash.txt while keeping Step A's App.swift!
+        let stepB = cpList[1] // cpList is newest-first: [0]=bash, [1]=write_file Extra.swift, [2]=edit_file App.swift
+        let rewindB = try? hCP.checkpoints.restore(checkpointID: stepB.id, createBackup: true)
+        check(rewindB != nil
+              && !FileManager.default.fileExists(atPath: extraFile.path)
+              && !FileManager.default.fileExists(atPath: hCP.workspace.appendingPathComponent("FromBash.txt").path)
+              && ((try? String(contentsOf: appFile, encoding: .utf8))?.contains("line2_edited") == true),
+              "CheckpointStore restore: rolling back to Step B deletes files created in Steps B & C while preserving Step A")
+
+        // Restore the automatic backup checkpoint to undo the rollback!
+        if let backupID = rewindB?.backupCheckpointID {
+            _ = try? hCP.checkpoints.restore(checkpointID: backupID)
+            check(FileManager.default.fileExists(atPath: extraFile.path)
+                  && ((try? String(contentsOf: extraFile, encoding: .utf8))?.contains("// footer") == true)
+                  && FileManager.default.fileExists(atPath: hCP.workspace.appendingPathComponent("FromBash.txt").path),
+                  "CheckpointStore autoBackup: 1-click restores pre-rollback files")
+        } else {
+            check(false, "CheckpointStore restore: should emit backupCheckpointID")
+        }
+
+        // Revert single file App.swift back to baseline and verify edit_file immediately works without mtime conflict!
+        if let appSummary2 = hCP.checkpoints.sessionChanges(for: cpRunner.id).first(where: { $0.relativePath == "App.swift" }) {
+            _ = try? hCP.checkpoints.revertSingleFile(appSummary2, sessionID: cpRunner.id)
+            check((try? String(contentsOf: appFile, encoding: .utf8)) == "line1\nline2\nline3\n",
+                  "CheckpointStore revertSingleFile: restores App.swift to original baseline")
+            check(!hCP.checkpoints.sessionChanges(for: cpRunner.id).contains(where: { $0.relativePath == "App.swift" }),
+                  "CheckpointStore sessionChanges: reverted file automatically disappears from net session diff")
+            let (_, postRevertEditErr) = await hCP.registry.dispatch("edit_file", input: [
+                "path": "App.swift",
+                "old_text": "line3",
+                "new_text": "line3_after_revert",
+            ], context: cpCtx)
+            check(!postRevertEditErr,
+                  "CheckpointStore + mtime guard: refreshes observedFileModDates so subsequent edit_file succeeds cleanly")
+        }
+
+        // Manual checkpoint snapshot & restore
+        let manual = hCP.checkpoints.createManualCheckpoint(title: "V1 稳定态", sessionID: cpRunner.id)
+        try? "corrupted".write(to: appFile, atomically: true, encoding: .utf8)
+        try? "stray".write(to: hCP.workspace.appendingPathComponent("Stray.txt"), atomically: true, encoding: .utf8)
+        _ = try? hCP.checkpoints.restore(checkpointID: manual.id)
+        check(((try? String(contentsOf: appFile, encoding: .utf8))?.contains("line3_after_revert") == true)
+              && !FileManager.default.fileExists(atPath: hCP.workspace.appendingPathComponent("Stray.txt").path),
+              "CheckpointStore manual snapshot: restores modified files and removes stray post-snapshot files")
+
+        // 4. GitRepositoryService: init, status, diff, stage, unstage, discard (with backup), commit, commitDiff.
+        let gitWS = tempWorkspace("git-panel")
+        let nonRepoStatus = await GitRepositoryService.status(in: gitWS)
+        check(!nonRepoStatus.isRepo, "Git service: detects non-repository directory")
+        if case .success = await GitRepositoryService.initRepository(in: gitWS) {
+            check(true, "Git service: initializes repository")
+        } else {
+            check(false, "Git service: initRepository failed")
+        }
+        try? "alpha\nbeta\n".write(to: gitWS.appendingPathComponent("hello.txt"), atomically: true, encoding: .utf8)
+        let st1 = await GitRepositoryService.status(in: gitWS)
+        check(st1.isRepo && st1.unstaged.count == 1 && st1.unstaged[0].statusCode == "?" && st1.unstaged[0].addedLines == 2,
+              "Git service: reports untracked file with line count")
+        let untrackedDiff = await GitRepositoryService.diff(for: st1.unstaged[0], in: gitWS)
+        check(untrackedDiff.kind == .added && untrackedDiff.addedLines == 2,
+              "Git service: generates unified diff for untracked file")
+
+        _ = await GitRepositoryService.stageAll(in: gitWS)
+        let stStaged = await GitRepositoryService.status(in: gitWS)
+        check(stStaged.staged.count == 1 && stStaged.unstaged.isEmpty, "Git service: stageAll moves file to staged")
+        _ = await GitRepositoryService.unstage(paths: ["hello.txt"], in: gitWS)
+        let stUnstaged = await GitRepositoryService.status(in: gitWS)
+        check(stUnstaged.staged.isEmpty && stUnstaged.unstaged.count == 1, "Git service: unstage before first commit works cleanly")
+
+        let commitRes = await GitRepositoryService.commit(message: "Initial commit", stageAllIfEmpty: true, in: gitWS)
+        if case .success = commitRes {
+            check(true, "Git service: commits staged changes with fallback author config")
+        } else {
+            check(false, "Git service: commit failed (\(commitRes))")
+        }
+        let stAfterCommit = await GitRepositoryService.status(in: gitWS)
+        check(stAfterCommit.totalChangedCount == 0 && stAfterCommit.recentCommits.first?.subject == "Initial commit",
+              "Git service: clean working tree and recent commit log after commit")
+        if let firstHash = stAfterCommit.recentCommits.first?.hash {
+            let cDiffs = await GitRepositoryService.commitDiff(hash: firstHash, in: gitWS)
+            check(cDiffs.count == 1 && cDiffs[0].path == "hello.txt" && cDiffs[0].addedLines == 2,
+                  "Git service: parses commit diff via UnifiedDiff.parseGitPatch")
+        }
+
+        // Modify tracked file & discard via GitRepositoryService, ensuring CheckpointStore saves an autoBackup!
+        let gitCP = CheckpointStore(workspace: gitWS)
+        try? "alpha\nbeta_dirty\n".write(to: gitWS.appendingPathComponent("hello.txt"), atomically: true, encoding: .utf8)
+        let stDirty = await GitRepositoryService.status(in: gitWS)
+        if let dirtyItem = stDirty.unstaged.first {
+            _ = await GitRepositoryService.discard(item: dirtyItem, in: gitWS, checkpointStore: gitCP)
+            check((try? String(contentsOf: gitWS.appendingPathComponent("hello.txt"), encoding: .utf8)) == "alpha\nbeta\n",
+                  "Git service discard: reverts tracked file to HEAD")
+            check(gitCP.checkpoints.contains(where: { $0.kind == .autoBackup }),
+                  "Git service discard: automatically saves safety backup checkpoint before discarding")
+        } else {
+            check(false, "Git service: expected modified hello.txt")
+        }
     }
 }
 

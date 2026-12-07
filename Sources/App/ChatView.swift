@@ -208,9 +208,34 @@ struct ChatView: View {
     @State private var showDetails = false
 
     var body: some View {
+        let _ = model.stateVersion
+        let sessionDiffs = session.sessionHarness.checkpoints.sessionChanges(for: session.id)
         VStack(spacing: 0) {
             if let goal = session.record.goal { goalBar(goal) }
-            HStack {
+            HStack(spacing: 10) {
+                if !sessionDiffs.isEmpty {
+                    let added = sessionDiffs.reduce(0) { $0 + $1.addedLines }
+                    let removed = sessionDiffs.reduce(0) { $0 + $1.removedLines }
+                    Button {
+                        UserDefaults.standard.set(ChangesSubtab.session.rawValue, forKey: "inspector.changes.subtab")
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            model.openInspectorTab(.changes)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.caption.weight(.semibold))
+                            Text("\(sessionDiffs.count) 个文件改动")
+                                .font(.caption.weight(.medium))
+                            DiffStatLabel(added: added, removed: removed)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.11)))
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开「变更与检查点」面板审阅 Diff 或一键回滚")
+                }
                 Spacer()
                 Button(showDetails ? "收起详情" : "显示详情") { showDetails.toggle() }
             }
@@ -315,7 +340,7 @@ struct ChatView: View {
             Text("直接输入任务即可。可用命令：").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
                 Text("/goal <完成条件>　设定目标，由独立评估器判断是否完成")
-                Text("/goal clear　清除目标　·　/compact　压缩上下文　·　/clear　清空会话")
+                Text("/goal clear　清除目标　·　/rewind　回滚最近文件改动　·　/compact　压缩上下文　·　/clear　清空会话")
             }
             .font(.callout.monospaced())
             .foregroundStyle(.secondary)
@@ -480,7 +505,7 @@ struct ChatView: View {
         .popover(isPresented: $showPermissionPicker, arrowEdge: .bottom) {
             ComposerPermissionPopover(onClose: { showPermissionPicker = false }, onLearnMore: {
                 showPermissionPicker = false
-                UserDefaults.standard.set("general", forKey: "settings.selectedTab")
+                UserDefaults.standard.set("sandbox", forKey: "settings.selectedTab")
                 openSettings()
             })
             .environmentObject(model)
@@ -780,9 +805,33 @@ struct ComposerPermissionPopover: View {
                 }
                 .buttonStyle(.plain)
             }
+
+            Divider().padding(.vertical, 6)
+
+            HStack(spacing: 10) {
+                Image(systemName: model.config.settings.sandboxEnabled ? "lock.shield.fill" : "lock.open")
+                    .foregroundStyle(model.config.settings.sandboxEnabled ? Color.green : Color.orange)
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("终端沙箱（Seatbelt）")
+                        .font(.callout.weight(.medium))
+                    Text(model.config.settings.sandboxEnabled ? "隔离 bash 文件写入范围与联网请求" : "已关闭，bash 直接在宿主机运行")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { model.config.settings.sandboxEnabled },
+                    set: { var s = model.config.settings; s.sandboxEnabled = $0; model.updateSettings(s) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+            .padding(.horizontal, 4)
         }
         .padding(14)
-        .frame(width: 360)
+        .frame(width: 372)
     }
 }
 
@@ -1101,6 +1150,10 @@ struct ToolCallCard: View {
         if name == "edit_file", let path = v["path"]?.stringValue, let edits = v["edits"]?.arrayValue, edits.count > 1 {
             return "\(path)（\(edits.count) 处修改）"
         }
+        if name == "bash", let cmd = v["command"]?.stringValue {
+            let prefix = (v["bypass_sandbox"]?.boolValue == true) ? "[沙箱外] " : ""
+            return prefix + cmd.replacingOccurrences(of: "\n", with: " ")
+        }
         for key in ["command", "path", "pattern", "prompt", "subject", "name", "task_id", "cron", "to"] {
             if let s = v[key]?.stringValue { return s.replacingOccurrences(of: "\n", with: " ") }
         }
@@ -1246,10 +1299,22 @@ struct ApprovalCard: View {
     let pending: PendingApproval
     var body: some View {
         let r = pending.request
+        let isBash = (r.toolName == "bash" || r.toolName == "background_run")
+        let command = r.input["command"]?.stringValue ?? ""
+        let bypassSandbox = r.input["bypass_sandbox"]?.boolValue == true
+        let suggestedPrefix = isBash ? CommandPrefixMatcher.suggestedPrefix(for: command) : nil
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
+            HStack(spacing: 6) {
                 Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
                 Text("需要审批：\(r.reason)").bold()
+                if bypassSandbox {
+                    Text("脱离沙箱")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(Color.orange.opacity(0.16)))
+                }
                 Spacer()
                 let source = (!r.workspacePath.isEmpty && model.config.workspaces.count > 1)
                     ? "\(URL(fileURLWithPath: r.workspacePath).lastPathComponent) · \(r.agentName)"
@@ -1261,7 +1326,12 @@ struct ApprovalCard: View {
             HStack {
                 Spacer()
                 Button("拒绝", role: .destructive) { model.resolveApproval(r.id, .deny) }
-                if r.toolName != "bash" {
+                if let suggestedPrefix {
+                    Button("始终允许「\(suggestedPrefix)」") {
+                        model.resolveApproval(r.id, .allowCommandPrefix(suggestedPrefix))
+                    }
+                    .help("对后续结构干净的「\(suggestedPrefix) …」命令自动放行（可在 设置 → 沙箱与权限 中撤销）")
+                } else if !isBash {
                     Button("本次会话始终允许") { model.resolveApproval(r.id, .allowAlways) }
                 }
                 Button("允许一次") { model.resolveApproval(r.id, .allowOnce) }.keyboardShortcut(.defaultAction)

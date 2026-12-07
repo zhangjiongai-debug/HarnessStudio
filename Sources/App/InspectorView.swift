@@ -9,6 +9,7 @@ struct InspectorView: View {
         Group {
             switch model.inspectorTab {
             case .plan: PlanPanel()
+            case .changes: ChangesPanel()
             case .tasks: TaskGraphPanel()
             case .memory: MemoryPanel()
             case .skills: SkillsPanel()
@@ -1058,14 +1059,34 @@ struct ApprovalsPanel: View {
         let _ = model.stateVersion
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                PanelHeader(title: "审批", subtitle: "三道关：禁止列表 → 规则匹配 → 人工审批")
+                PanelHeader(title: "审批", subtitle: "优先级：禁止规则 > 风险/越界询问 > 前缀白名单")
                 Picker("权限模式", selection: Binding(get: { model.config.settings.permissionMode },
                                                   set: { var s = model.config.settings; s.permissionMode = $0; model.updateSettings(s) })) {
                     ForEach(PermissionMode.allCases) { Text($0.displayName).tag($0) }
                 }
+                Toggle("启用系统级终端沙箱（sandbox-exec）", isOn: Binding(
+                    get: { model.config.settings.sandboxEnabled },
+                    set: { var s = model.config.settings; s.sandboxEnabled = $0; model.updateSettings(s) }
+                ))
+                .font(.callout)
                 if model.pendingApprovals.isEmpty { Text("没有待审批的操作").foregroundStyle(.secondary) }
                 ForEach(model.pendingApprovals) { ApprovalCard(pending: $0) }
                 PlanReviewSection()
+                Divider()
+                Text("始终允许的命令前缀").font(.subheadline.bold())
+                let prefixes = model.config.settings.allowedCommandPrefixes
+                if prefixes.isEmpty { Text("无（可在审批卡片点击「始终允许前缀」或前往 设置 → 沙箱与权限 添加）").foregroundStyle(.secondary).font(.caption) }
+                ForEach(prefixes, id: \.self) { pfx in
+                    HStack {
+                        Text(pfx).font(.caption.monospaced())
+                        Spacer()
+                        Button("撤销") {
+                            var s = model.config.settings
+                            s.allowedCommandPrefixes.removeAll { $0 == pfx }
+                            model.updateSettings(s)
+                        }
+                    }
+                }
                 Divider()
                 Text("本次运行始终允许的工具").font(.subheadline.bold())
                 let allowed = model.harness.alwaysAllowed.sorted()
@@ -1079,7 +1100,9 @@ struct ApprovalsPanel: View {
                 }
                 Divider()
                 Text("禁止列表").font(.subheadline.bold())
-                Text(PermissionPolicy.denyList.joined(separator: "  ·  ")).font(.caption.monospaced()).foregroundStyle(.secondary)
+                let customDenied = model.config.settings.deniedCommandPrefixes
+                Text((PermissionPolicy.denyList + customDenied).joined(separator: "  ·  "))
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
             }.padding(12)
         }
     }

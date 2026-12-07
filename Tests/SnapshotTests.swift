@@ -70,6 +70,8 @@ struct SnapshotTests {
         let mock = MockProvider(responses: [
             MockProvider.text("[0]"),  // memory selection call
             MockProvider.tool("todo_write", ["todos": [["content": "查看项目结构", "status": "completed"], ["content": "拆分任务", "status": "in_progress"], ["content": "实现并测试", "status": "pending"]]], id: "t1", text: "先列个计划。"),
+            MockProvider.tool("write_file", ["path": "Sources/Router.swift", "content": "struct Router {\n    func register() {}\n}\n"], id: "wf1"),
+            MockProvider.tool("edit_file", ["path": "Sources/Router.swift", "old_text": "func register() {}", "new_text": "func register() {\n        print(\"ready\")\n    }"], id: "ef1"),
             MockProvider.tool("bash", ["command": "ls -la"], id: "b1"),
             MockProvider.tool("create_task", ["subject": "设计数据模型"], id: "c1"),
             MockProvider.tool("create_task", ["subject": "实现 API"], id: "c2"),
@@ -91,6 +93,13 @@ struct SnapshotTests {
         model.openInspectorTab(.plan)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-main.png")
         snapshot(ContentView(forceRailExpanded: true).environmentObject(model), size: size, path: "/tmp/harnessstudio-main-rail-hover.png")
+        UserDefaults.standard.set(ChangesSubtab.session.rawValue, forKey: "inspector.changes.subtab")
+        model.openInspectorTab(.changes)
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-changes-diff.png")
+        UserDefaults.standard.set(ChangesSubtab.checkpoints.rawValue, forKey: "inspector.changes.subtab")
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-checkpoints.png")
+        UserDefaults.standard.removeObject(forKey: "inspector.changes.subtab")
+        snapshot(SandboxSettingsView().environmentObject(model).frame(width: 760, height: 620), size: CGSize(width: 760, height: 620), path: "/tmp/harnessstudio-sandbox-settings.png")
         model.openInspectorTab(.tasks)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-tasks.png")
         model.openInspectorTab(.memory)

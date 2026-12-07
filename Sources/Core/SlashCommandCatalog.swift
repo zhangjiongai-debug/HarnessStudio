@@ -44,6 +44,13 @@ enum SlashCommandCatalog {
             symbol: "rectangle.compress.vertical"
         ),
         SlashCommand(
+            command: "/rewind",
+            insertion: "/rewind",
+            title: "/rewind",
+            detail: "回滚当前会话最近一次文件改动检查点",
+            symbol: "arrow.uturn.backward.circle"
+        ),
+        SlashCommand(
             command: "/clear",
             insertion: "/clear",
             title: "/clear",

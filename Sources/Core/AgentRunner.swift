@@ -772,7 +772,7 @@ final class AgentRunner {
                     switch await handler(req) {
                     case .allowOnce:
                         stallTracker.acknowledgeEscalation()
-                    case .allowAlways:
+                    case .allowAlways, .allowCommandPrefix:
                         doomLoopBypassed = true
                         stallTracker.acknowledgeEscalation()
                     case .deny:

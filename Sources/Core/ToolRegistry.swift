@@ -119,7 +119,12 @@ final class ToolRegistry {
 
 // MARK: - Shell execution
 
-struct ShellResult { var output: String; var exitCode: Int32?; var timedOut: Bool }
+struct ShellResult {
+    var output: String
+    var exitCode: Int32?
+    var timedOut: Bool
+    var sandboxed: Bool = false
+}
 
 enum ShellRunner {
     static let maxCapture = 200_000
@@ -131,6 +136,8 @@ enum ShellRunner {
         env["PATH"] = (extra + [current]).joined(separator: ":")
         env["TERM"] = "dumb"
         env["NO_COLOR"] = "1"
+        env["HISTFILE"] = "/dev/null"
+        env["SHELL_SESSIONS_DISABLE"] = "1"
         return env
     }
 
@@ -163,12 +170,16 @@ enum ShellRunner {
         }
     }
 
-    static func run(_ command: String, cwd: URL, timeout: TimeInterval = 120) async -> ShellResult {
+    static func run(_ command: String, cwd: URL, timeout: TimeInterval = 120, sandbox: SandboxConfig? = nil) async -> ShellResult {
+        let inv = TerminalSandbox.invocation(command: command, config: sandbox)
+        let isSandboxed = inv.sandboxed
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        process.arguments = ["-lc", command]
+        process.executableURL = inv.executable
+        process.arguments = inv.arguments
         process.currentDirectoryURL = cwd
-        process.environment = environment
+        var env = environment
+        if isSandboxed { env["HARNESS_SANDBOX"] = "1" }
+        process.environment = env
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -197,7 +208,7 @@ enum ShellRunner {
                     let truncated = box.truncated, timedOut = box.timedOut
                     box.lock.unlock()
                     if truncated { text += "\n…(output truncated)" }
-                    cont.resume(returning: ShellResult(output: text, exitCode: p.terminationStatus, timedOut: timedOut))
+                    cont.resume(returning: ShellResult(output: text, exitCode: p.terminationStatus, timedOut: timedOut, sandboxed: isSandboxed))
                 }
                 do {
                     try process.run()
@@ -210,7 +221,7 @@ enum ShellRunner {
                     }
                 } catch {
                     process.terminationHandler = nil
-                    cont.resume(returning: ShellResult(output: "Error: \(error.localizedDescription)", exitCode: nil, timedOut: false))
+                    cont.resume(returning: ShellResult(output: "Error: \(error.localizedDescription)", exitCode: nil, timedOut: false, sandboxed: isSandboxed))
                     return
                 }
                 if timeout > 0 {
@@ -240,7 +251,12 @@ enum ShellRunner {
         if r.timedOut { return "Error: Timeout (\(Int(timeout))s)\n" + String(r.output.suffix(5000)) }
         let out = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
         var text = out.isEmpty ? "(no output)" : String(out.prefix(50_000))
-        if let code = r.exitCode, code != 0 { text += "\n[exit code \(code)]" }
+        if let code = r.exitCode, code != 0 {
+            text += "\n[exit code \(code)]"
+            if r.sandboxed && TerminalSandbox.looksLikeSandboxViolation(output: out, exitCode: code) {
+                text += "\n[sandbox: command ran inside macOS Seatbelt sandbox (workspace-only write, no network). If this step genuinely requires network access, port binding, or host paths outside the workspace, retry ONLY that specific command with bypass_sandbox=true.]"
+            }
+        }
         return text
     }
 }
@@ -362,7 +378,7 @@ enum PathTools {
         var candidateFiles: [URL] = []
         if isDir.boolValue {
             let includeHidden = (opts.include?.hasPrefix(".") == true) || (opts.include?.contains("/.") == true) || opts.target.lastPathComponent.hasPrefix(".")
-            let skippedDirs: Set<String> = [".git", ".build", "node_modules", ".transcripts", ".task_outputs", "dist", "DerivedData"]
+            let skippedDirs: Set<String> = [".git", ".build", "node_modules", ".transcripts", ".task_outputs", ".checkpoints", "dist", "DerivedData"]
             if let enumerator = fm.enumerator(at: opts.target, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
                                               options: includeHidden ? [] : [.skipsHiddenFiles]) {
                 var visited = 0

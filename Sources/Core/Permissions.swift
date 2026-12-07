@@ -14,8 +14,8 @@ enum PermissionMode: String, Codable, CaseIterable, Identifiable, Sendable {
     /// One-line explanation for the composer approval menu.
     var menuDetail: String {
         switch self {
-        case .ask: return "仅对检测到的风险操作请求批准"
-        case .autoApprove: return "可不受限制地修改文件和执行命令（仍会拦截明确禁止的操作）"
+        case .ask: return "沙箱内常规命令自动执行；脱离沙箱、越界读写与风险操作需批准"
+        case .autoApprove: return "自动批准文件修改与脱离沙箱请求（仍拦截明确禁止的操作）"
         case .readOnly: return "禁止修改文件和执行有副作用的操作"
         }
     }
@@ -38,7 +38,12 @@ enum PermissionDecision: Equatable {
     case ask(String)
 }
 
-enum ApprovalAnswer: Equatable { case allowOnce, allowAlways, deny }
+enum ApprovalAnswer: Equatable {
+    case allowOnce
+    case allowAlways
+    case allowCommandPrefix(String)
+    case deny
+}
 
 struct ApprovalRequest: Identifiable {
     let id = UUID()
@@ -51,11 +56,123 @@ struct ApprovalRequest: Identifiable {
     var date = Date()
 }
 
-/// s03: three gates — hard deny list, rule matching, user approval.
+/// Antigravity-style command prefix matcher for "Always Allow" generalizations and custom allow/deny rules.
+/// Only simple, single-command shapes without shell chaining, subshells, variable expansion, or arbitrary redirects
+/// qualify for prefix auto-approval, whereas deny prefixes inspect every chained segment so they cannot be bypassed.
+enum CommandPrefixMatcher {
+    private static let subcommandBinaries: Set<String> = [
+        "git", "gh", "npm", "npx", "pnpm", "yarn", "bun", "cargo", "rustup",
+        "swift", "go", "pip", "pip3", "uv", "poetry", "conda", "brew",
+        "docker", "kubectl", "helm", "terraform", "pod", "bundle", "gem",
+        "composer", "mvn", "gradle", "dotnet", "az", "gcloud", "aws", "lark-cli",
+    ]
+
+    private static let singleVerbBinaries: Set<String> = [
+        "curl", "wget", "xcodebuild", "xcrun", "lipo", "codesign", "make", "cmake",
+        "ninja", "pytest", "jest", "vitest", "eslint", "tsc", "prettier", "ruff",
+        "mypy", "ping", "dig", "nslookup", "lsof", "ps", "open",
+    ]
+
+    private static let wrapperOrUnsafeBinaries: Set<String> = [
+        "env", "sudo", "su", "eval", "exec", "xargs", "timeout", "nohup",
+        "sh", "bash", "zsh", "dash", "ksh", "fish", "osascript",
+        "rm", "rmdir", "del", "mv", "dd", "mkfs", "chmod", "chown", "chflags",
+        "kill", "killall", "pkill", "crontab", "launchctl", "shutdown", "reboot", "find",
+    ]
+
+    static func normalizePrefix(_ raw: String) -> String {
+        raw.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Strips benign fd duplications (`2>&1`) and `/dev/null` sinks before inspecting metacharacters.
+    private static func stripBenignRedirects(_ command: String) -> String {
+        command
+            .replacingOccurrences(of: #"\b\d*>\s*/dev/null\b"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\b\d*>&\d+\b"#, with: " ", options: .regularExpression)
+    }
+
+    static func isAutoApprovableShape(_ command: String) -> Bool {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("\n"), !trimmed.contains("\r") else { return false }
+        let cleaned = stripBenignRedirects(trimmed)
+        // Reject chaining, pipes, backgrounding, subshells, substitutions, variable expansions, and file redirects.
+        let forbidden = [";", "|", "&", "`", "$(", "${", "<(", ">(", ">", "<"]
+        if forbidden.contains(where: { cleaned.contains($0) }) { return false }
+        if cleaned.range(of: #"\$[A-Za-z0-9_*@#?!-]"#, options: .regularExpression) != nil { return false }
+        let normalized = normalizePrefix(cleaned)
+        guard let first = normalized.split(separator: " ").first.map(String.init), !first.isEmpty else { return false }
+        if first.contains("/") { return false } // Disallow `./script` or `/tmp/custom-bin` from matching bare prefixes
+        if ["env", "sudo", "su", "eval", "exec", "xargs", "timeout", "nohup", "sh", "bash", "zsh", "dash", "ksh", "osascript"].contains(first.lowercased()) {
+            return false
+        }
+        return true
+    }
+
+    static func matchesAllowedPrefix(_ command: String, prefix rawPrefix: String) -> Bool {
+        let prefix = normalizePrefix(rawPrefix)
+        guard !prefix.isEmpty, isAutoApprovableShape(command) else { return false }
+        let normalized = normalizePrefix(stripBenignRedirects(command))
+        return normalized == prefix || normalized.hasPrefix(prefix + " ")
+    }
+
+    /// Deny rules apply across every segment of compound commands and strip leading standard binary paths / `env`,
+    /// guaranteeing strict **Deny > Ask > Allow** precedence.
+    static func matchesDeniedPrefix(_ command: String, prefix rawPrefix: String) -> Bool {
+        let prefix = normalizePrefix(rawPrefix).lowercased()
+        guard !prefix.isEmpty else { return false }
+        let segments = command.components(separatedBy: CharacterSet(charactersIn: ";&|\n\r()`"))
+        for rawSeg in segments {
+            var tokens = normalizePrefix(rawSeg).split(separator: " ").map(String.init)
+            while let first = tokens.first {
+                let lower = (first as NSString).lastPathComponent.lowercased()
+                if lower == "env" || first.contains("=") {
+                    tokens.removeFirst()
+                    continue
+                }
+                tokens[0] = lower
+                break
+            }
+            guard !tokens.isEmpty else { continue }
+            let joined = tokens.joined(separator: " ").lowercased()
+            if joined == prefix || joined.hasPrefix(prefix + " ") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Computes a safe, generalizable command prefix (e.g. `"git push"`, `"npm install"`, `"curl"`) for the
+    /// approval card's "Always Allow Prefix" button, or `nil` when the command uses shell constructs or unsafe verbs.
+    static func suggestedPrefix(for command: String) -> String? {
+        guard isAutoApprovableShape(command) else { return nil }
+        let tokens = normalizePrefix(stripBenignRedirects(command)).split(separator: " ").map(String.init)
+        guard let bin = tokens.first, !bin.isEmpty else { return nil }
+        let lower = bin.lowercased()
+        if wrapperOrUnsafeBinaries.contains(lower) { return nil }
+        if (lower == "python" || lower == "python3"), tokens.count >= 3, tokens[1] == "-m", !tokens[2].hasPrefix("-") {
+            return "\(bin) -m \(tokens[2])"
+        }
+        if subcommandBinaries.contains(lower) {
+            guard tokens.count >= 2, !tokens[1].hasPrefix("-") else { return nil }
+            return "\(bin) \(tokens[1])"
+        }
+        if singleVerbBinaries.contains(lower) {
+            return bin
+        }
+        return nil
+    }
+}
+
+/// s03: unified Antigravity-style permission engine — strict precedence **Deny > Ask > Allow**
+/// combined with Terminal Sandbox (`bypass_sandbox`) gating and command prefix rules.
 struct PermissionPolicy {
     var workspace: URL
     var mode: PermissionMode = .ask
+    var sandboxEnabled: Bool = true
     var alwaysAllowed: Set<String> = []
+    var allowedCommandPrefixes: [String] = []
+    var deniedCommandPrefixes: [String] = []
 
     static let denyList = ["rm -rf /", "rm -rf ~", "sudo ", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda", ":(){ :|:& };:"]
     static let destructiveFragments = [
@@ -103,15 +220,23 @@ struct PermissionPolicy {
     }
 
     func evaluate(tool: String, input: JSONValue, cwd: URL, mutating: Bool) -> PermissionDecision {
-        // Gate 1: hard deny list.
+        // Gate 1 (Deny): hard deny list + user-configured denied command prefixes + read-only mode.
+        // Precedence is strictly Deny > Ask > Allow (never overridden by allowlists or autoApprove).
         if tool == "bash" || tool == "background_run" {
             let cmd = input["command"]?.stringValue ?? ""
             if let reason = Self.checkDenyList(cmd) { return .deny(reason) }
+            if let blockedPrefix = deniedCommandPrefixes.first(where: { CommandPrefixMatcher.matchesDeniedPrefix(cmd, prefix: $0) }) {
+                return .deny("命中禁止命令规则：'\(CommandPrefixMatcher.normalizePrefix(blockedPrefix))'")
+            }
+            if mode == .readOnly && !InvestigationStallTracker.isReadOnlyShell(cmd) {
+                return .deny("只读模式下禁止执行有副作用的命令")
+            }
         }
-        if mode == .readOnly && mutating && !Self.readOnlyTools.contains(tool) {
+        if mode == .readOnly && mutating && !Self.readOnlyTools.contains(tool) && tool != "bash" {
             return .deny("只读模式下禁止调用 \(tool)")
         }
-        // Gate 2: rules.
+
+        // Gate 2 (Rule & Sandbox evaluation):
         var reason: String?
         if Self.pathTools.contains(tool), let raw = input["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             let url = PathTools.resolve(raw, cwd: cwd)
@@ -119,15 +244,29 @@ struct PermissionPolicy {
                 reason = (tool == "read_file" || tool == "read_image" || tool == "grep") ? "读取工作区之外的文件" : "写入工作区之外的文件"
             }
         }
-        if tool == "bash" || tool == "background_run", Self.isDestructive(input["command"]?.stringValue ?? "") {
-            reason = "可能有破坏性的命令"
+        if tool == "bash" || tool == "background_run" {
+            let cmd = input["command"]?.stringValue ?? ""
+            let bypassSandbox = input["bypass_sandbox"]?.boolValue ?? false
+            let destructive = Self.isDestructive(cmd)
+            let matchedAllowPrefix = !destructive && allowedCommandPrefixes.contains {
+                CommandPrefixMatcher.matchesAllowedPrefix(cmd, prefix: $0)
+            }
+            if destructive {
+                reason = (bypassSandbox && sandboxEnabled) ? "请求脱离沙箱执行风险命令" : "可能有破坏性的命令"
+            } else if bypassSandbox && sandboxEnabled && !matchedAllowPrefix {
+                reason = "请求脱离沙箱运行（允许联网或访问工作区外路径）"
+            }
+            if matchedAllowPrefix && !destructive {
+                reason = nil
+            }
         }
         if tool.hasPrefix("mcp__") && reason == nil && !alwaysAllowed.contains(tool) {
             reason = "首次调用外部 MCP 工具"
         }
         guard let reason else { return .allow }
-        if alwaysAllowed.contains(tool) && !tool.hasPrefix("bash") { return .allow }
-        // Gate 3: approval (or auto-approve).
+        if alwaysAllowed.contains(tool) && !tool.hasPrefix("bash") && tool != "background_run" { return .allow }
+
+        // Gate 3: approval (or auto-approve / Turbo preset).
         if mode == .autoApprove { return .allow }
         return .ask(reason)
     }

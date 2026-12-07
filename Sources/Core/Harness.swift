@@ -2,6 +2,15 @@ import Foundation
 
 struct HarnessSettings: Codable, Equatable {
     var permissionMode: PermissionMode = .ask
+    /// Antigravity-style macOS Seatbelt (`sandbox-exec`) terminal isolation for `bash`.
+    var sandboxEnabled = true
+    var sandboxAllowNetwork = false
+    var sandboxAllowedWritePaths: [String] = []
+    /// Command prefix rules evaluated with strict precedence: Deny > Ask > Allow.
+    var allowedCommandPrefixes: [String] = []
+    var deniedCommandPrefixes: [String] = []
+    /// Automatic pre-edit / pre-bash file snapshots for 1-click rewind & diff review.
+    var checkpointsEnabled = true
     var memoryEnabled = true
     var autoExtractMemory = true
     /// False by default: automatically scales compaction threshold to 80% of the active model's token window.
@@ -28,6 +37,12 @@ struct HarnessSettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = HarnessSettings()
         permissionMode = try c.decodeIfPresent(PermissionMode.self, forKey: .permissionMode) ?? d.permissionMode
+        sandboxEnabled = try c.decodeIfPresent(Bool.self, forKey: .sandboxEnabled) ?? d.sandboxEnabled
+        sandboxAllowNetwork = try c.decodeIfPresent(Bool.self, forKey: .sandboxAllowNetwork) ?? d.sandboxAllowNetwork
+        sandboxAllowedWritePaths = try c.decodeIfPresent([String].self, forKey: .sandboxAllowedWritePaths) ?? d.sandboxAllowedWritePaths
+        allowedCommandPrefixes = try c.decodeIfPresent([String].self, forKey: .allowedCommandPrefixes) ?? d.allowedCommandPrefixes
+        deniedCommandPrefixes = try c.decodeIfPresent([String].self, forKey: .deniedCommandPrefixes) ?? d.deniedCommandPrefixes
+        checkpointsEnabled = try c.decodeIfPresent(Bool.self, forKey: .checkpointsEnabled) ?? d.checkpointsEnabled
         memoryEnabled = try c.decodeIfPresent(Bool.self, forKey: .memoryEnabled) ?? d.memoryEnabled
         autoExtractMemory = try c.decodeIfPresent(Bool.self, forKey: .autoExtractMemory) ?? d.autoExtractMemory
         customContextLimit = try c.decodeIfPresent(Bool.self, forKey: .customContextLimit) ?? d.customContextLimit
@@ -72,6 +87,7 @@ final class Harness {
     let hooks = HookBus()
     var alwaysAllowed: Set<String> = []
     let compactor: ContextCompactor
+    let checkpoints: CheckpointStore
     let memory: MemoryStore
     let tasks: TaskStore
     let background = BackgroundManager()
@@ -84,6 +100,8 @@ final class Harness {
     private(set) lazy var goalEvaluator: GoalEvaluator = PromptGoalEvaluator { [weak self] in self?.evaluatorProvider ?? self?.provider }
 
     var approvalHandler: ((ApprovalRequest) async -> ApprovalAnswer)?
+    /// Fired when the user approves a reusable command prefix from an approval prompt so `AppModel` can persist it.
+    var onAllowCommandPrefix: ((String) -> Void)?
     var onWake: ((WakeReason) -> Void)?
     var onActivity: ((ActivityEntry) -> Void)?
     var onStateChange: (() -> Void)?
@@ -112,6 +130,7 @@ final class Harness {
         compactor.keepRecentResults = 8
         compactor.snipTrigger = 96
         compactor.snipTarget = 52
+        checkpoints = CheckpointStore(workspace: workspace)
         memory = MemoryStore(directory: workspace.appendingPathComponent(".memory"))
         tasks = TaskStore(directory: workspace.appendingPathComponent(".tasks"))
         cron = CronScheduler(durableURL: workspace.appendingPathComponent(".scheduled_tasks.json"),
@@ -137,6 +156,10 @@ final class Harness {
             return try await p.ask(system: "Host OS: macOS. This workflow agent only responds to its supplied step; it has no direct shell or file tools.", prompt: prompt, maxTokens: 4000)
         }
         let changed: () -> Void = { [weak self] in self?.onStateChange?() }
+        checkpoints.onChange = changed
+        checkpoints.onFilesRestored = { [weak self] urls in
+            self?.refreshObservedFiles(urls)
+        }
         memory.onChange = changed
         tasks.onChange = changed
         cron.onChange = changed
@@ -195,6 +218,17 @@ final class Harness {
         }
     }
 
+    func refreshObservedFiles(_ urls: [URL]) {
+        for url in urls {
+            let key = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if let mtime = Self.fileModDate(url) {
+                observedFileModDates[key] = mtime
+            } else {
+                observedFileModDates.removeValue(forKey: key)
+            }
+        }
+    }
+
     func externalModificationError(for url: URL, displayPath: String) -> String? {
         let key = url.standardizedFileURL.resolvingSymlinksInPath().path
         guard let seen = observedFileModDates[key], let disk = Self.fileModDate(url) else { return nil }
@@ -202,6 +236,31 @@ final class Harness {
             return "Error: '\(displayPath)' was modified on disk since it was last read. Call read_file to inspect the latest contents before editing."
         }
         return nil
+    }
+
+    func sandboxConfig(for cwd: URL, bypass: Bool) -> SandboxConfig? {
+        guard settings.sandboxEnabled && !bypass else { return nil }
+        var protected = [AppPaths.defaultSupportDir.path]
+        if let hooksDir = shellHooks.configURL?.deletingLastPathComponent().path {
+            protected.append(hooksDir)
+        }
+        return SandboxConfig(
+            enabled: true,
+            allowNetwork: settings.sandboxAllowNetwork,
+            workspace: workspace,
+            cwd: cwd,
+            extraWritablePaths: settings.sandboxAllowedWritePaths,
+            protectedWritePaths: protected
+        )
+    }
+
+    func anchorMessageCount(for ctx: ToolContext) -> Int? {
+        let targetID = ctx.rootSessionID ?? ctx.sessionID
+        guard let targetID,
+              let r = runners.first(where: { $0.value?.id == targetID })?.value else {
+            return nil
+        }
+        return r.messages.lastIndex(where: { $0.isTaskAnchor })
     }
 
     /// User shell hooks run before the built-in ones, so the permission gate sees any input they rewrite
@@ -433,6 +492,14 @@ final class Harness {
         return sections.joined(separator: "\n\n")
     }
 
+    var sandboxGuidanceLine: String {
+        guard settings.sandboxEnabled else {
+            return "Terminal sandbox is disabled."
+        }
+        let netNote = settings.sandboxAllowNetwork ? "network allowed" : "no network access"
+        return "Terminal Sandbox (macOS Seatbelt): `bash` runs sandboxed by default (`bypass_sandbox=false`, workspace + /tmp write only, \(netNote), sensitive credentials blocked). Try sandboxed first; set `bypass_sandbox=true` ONLY for the single command step that genuinely needs network access, port binding, or paths outside the workspace (split mixed `&&`/`;` chains so build/test steps stay sandboxed), and prefer simple prefix-matchable command shapes."
+    }
+
     func systemPrompt(for runner: AgentRunner, relevantMemories: String = "") -> String {
         let cfg = runner.config
         var parts: [String] = []
@@ -443,6 +510,7 @@ final class Harness {
             Planning: for multi-step work, publish the steps with todo_write before investigating. Use the user's language. Mark each finished step completed and the next one in_progress as you advance.
             Investigation: before calling tools, briefly state in text what you already confirmed and what specific gap the next call resolves. Do not re-read the same file range or re-run searches already confirmed; once you have enough facts to implement the change, edit the code and verify.
             Efficiency: batch independent read-only lookups (grep, glob, read_file, web_fetch) in the same turn rather than one tool call per turn. Prefer the native `grep` tool over shell grep/rg, read complete relevant sections (200-400 lines) instead of tiny slices, and pass unique `old_text` (or `edits=[...]`) to `edit_file`.
+            \(sandboxGuidanceLine)
             Subagents: use `task` to delegate an isolated subtask or broad multi-file search; it runs with fresh context and returns only its summary.
             Task graph: durable or dependency-ordered work goes in create_task/update_task/claim_task/complete_task (stored in .tasks/).
             Background: for slow commands call bash with run_in_background=true; results arrive later in <background-results>.
@@ -451,9 +519,9 @@ final class Harness {
             Context: call `compact` when the conversation gets long.
             """)
         case .subagent:
-            parts.append("You are a subagent at \(workspace.path). Environment: \(Self.environmentLine). Complete the given task with tools (batching independent grep/glob/read_file/web_fetch calls in the same turn when possible), then reply with a concise summary of what you found or did. Do not ask questions.")
+            parts.append("You are a subagent at \(workspace.path). Environment: \(Self.environmentLine). \(sandboxGuidanceLine) Complete the given task with tools (batching independent grep/glob/read_file/web_fetch calls in the same turn when possible), then reply with a concise summary of what you found or did. Do not ask questions.")
         case .teammate:
-            parts.append("You are a teammate agent working in \(runner.cwd.path). Environment: \(Self.environmentLine).")
+            parts.append("You are a teammate agent working in \(runner.cwd.path). Environment: \(Self.environmentLine). \(sandboxGuidanceLine)")
         }
         if !cfg.extraSystem.isEmpty { parts.append(cfg.extraSystem) }
         let projectInstructions = loadProjectInstructions(for: runner)
@@ -512,8 +580,14 @@ final class Harness {
         }
         hooks.onPreToolUse("permission") { [weak self] call in
             guard let self else { return .block("harness gone") }
-            var policy = PermissionPolicy(workspace: self.workspace, mode: self.settings.permissionMode, alwaysAllowed: self.alwaysAllowed)
-            policy.mode = self.settings.permissionMode
+            let policy = PermissionPolicy(
+                workspace: self.workspace,
+                mode: self.settings.permissionMode,
+                sandboxEnabled: self.settings.sandboxEnabled,
+                alwaysAllowed: self.alwaysAllowed,
+                allowedCommandPrefixes: self.settings.allowedCommandPrefixes,
+                deniedCommandPrefixes: self.settings.deniedCommandPrefixes
+            )
             let mutating = self.registry.tools[call.name]?.mutating ?? true
             switch policy.evaluate(tool: call.name, input: call.input, cwd: call.cwd, mutating: mutating) {
             case .allow: return .proceed
@@ -526,6 +600,14 @@ final class Harness {
                 switch answer {
                 case .allowOnce: return .proceed
                 case .allowAlways: self.alwaysAllowed.insert(call.name); return .proceed
+                case .allowCommandPrefix(let rawPrefix):
+                    let prefix = CommandPrefixMatcher.normalizePrefix(rawPrefix)
+                    if !prefix.isEmpty && !self.settings.allowedCommandPrefixes.contains(prefix) {
+                        self.settings.allowedCommandPrefixes.append(prefix)
+                        self.onAllowCommandPrefix?(prefix)
+                    }
+                    self.log("权限", "已允许命令前缀：\(prefix)")
+                    return .proceed
                 case .deny:
                     self.log("权限", "用户拒绝 \(call.name)")
                     return .block("user denied: \(r)")

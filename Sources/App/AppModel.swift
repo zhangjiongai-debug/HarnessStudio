@@ -287,6 +287,17 @@ final class AppModel: ObservableObject {
             guard let self else { return .deny }
             return await self.requestApproval(req)
         }
+        h.onAllowCommandPrefix = { [weak self] prefix in
+            guard let self else { return }
+            if !self.config.settings.allowedCommandPrefixes.contains(prefix) {
+                self.config.settings.allowedCommandPrefixes.append(prefix)
+                for other in self.harnesses.values where !other.settings.allowedCommandPrefixes.contains(prefix) {
+                    other.settings.allowedCommandPrefixes.append(prefix)
+                }
+                self.saveConfig()
+                self.bump()
+            }
+        }
         h.onActivity = { [weak self] _ in self?.bump() }
         h.onStateChange = { [weak self] in self?.bump() }
         h.onWake = { [weak self, weak h] reason in
@@ -941,6 +952,25 @@ final class SessionController: ObservableObject, Identifiable {
                 save()
             }
             return true
+        case "/rewind", "/undo":
+            guard !isRunning else {
+                record.notices.append(ChatNotice(text: "会话正在运行，请先停止后再执行回滚"))
+                save()
+                return true
+            }
+            if let latest = sessionHarness.checkpoints.list(for: id).first(where: { $0.kind == .tool }) {
+                do {
+                    _ = try rewindCheckpoint(latest.id, rewindMessages: false)
+                } catch {
+                    record.notices.append(ChatNotice(text: "回滚失败：\(error.localizedDescription)"))
+                    save()
+                }
+            } else {
+                record.notices.append(ChatNotice(text: "当前会话暂无可回滚的文件检查点"))
+                app.openInspectorTab(.changes)
+                save()
+            }
+            return true
         case "/clear":
             guard !isRunning else { return true }
             runner.messages = []
@@ -971,5 +1001,28 @@ final class SessionController: ObservableObject, Identifiable {
         }
         record.goal = runner.goal.condition
         save()
+    }
+
+    @discardableResult
+    func rewindCheckpoint(_ checkpointID: String, rewindMessages: Bool = false) throws -> CheckpointRestoreResult {
+        guard !isRunning else { throw ToolError("会话正在运行，请先停止后再回滚") }
+        let targetTitle = sessionHarness.checkpoints.checkpoints.first(where: { $0.id == checkpointID })?.title ?? checkpointID
+        let outcome = try sessionHarness.checkpoints.restore(checkpointID: checkpointID, createBackup: true)
+        var msgNote = ""
+        if rewindMessages, let anchor = outcome.anchorMessageCount, anchor >= 0, anchor <= runner.messages.count {
+            runner.messages = Array(runner.messages.prefix(anchor))
+            runner.repairDanglingToolUses()
+            record.messages = runner.messages
+            msgNote = "，并已回退对话消息"
+        }
+        var counts: [String] = []
+        if !outcome.restoredFiles.isEmpty { counts.append("还原 \(outcome.restoredFiles.count) 个文件") }
+        if !outcome.deletedFiles.isEmpty { counts.append("移除 \(outcome.deletedFiles.count) 个新增文件") }
+        let detail = counts.isEmpty ? "文件无变化" : counts.joined(separator: "，")
+        record.notices.append(ChatNotice(text: "已回滚检查点「\(targetTitle)」：\(detail)\(msgNote)"))
+        sessionHarness.log("检查点", "回滚 \(targetTitle)（\(detail)）")
+        save()
+        app.bump()
+        return outcome
     }
 }

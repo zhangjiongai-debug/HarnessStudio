@@ -11,11 +11,12 @@ enum SidebarToggleLayout {
 
 /// Right-side VS Code-style activity rail tabs and expand/collapse transitions.
 enum InspectorTab: String, CaseIterable, Identifiable {
-    case plan, tasks, memory, skills, mcp, schedule, background, team, workflow, approvals, activity
+    case plan, changes, tasks, memory, skills, mcp, schedule, background, team, workflow, approvals, activity
     var id: String { rawValue }
     var title: String {
         switch self {
         case .plan: return "计划"
+        case .changes: return "变更"
         case .tasks: return "任务图"
         case .memory: return "记忆"
         case .skills: return "技能"
@@ -31,6 +32,7 @@ enum InspectorTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .plan: return "checklist"
+        case .changes: return "arrow.triangle.branch"
         case .tasks: return "point.3.connected.trianglepath.dotted"
         case .memory: return "brain"
         case .skills: return "book.closed"

@@ -28,14 +28,14 @@ final class BackgroundManager {
     var all: [BackgroundJob] { order.compactMap { jobs[$0] } }
     var runningCount: Int { jobs.values.filter { $0.status == "running" }.count }
 
-    func start(command: String, cwd: URL, agentName: String, sessionID: UUID? = nil) -> String {
+    func start(command: String, cwd: URL, agentName: String, sessionID: UUID? = nil, sandbox: SandboxConfig? = nil) -> String {
         let id = "bg_" + String(format: "%06x", UInt32.random(in: 0...0xFFFFFF))
         jobs[id] = BackgroundJob(id: id, command: command, agentName: agentName, sessionID: sessionID, status: "running")
         order.append(id)
         onChange?()
         let timeout = self.timeout
         tasks[id] = Task { [weak self] in
-            let r = await ShellRunner.run(command, cwd: cwd, timeout: timeout)
+            let r = await ShellRunner.run(command, cwd: cwd, timeout: timeout, sandbox: sandbox)
             guard let self else { return }
             var job = self.jobs[id]!
             if job.status == "cancelled" { return }

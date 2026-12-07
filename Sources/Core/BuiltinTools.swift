@@ -5,19 +5,38 @@ extension Harness {
         let r = registry
 
         // s01/s02 core tools
-        r.register("bash", "Run a shell command (zsh). Set run_in_background=true for slow commands; the result is delivered later.",
-                   schema: Schema.object(["command": Schema.string(), "run_in_background": Schema.boolean("Run without waiting"),
-                                          "timeout": Schema.integer("Seconds, default 120")], required: ["command"]),
+        r.register("bash", "Run a shell command (zsh). Runs inside the macOS Seatbelt sandbox by default (workspace + /tmp write only, no network). Set bypass_sandbox=true ONLY for commands that genuinely require network access, port binding, or writing outside the workspace. Set run_in_background=true for slow commands.",
+                   schema: Schema.object([
+                       "command": Schema.string(),
+                       "bypass_sandbox": Schema.boolean("Set true ONLY when network access, port binding, or host paths outside workspace are required (requests approval in ask mode). Default false."),
+                       "run_in_background": Schema.boolean("Run without waiting"),
+                       "timeout": Schema.integer("Seconds, default 120"),
+                   ], required: ["command"]),
                    category: .core, mutating: true) { [weak self] input, ctx in
             guard let self else { return "Error: harness gone" }
             guard let cmd = input["command"]?.stringValue, !cmd.isEmpty else { return "Error: command is required" }
+            let bypass = input["bypass_sandbox"]?.boolValue ?? false
+            let sandbox = self.sandboxConfig(for: ctx.cwd, bypass: bypass)
             if input["run_in_background"]?.boolValue == true {
                 let owner = ctx.rootAgentName ?? self.rootAgent(ctx.agentName)
-                let id = self.background.start(command: cmd, cwd: ctx.cwd, agentName: owner, sessionID: ctx.rootSessionID)
+                let id = self.background.start(command: cmd, cwd: ctx.cwd, agentName: owner, sessionID: ctx.rootSessionID, sandbox: sandbox)
                 return "Started background job \(id). Its result will be delivered automatically; use check_background to poll."
             }
             let timeout = TimeInterval(min(max(input["timeout"]?.intValue ?? 120, 1), 1800))
-            return ShellRunner.format(await ShellRunner.run(cmd, cwd: ctx.cwd, timeout: timeout), timeout: timeout)
+            let trackFiles = self.settings.checkpointsEnabled && !InvestigationStallTracker.isReadOnlyShell(cmd)
+            let beforeTree = trackFiles ? self.checkpoints.captureWorkspaceTree() : [:]
+            let result = await ShellRunner.run(cmd, cwd: ctx.cwd, timeout: timeout, sandbox: sandbox)
+            if trackFiles {
+                _ = self.checkpoints.recordWorkspaceMutation(
+                    beforeTree: beforeTree,
+                    sessionID: ctx.rootSessionID ?? ctx.sessionID,
+                    anchorMessageCount: self.anchorMessageCount(for: ctx),
+                    agentName: ctx.agentName,
+                    toolName: "bash",
+                    commandPreview: cmd
+                )
+            }
+            return ShellRunner.format(result, timeout: timeout)
         }
 
         r.register("read_file", "Read UTF-8 text file contents (optionally a line window). For images, use read_image.",
@@ -74,9 +93,21 @@ extension Harness {
             if let conflict = self?.externalModificationError(for: url, displayPath: p) {
                 return conflict
             }
+            let track = (self?.settings.checkpointsEnabled == true)
+            let before = track ? self?.checkpoints.captureFile(url) : nil
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try content.write(to: url, atomically: true, encoding: .utf8)
             self?.recordFileObserved(url)
+            if track {
+                _ = self?.checkpoints.recordSingleFileMutation(
+                    url: url,
+                    before: before,
+                    sessionID: ctx.rootSessionID ?? ctx.sessionID,
+                    anchorMessageCount: self?.anchorMessageCount(for: ctx),
+                    agentName: ctx.agentName,
+                    toolName: "write_file"
+                )
+            }
             return "Wrote \(content.utf8.count) bytes to \(p)"
         }
 
@@ -138,8 +169,20 @@ extension Harness {
                     text.replaceSubrange(range, with: pair.new)
                 }
             }
+            let track = (self?.settings.checkpointsEnabled == true)
+            let before = track ? self?.checkpoints.captureFile(url) : nil
             try text.write(to: url, atomically: true, encoding: .utf8)
             self?.recordFileObserved(url)
+            if track {
+                _ = self?.checkpoints.recordSingleFileMutation(
+                    url: url,
+                    before: before,
+                    sessionID: ctx.rootSessionID ?? ctx.sessionID,
+                    anchorMessageCount: self?.anchorMessageCount(for: ctx),
+                    agentName: ctx.agentName,
+                    toolName: "edit_file"
+                )
+            }
             return pairs.count == 1 ? "Edited \(p)" : "Edited \(p) (\(pairs.count) edits)"
         }
 

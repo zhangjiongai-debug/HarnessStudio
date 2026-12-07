@@ -8,6 +8,7 @@ struct SettingsView: View {
         TabView(selection: $tab) {
             ModelSettingsView().tabItem { Label("模型", systemImage: "cpu") }.tag("models")
             GeneralSettingsView().tabItem { Label("通用", systemImage: "gearshape") }.tag("general")
+            SandboxSettingsView().tabItem { Label("沙箱与权限", systemImage: "lock.shield") }.tag("sandbox")
             HooksSettingsView().tabItem { Label("钩子", systemImage: "link") }.tag("hooks")
         }
         .padding(16)
@@ -420,6 +421,165 @@ struct GeneralSettingsView: View {
     }
 }
 
+
+struct SandboxSettingsView: View {
+    @EnvironmentObject var model: AppModel
+    @State private var newAllowedPrefix = ""
+    @State private var newDeniedPrefix = ""
+    @State private var newWritablePath = ""
+
+    private func binding<T>(_ kp: WritableKeyPath<HarnessSettings, T>) -> Binding<T> {
+        Binding(
+            get: { model.config.settings[keyPath: kp] },
+            set: { var s = model.config.settings; s[keyPath: kp] = $0; model.updateSettings(s) }
+        )
+    }
+
+    var body: some View {
+        let _ = model.stateVersion
+        Form {
+            Section("权限预设") {
+                Picker("执行审批模式", selection: binding(\.permissionMode)) {
+                    ForEach(PermissionMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                Text(model.config.settings.permissionMode.menuDetail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("终端沙箱（macOS Seatbelt）") {
+                Toggle("启用系统级终端沙箱（sandbox-exec）", isOn: binding(\.sandboxEnabled))
+                Toggle("允许沙箱内直接联网", isOn: binding(\.sandboxAllowNetwork))
+                    .disabled(!model.config.settings.sandboxEnabled)
+                Toggle("文件修改前自动创建检查点（支持 Diff 审阅与一键回滚）", isOn: binding(\.checkpointsEnabled))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("额外允许写入的目录（默认已允许当前工作区、任务工作树与 /tmp）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    ForEach(model.config.settings.sandboxAllowedWritePaths, id: \.self) { path in
+                        HStack {
+                            Text(path).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Button("移除") {
+                                var s = model.config.settings
+                                s.sandboxAllowedWritePaths.removeAll { $0 == path }
+                                model.updateSettings(s)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    HStack {
+                        TextField("输入目录路径，如 ~/Downloads", text: $newWritablePath)
+                            .font(.callout.monospaced())
+                        Button("添加") { addWritablePath(newWritablePath); newWritablePath = "" }
+                            .disabled(newWritablePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("选择文件夹…") { pickFolder() }
+                    }
+                }
+
+                Text("参照 Antigravity 沙箱设计：默认在 Seatbelt 内隔离运行 bash（限制仅工作区与 /tmp 可写、默认禁网、自动拦截 ~/.ssh / ~/.aws / 钥匙串 / .git/hooks）。当命令确实需要联网或访问工作区外部路径时，智能体会请求 bypass_sandbox=true 并暂停等待批准。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("命令前缀规则（严格优先级：拒绝 > 询问 > 允许）") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("始终允许的命令前缀（对结构干净的单条命令生效，不含管道/重定向/子 shell）")
+                        .font(.caption.weight(.semibold))
+                    if model.config.settings.allowedCommandPrefixes.isEmpty {
+                        Text("暂无自定义允许前缀").font(.caption).foregroundStyle(.secondary)
+                    }
+                    ForEach(model.config.settings.allowedCommandPrefixes, id: \.self) { pfx in
+                        HStack {
+                            Text(pfx).font(.callout.monospaced())
+                            Spacer()
+                            Button("删除") {
+                                var s = model.config.settings
+                                s.allowedCommandPrefixes.removeAll { $0 == pfx }
+                                model.updateSettings(s)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    HStack {
+                        TextField("例如 git push 或 npm install", text: $newAllowedPrefix)
+                            .font(.callout.monospaced())
+                        Button("添加允许前缀") {
+                            let clean = CommandPrefixMatcher.normalizePrefix(newAllowedPrefix)
+                            guard !clean.isEmpty else { return }
+                            var s = model.config.settings
+                            if !s.allowedCommandPrefixes.contains(clean) {
+                                s.allowedCommandPrefixes.append(clean)
+                                model.updateSettings(s)
+                            }
+                            newAllowedPrefix = ""
+                        }
+                        .disabled(CommandPrefixMatcher.normalizePrefix(newAllowedPrefix).isEmpty)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("始终拒绝的命令前缀（最高优先级，即使在「全部自动批准」模式下也会直接拦截）")
+                        .font(.caption.weight(.semibold))
+                    ForEach(model.config.settings.deniedCommandPrefixes, id: \.self) { pfx in
+                        HStack {
+                            Text(pfx).font(.callout.monospaced()).foregroundStyle(.red)
+                            Spacer()
+                            Button("删除") {
+                                var s = model.config.settings
+                                s.deniedCommandPrefixes.removeAll { $0 == pfx }
+                                model.updateSettings(s)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    HStack {
+                        TextField("例如 git push --force 或 docker system prune", text: $newDeniedPrefix)
+                            .font(.callout.monospaced())
+                        Button("添加拒绝前缀") {
+                            let clean = CommandPrefixMatcher.normalizePrefix(newDeniedPrefix)
+                            guard !clean.isEmpty else { return }
+                            var s = model.config.settings
+                            if !s.deniedCommandPrefixes.contains(clean) {
+                                s.deniedCommandPrefixes.append(clean)
+                                model.updateSettings(s)
+                            }
+                            newDeniedPrefix = ""
+                        }
+                        .disabled(CommandPrefixMatcher.normalizePrefix(newDeniedPrefix).isEmpty)
+                    }
+                    Text("内置不可绕过黑名单：" + PermissionPolicy.denyList.joined(separator: " · "))
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func addWritablePath(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let expanded = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL.path
+        var s = model.config.settings
+        if !s.sandboxAllowedWritePaths.contains(expanded) {
+            s.sandboxAllowedWritePaths.append(expanded)
+            model.updateSettings(s)
+        }
+    }
+
+    private func pickFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        addWritablePath(url.path)
+    }
+}
 
 struct HooksSettingsView: View {
     @EnvironmentObject var model: AppModel

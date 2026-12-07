@@ -63,19 +63,92 @@ enum TerminalSandbox {
             .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
-    /// Expands a list of paths into deduplicated standardized + symlink-resolved paths so macOS firmlinks/symlinks
-    /// (`/tmp` → `/private/tmp`, `/var` → `/private/var`) always match in Seatbelt kernel hooks.
+    /// Lexically collapses `.`, `..`, and duplicate slashes without calling `NSString.standardizingPath`
+    /// (which strips leading `/private` on macOS and would break Seatbelt kernel vnode path matching).
+    private static func lexicalNormalize(_ rawPath: String) -> String {
+        let absPath: String
+        if rawPath.hasPrefix("/") {
+            absPath = rawPath
+        } else {
+            let cwd = FileManager.default.currentDirectoryPath
+            absPath = cwd.hasSuffix("/") ? (cwd + rawPath) : (cwd + "/" + rawPath)
+        }
+        var stack: [Substring] = []
+        for part in absPath.split(separator: "/", omittingEmptySubsequences: true) {
+            if part == "." { continue }
+            if part == ".." {
+                if !stack.isEmpty { stack.removeLast() }
+            } else {
+                stack.append(part)
+            }
+        }
+        return stack.isEmpty ? "/" : "/" + stack.joined(separator: "/")
+    }
+
+    /// Resolves symlinks/firmlinks via POSIX `realpath(3)` (preserving `/private/tmp` and `/private/var/...`
+    /// unlike Foundation's `URL.resolvingSymlinksInPath()`). When leaf components do not exist yet on disk
+    /// (e.g. `<workspace>/.git/hooks`), resolves the deepest existing ancestor and re-appends the suffix.
+    private static func posixResolvePath(_ normalizedPath: String) -> String? {
+        if let ptr = Darwin.realpath(normalizedPath, nil) {
+            defer { Darwin.free(ptr) }
+            return String(cString: ptr)
+        }
+        let parts = normalizedPath.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+        guard !parts.isEmpty else { return nil }
+        for splitIdx in Swift.stride(from: parts.count - 1, through: 1, by: -1) {
+            let ancestor = "/" + parts[0..<splitIdx].joined(separator: "/")
+            if let ptr = Darwin.realpath(ancestor, nil) {
+                defer { Darwin.free(ptr) }
+                let resolvedAncestor = String(cString: ptr)
+                let suffix = parts[splitIdx..<parts.count].joined(separator: "/")
+                return resolvedAncestor == "/" ? "/\(suffix)" : "\(resolvedAncestor)/\(suffix)"
+            }
+        }
+        return nil
+    }
+
+    /// Pairs macOS root symlinks (`/tmp`, `/var`, `/etc`) with their canonical `/private/*` vnode paths.
+    private static func privateSymlinkVariants(_ path: String) -> [String] {
+        var out = [path]
+        for root in ["/tmp", "/var", "/etc"] {
+            let priv = "/private" + root
+            if path == root || path.hasPrefix(root + "/") {
+                out.append("/private" + path)
+            } else if path == priv || path.hasPrefix(priv + "/") {
+                out.append(String(path.dropFirst("/private".count)))
+            }
+        }
+        return out
+    }
+
+    /// Expands a list of paths into deduplicated lexical, standardized, and POSIX `realpath`-resolved paths so
+    /// macOS root symlinks (`/tmp` → `/private/tmp`, `/var` → `/private/var`) always match in Seatbelt kernel hooks.
     static func expandedPaths(_ rawPaths: [String]) -> [String] {
         var seen = Set<String>()
         var result: [String] = []
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
         for item in rawPaths {
             let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
-            let expanded = (trimmed as NSString).expandingTildeInPath
-            let url = URL(fileURLWithPath: expanded).standardizedFileURL
-            for candidate in [url.path, url.resolvingSymlinksInPath().path] where !candidate.isEmpty && candidate != "/" {
-                if seen.insert(candidate).inserted {
-                    result.append(candidate)
+            let tildeExpanded: String
+            if trimmed == "~" {
+                tildeExpanded = home
+            } else if trimmed.hasPrefix("~/") {
+                tildeExpanded = home + String(trimmed.dropFirst(1))
+            } else {
+                tildeExpanded = (trimmed as NSString).expandingTildeInPath
+            }
+            let lexical = lexicalNormalize(tildeExpanded)
+            let standardized = URL(fileURLWithPath: lexical).standardizedFileURL.path
+            var bases = [lexical, standardized]
+            if let real = posixResolvePath(lexical) {
+                bases.append(real)
+            }
+            for base in bases {
+                for candidate in privateSymlinkVariants(base) where !candidate.isEmpty && candidate != "/" {
+                    if seen.insert(candidate).inserted {
+                        result.append(candidate)
+                    }
                 }
             }
         }
@@ -127,6 +200,7 @@ enum TerminalSandbox {
         // 1. Network policy: Standard Sandbox Mode blocks IP networking and external UNIX sockets.
         if !config.allowNetwork {
             lines.append("(deny network*)")
+            lines.append("(allow network-outbound (literal \"/private/var/run/syslog\") (literal \"/var/run/syslog\"))")
             let localUnixRoots = expandedPaths([
                 "/tmp",
                 "/private/tmp",
@@ -150,8 +224,10 @@ enum TerminalSandbox {
             "(literal \"/dev/random\")",
             "(literal \"/dev/urandom\")",
             "(literal \"/dev/tty\")",
+            "(literal \"/dev/ptmx\")",
             "(literal \"/dev/dtracehelper\")",
             "(subpath \"/dev/fd\")",
+            "(regex #\"^/dev/ttys[0-9]+$\")",
         ]
         for path in writableRoots {
             allowWriteClauses.append("(subpath \"\(escapeSBPL(path))\")")
@@ -169,9 +245,9 @@ enum TerminalSandbox {
 
         // 3. Credential read protection: block reading contents / directory listings of sensitive user secrets
         //    (unless the workspace itself was explicitly placed inside one, which never happens in normal usage).
-        let wsResolved = config.workspace.resolvingSymlinksInPath().path
+        let wsExpanded = Set(expandedPaths([config.workspace.path, config.cwd.path]))
         let guardedReadSubpaths = sensitiveSubpaths.filter { secret in
-            !(wsResolved == secret || wsResolved.hasPrefix(secret + "/"))
+            !wsExpanded.contains { ws in ws == secret || ws.hasPrefix(secret + "/") }
         }
         var denyReadClauses: [String] = guardedReadSubpaths.map { "(subpath \"\(escapeSBPL($0))\")" }
         denyReadClauses += sensitiveLiterals.map { "(literal \"\(escapeSBPL($0))\")" }

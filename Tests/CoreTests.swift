@@ -2511,14 +2511,39 @@ struct CoreTests {
         let profileNoNet = TerminalSandbox.generateProfile(sbCfg)
         check(TerminalSandbox.validateProfile(profileNoNet) == nil,
               "Seatbelt SBPL: default no-network profile compiles cleanly via libsandbox")
+        let expandedSample = TerminalSandbox.expandedPaths(["/tmp", sbWS.appendingPathComponent(".git/hooks").path])
+        check(expandedSample.contains("/tmp")
+              && expandedSample.contains("/private/tmp")
+              && expandedSample.contains(where: { $0.hasPrefix("/private/") && $0.hasSuffix("/.git/hooks") }),
+              "Seatbelt SBPL: expandedPaths preserves canonical /private/* kernel vnode paths even for non-existent children")
         check(profileNoNet.contains("(deny network*)")
               && profileNoNet.contains("(deny file-write*)")
+              && profileNoNet.contains("(subpath \"/private/tmp\")")
+              && profileNoNet.contains("(subpath \"/private/var/folders\")")
               && profileNoNet.contains(sbWS.resolvingSymlinksInPath().path)
               && profileNoNet.contains(extraWrite.standardizedFileURL.path)
               && profileNoNet.contains(".git/hooks")
               && profileNoNet.contains(".ssh")
               && profileNoNet.contains("Application Support/HarnessStudio"),
-              "Seatbelt SBPL: enforces network block, workspace/extra write allowlist, and .ssh/.git-hooks/support-dir protections")
+              "Seatbelt SBPL: enforces network block, workspace/extra write allowlist, /private/* symlinks, and .ssh/.git-hooks/support-dir protections")
+
+        if TerminalSandbox.canApplySeatbelt {
+            let allowRes = await ShellRunner.run("echo seatbelt-ok > allowed.txt && cat allowed.txt", cwd: sbWS, sandbox: sbCfg)
+            check(allowRes.sandboxed && allowRes.exitCode == 0 && allowRes.output.contains("seatbelt-ok"),
+                  "Seatbelt live: permits writes inside workspace under /private/var/folders")
+
+            let outsideProbe = URL(fileURLWithPath: "/Users/Shared/hs-seatbelt-deny-\(UUID().uuidString.prefix(8)).txt")
+            defer { try? FileManager.default.removeItem(at: outsideProbe) }
+            let denyOutside = await ShellRunner.run("echo nope > '\(outsideProbe.path)'", cwd: sbWS, sandbox: sbCfg)
+            check(denyOutside.sandboxed && denyOutside.exitCode != 0 && !FileManager.default.fileExists(atPath: outsideProbe.path),
+                  "Seatbelt live: blocks writes outside workspace and temp directories")
+
+            try? FileManager.default.createDirectory(at: sbWS.appendingPathComponent(".git/hooks"), withIntermediateDirectories: true)
+            let hookProbe = sbWS.appendingPathComponent(".git/hooks/pre-commit")
+            let denyHook = await ShellRunner.run("echo pwn > .git/hooks/pre-commit", cwd: sbWS, sandbox: sbCfg)
+            check(denyHook.sandboxed && denyHook.exitCode != 0 && !FileManager.default.fileExists(atPath: hookProbe.path),
+                  "Seatbelt live: blocks writes to .git/hooks even inside writable workspace")
+        }
 
         var sbNetCfg = sbCfg
         sbNetCfg.allowNetwork = true

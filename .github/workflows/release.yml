@@ -28,6 +28,9 @@ jobs:
           path: .build/Sparkle-2.10.1.tar.xz
           key: sparkle-2.10.1
 
+      - name: Run tests
+        run: ./scripts/run_tests.sh
+
       - name: Import signing certificate into a temporary keychain
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}

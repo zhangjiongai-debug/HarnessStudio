@@ -628,7 +628,8 @@ struct SidebarView: View {
                 }
             }
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 8)
+            // chatInsets 已带 33pt 缩进（与会话文字起点对齐），左侧不再额外加 padding。
+            .padding(.trailing, 8)
             .frame(minHeight: 24)
             .contentShape(Rectangle())
         }

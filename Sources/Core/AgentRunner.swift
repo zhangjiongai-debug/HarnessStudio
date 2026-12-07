@@ -496,6 +496,7 @@ final class AgentRunner {
         var doomLoopBypassed = false
         var stallTracker = InvestigationStallTracker()
         stallTracker.lastCompletedTodos = todo.items.filter { $0.status == "completed" }.count
+        var lastUsageSnapshot: ContextCompactor.UsageSnapshot? = nil
         var finalText = ""
 
         if userText == nil, harness.pendingInjections(for: self).isEmpty,
@@ -534,32 +535,48 @@ final class AgentRunner {
 
             // s08: compaction pipeline.
             let before = messages.count
-            let prepared = await harness.compactor.prepare(messages, activeRequest: activeRequest)
+            let prepared = await harness.compactor.prepare(messages, activeRequest: activeRequest, usageSnapshot: lastUsageSnapshot)
             if prepared.count != before || prepared != messages {
+                if prepared.count == 1 && prepared[0].isCompactionSummary {
+                    lastUsageSnapshot = nil
+                }
                 messages = prepared
                 emit(.messagesReplaced(messages))
             }
 
-            let system = harness.systemPrompt(for: self, relevantMemories: relevantMemories, turnInfo: (current: turns, limit: config.maxTurns))
+            let system = harness.systemPrompt(for: self, relevantMemories: relevantMemories)
+            let rtContext = harness.runtimeContext(for: self, turnInfo: (current: turns, limit: config.maxTurns))
             let tools = harness.toolSpecs(for: self)
             guard let provider = harness.provider else { throw ProviderError.notConfigured("请先在设置中添加并选择模型") }
             let request = ModelRequest(system: system, messages: messages, tools: tools,
-                                       maxTokens: nil, temperature: nil)
+                                       maxTokens: nil, temperature: nil, runtimeContext: rtContext)
             emit(.streamReset)
             let response: ModelResponse
             var deltaHandler: DeltaHandler? = nil
             if config.stream {
                 deltaHandler = { [weak self] (d: StreamDelta) in self?.emit(.streamDelta(d)) }
             }
+            if let hp = provider as? HTTPModelProvider {
+                hp.onRetry = { [weak self] attempt, delay, reason in
+                    self?.emit(.streamReset)
+                    let secs = String(format: "%.1f", delay)
+                    self?.emit(.notice("请求失败（\(reason)），\(secs) 秒后第 \(attempt) 次重试…"))
+                }
+            }
+            defer { (provider as? HTTPModelProvider)?.onRetry = nil }
             do {
                 response = try await provider.complete(request, onDelta: deltaHandler)
             } catch let e as ProviderError where e.isPromptTooLong && reactiveRetries < 1 {
                 reactiveRetries += 1
                 emit(.notice("提示过长，执行被动压缩后重试"))
                 messages = await harness.compactor.compactHistory(messages, activeRequest: activeRequest, label: "Reactive compact")
+                lastUsageSnapshot = nil
                 emit(.messagesReplaced(messages))
                 advanceTurn = false
                 continue
+            }
+            if response.usage.input > 0 {
+                lastUsageSnapshot = .init(inputTokens: response.usage.input, messageChars: harness.compactor.estimate(messages))
             }
             usage = usage + response.usage
             emit(.usage(usage))
@@ -786,6 +803,7 @@ final class AgentRunner {
             if compactRequested {
                 compactRequested = false
                 messages = await harness.compactor.compactHistory(messages, activeRequest: activeRequest, label: "Compacted on request")
+                lastUsageSnapshot = nil
                 emit(.messagesReplaced(messages))
             }
         }

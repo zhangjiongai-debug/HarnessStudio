@@ -5,7 +5,7 @@ enum OpenAICodec {
     static func encodeRequest(_ r: ModelRequest, profile: ProviderProfile, stream: Bool) -> JSONValue {
         var body: [String: JSONValue] = [
             "model": .string(profile.model),
-            "messages": .array(encodeMessages(system: r.system, messages: r.messages)),
+            "messages": .array(encodeMessages(system: r.system, messages: r.messages, runtimeContext: r.runtimeContext)),
         ]
         if let maxTokens = r.maxTokens ?? profile.maxTokens, maxTokens > 0 {
             body[profile.useMaxCompletionTokens ? "max_completion_tokens" : "max_tokens"] = .number(Double(maxTokens))
@@ -24,7 +24,7 @@ enum OpenAICodec {
         return .object(body)
     }
 
-    static func encodeMessages(system: String, messages: [ChatMessage]) -> [JSONValue] {
+    static func encodeMessages(system: String, messages: [ChatMessage], runtimeContext: String = "") -> [JSONValue] {
         var out: [JSONValue] = []
         if !system.isEmpty { out.append(.object(["role": "system", "content": .string(system)])) }
         for m in messages {
@@ -70,6 +70,21 @@ enum OpenAICodec {
                 }
             }
         }
+        if !runtimeContext.isEmpty {
+            if let lastIdx = out.indices.last,
+               var lastObj = out[lastIdx].objectValue,
+               lastObj["role"]?.stringValue == "user" {
+                if let s = lastObj["content"]?.stringValue {
+                    lastObj["content"] = .string(s.isEmpty ? runtimeContext : "\(s)\n\n\(runtimeContext)")
+                } else if var parts = lastObj["content"]?.arrayValue {
+                    parts.append(.object(["type": "text", "text": .string(runtimeContext)]))
+                    lastObj["content"] = .array(parts)
+                }
+                out[lastIdx] = .object(lastObj)
+            } else {
+                out.append(.object(["role": "user", "content": .string(runtimeContext)]))
+            }
+        }
         return out
     }
 
@@ -110,10 +125,21 @@ enum OpenAICodec {
             let id = call["id"]?.stringValue ?? "call_\(i)_\(UUID().uuidString.prefix(8))"
             blocks.append(.toolUse(id: id, name: fn?["name"]?.stringValue ?? "", input: parseArguments(fn?["arguments"])))
         }
-        let usage = TokenUsage(input: root["usage"]?["prompt_tokens"]?.intValue ?? 0,
-                               output: root["usage"]?["completion_tokens"]?.intValue ?? 0)
+        let usage = parseUsage(root["usage"])
         let hasTools = blocks.contains { $0.isToolUse }
         return ModelResponse(blocks: blocks, stopReason: mapFinish(choice["finish_reason"]?.stringValue, hasTools: hasTools), usage: usage)
+    }
+
+    static func parseUsage(_ u: JSONValue?, fallback: TokenUsage = TokenUsage()) -> TokenUsage {
+        guard let u, !u.isNull else { return fallback }
+        let input = u["prompt_tokens"]?.intValue ?? fallback.input
+        let output = u["completion_tokens"]?.intValue ?? fallback.output
+        let cacheRead = u["prompt_tokens_details"]?["cached_tokens"]?.intValue
+            ?? u["prompt_cache_hit_tokens"]?.intValue
+            ?? fallback.cacheRead
+        let cacheWrite = u["prompt_tokens_details"]?["cache_creation_tokens"]?.intValue
+            ?? fallback.cacheWrite
+        return TokenUsage(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite)
     }
 
     /// Accumulates streamed chunks into a final response.
@@ -134,7 +160,7 @@ enum OpenAICodec {
             if let err = chunk["error"], !err.isNull { throw ProviderError.api(err["message"]?.stringValue ?? err.jsonString()) }
             receivedAny = true
             if let u = chunk["usage"], !u.isNull {
-                usage = TokenUsage(input: u["prompt_tokens"]?.intValue ?? usage.input, output: u["completion_tokens"]?.intValue ?? usage.output)
+                usage = OpenAICodec.parseUsage(u, fallback: usage)
             }
             guard let choice = chunk["choices"]?[0] else { return [] }
             var deltas: [StreamDelta] = []

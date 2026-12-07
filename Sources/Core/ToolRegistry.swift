@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct ToolContext {
@@ -138,9 +139,27 @@ enum ShellRunner {
         var data = Data()
         var truncated = false
         var timedOut = false
+        var targetPgid: pid_t = 0
         func append(_ d: Data) {
             lock.lock(); defer { lock.unlock() }
             if data.count < ShellRunner.maxCapture { data.append(d) } else { truncated = true }
+        }
+    }
+
+    private static func terminateProcessGroup(_ process: Process, targetPgid: pid_t, appPgid: pid_t) {
+        let pid = process.processIdentifier
+        if targetPgid > 1 && targetPgid != appPgid {
+            _ = Darwin.kill(-targetPgid, SIGTERM)
+        } else if process.isRunning {
+            process.terminate()
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
+            if targetPgid > 1 && targetPgid != appPgid {
+                _ = Darwin.kill(-targetPgid, SIGKILL)
+            }
+            if pid > 1 && process.isRunning {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
         }
     }
 
@@ -155,6 +174,7 @@ enum ShellRunner {
         process.standardError = pipe
         process.standardInput = FileHandle.nullDevice
         let box = Box()
+        let appPgid = Darwin.getpgrp()
         pipe.fileHandleForReading.readabilityHandler = { h in
             let d = h.availableData
             if !d.isEmpty { box.append(d) }
@@ -163,6 +183,13 @@ enum ShellRunner {
             await withCheckedContinuation { (cont: CheckedContinuation<ShellResult, Never>) in
                 process.terminationHandler = { p in
                     pipe.fileHandleForReading.readabilityHandler = nil
+                    box.lock.lock()
+                    let killGroupOnExit = box.timedOut
+                    let pgid = box.targetPgid
+                    box.lock.unlock()
+                    if killGroupOnExit && pgid > 1 && pgid != appPgid {
+                        _ = Darwin.kill(-pgid, SIGKILL)
+                    }
                     let rest = pipe.fileHandleForReading.readDataToEndOfFile()
                     if !rest.isEmpty { box.append(rest) }
                     box.lock.lock()
@@ -174,6 +201,13 @@ enum ShellRunner {
                 }
                 do {
                     try process.run()
+                    let pid = process.processIdentifier
+                    if pid > 1 {
+                        let pgid: pid_t = (Darwin.setpgid(pid, pid) == 0) ? pid : Darwin.getpgid(pid)
+                        box.lock.lock()
+                        box.targetPgid = pgid
+                        box.lock.unlock()
+                    }
                 } catch {
                     process.terminationHandler = nil
                     cont.resume(returning: ShellResult(output: "Error: \(error.localizedDescription)", exitCode: nil, timedOut: false))
@@ -181,15 +215,24 @@ enum ShellRunner {
                 }
                 if timeout > 0 {
                     DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                        if process.isRunning {
-                            box.lock.lock(); box.timedOut = true; box.lock.unlock()
-                            process.terminate()
+                        box.lock.lock()
+                        let pgid = box.targetPgid
+                        let groupAlive = (pgid > 1 && pgid != appPgid && Darwin.kill(-pgid, 0) == 0)
+                        if process.isRunning || groupAlive {
+                            box.timedOut = true
+                            box.lock.unlock()
+                            terminateProcessGroup(process, targetPgid: pgid, appPgid: appPgid)
+                        } else {
+                            box.lock.unlock()
                         }
                     }
                 }
             }
         } onCancel: {
-            if process.isRunning { process.terminate() }
+            box.lock.lock()
+            let pgid = box.targetPgid
+            box.lock.unlock()
+            terminateProcessGroup(process, targetPgid: pgid, appPgid: appPgid)
         }
     }
 
@@ -412,5 +455,151 @@ enum PathTools {
             outputLines.append("... (\(totalMatches - cap) more matches across \(matchedFiles) files; narrow pattern, path, or include)")
         }
         return outputLines.joined(separator: "\n")
+    }
+}
+
+// MARK: - Built-in key-free web_fetch
+
+enum WebFetcher {
+    static let maxDownloadBytes = 2_000_000
+    static var session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 30
+        return URLSession(configuration: cfg)
+    }()
+
+    private static let blockedHosts: Set<String> = [
+        "169.254.169.254",
+        "metadata.google.internal",
+        "metadata.goog",
+        "100.100.100.200",
+    ]
+
+    static func fetch(urlString: String, maxChars: Int = 25_000, raw: Bool = false) async -> String {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host?.lowercased(), !host.isEmpty else {
+            return "Error: invalid URL '\(urlString)' (only http:// and https:// URLs are supported)"
+        }
+        if blockedHosts.contains(host) {
+            return "Error: access to metadata host '\(host)' is blocked"
+        }
+        let cap = min(max(maxChars, 500), 100_000)
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 25
+        req.setValue("HarnessStudio/1.0 (+https://github.com/zhangjiongai-debug/HarnessStudio)", forHTTPHeaderField: "User-Agent")
+        req.setValue("text/markdown, text/html, application/json, text/plain;q=0.9, */*;q=0.5", forHTTPHeaderField: "Accept")
+
+        do {
+            let (rawData, response) = try await session.data(for: req)
+            let data = rawData.count > maxDownloadBytes ? rawData.prefix(maxDownloadBytes) : rawData[...]
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 200
+            let contentType = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let finalURL = response.url?.absoluteString ?? trimmed
+
+            if status >= 400 {
+                let errPreview = String(decoding: data.prefix(600), as: UTF8.self)
+                    .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return errPreview.isEmpty
+                    ? "Error: HTTP \(status) fetching \(finalURL)"
+                    : "Error: HTTP \(status) fetching \(finalURL): \(errPreview)"
+            }
+
+            let binaryTypes = ["image/", "audio/", "video/", "application/pdf", "application/zip", "application/octet-stream", "application/gzip"]
+            if binaryTypes.contains(where: { contentType.contains($0) }) || data.prefix(4096).contains(0) {
+                return "Error: '\(finalURL)' returned binary content (\(contentType.isEmpty ? "binary" : contentType), \(rawData.count) bytes)"
+            }
+
+            let text = String(data: Data(data), encoding: .utf8)
+                ?? String(data: Data(data), encoding: .isoLatin1)
+                ?? String(decoding: data, as: UTF8.self)
+            let looksLikeHTML = contentType.contains("html")
+                || text.range(of: #"(?i)^\s*<(?:!doctype\s+html|html\b)"#, options: .regularExpression) != nil
+            let rendered = (!raw && looksLikeHTML) ? htmlToText(text) : text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let total = rendered.count
+            let body = total > cap ? String(rendered.prefix(cap)) + "\n…(truncated, total \(total) chars)" : rendered
+            return "URL: \(finalURL)\nStatus: \(status)\n\n\(body)"
+        } catch is CancellationError {
+            return "Error: cancelled"
+        } catch {
+            return "Error: failed to fetch '\(trimmed)': \(error.localizedDescription)"
+        }
+    }
+
+    static func htmlToText(_ html: String) -> String {
+        var s = html
+        var titleLine = ""
+        if let titleRange = s.range(of: #"(?is)<title[^>]*>(.*?)</title>"#, options: .regularExpression) {
+            let rawTitle = String(s[titleRange])
+                .replacingOccurrences(of: #"(?is)^<title[^>]*>|</title>$"#, with: "", options: .regularExpression)
+            let cleanTitle = decodeHTMLEntities(rawTitle)
+                .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTitle.isEmpty { titleLine = "# \(cleanTitle)\n\n" }
+        }
+        // Remove comments, script, style, noscript, svg, template blocks.
+        let strippedBlocks = [
+            #"(?is)<!--.*?-->"#,
+            #"(?is)<script\b[^>]*>.*?</script>"#,
+            #"(?is)<style\b[^>]*>.*?</style>"#,
+            #"(?is)<noscript\b[^>]*>.*?</noscript>"#,
+            #"(?is)<svg\b[^>]*>.*?</svg>"#,
+            #"(?is)<template\b[^>]*>.*?</template>"#,
+        ]
+        for pat in strippedBlocks {
+            s = s.replacingOccurrences(of: pat, with: " ", options: .regularExpression)
+        }
+        // Preserve basic structure for headings, list items, code blocks, and line/paragraph breaks.
+        s = s.replacingOccurrences(of: #"(?i)<br\s*/?>"#, with: "\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)<li\b[^>]*>"#, with: "\n- ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)<h[1-6]\b[^>]*>"#, with: "\n\n## ", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)<pre\b[^>]*>"#, with: "\n```\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)</pre>"#, with: "\n```\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)</(?:p|div|section|article|header|footer|main|aside|tr|blockquote|h[1-6]|ul|ol|table)>"#, with: "\n\n", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)</(?:td|th)>"#, with: "\t", options: .regularExpression)
+        // Strip remaining tags.
+        s = s.replacingOccurrences(of: #"(?is)<[^>]+>"#, with: "", options: .regularExpression)
+        s = decodeHTMLEntities(s)
+        s = s.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let cleanedLines = s.components(separatedBy: "\n").map { line in
+            line.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+        }
+        let joined = (titleLine + cleanedLines.joined(separator: "\n"))
+            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return joined
+    }
+
+    static func decodeHTMLEntities(_ input: String) -> String {
+        var s = input
+        let named: [(String, String)] = [
+            ("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"),
+            ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"),
+            ("&mdash;", "—"), ("&ndash;", "–"), ("&hellip;", "…"), ("&copy;", "©"),
+        ]
+        for (entity, replacement) in named where s.contains(entity) {
+            s = s.replacingOccurrences(of: entity, with: replacement)
+        }
+        if s.contains("&#"), let re = try? NSRegularExpression(pattern: #"&#(x?[0-9a-fA-F]+);"#) {
+            let ns = s as NSString
+            let matches = re.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            for match in matches.reversed() where match.numberOfRanges >= 2 {
+                let codeStr = ns.substring(with: match.range(at: 1))
+                let scalarVal: UInt32? = codeStr.lowercased().hasPrefix("x")
+                    ? UInt32(codeStr.dropFirst(), radix: 16)
+                    : UInt32(codeStr, radix: 10)
+                if let v = scalarVal, let scalar = UnicodeScalar(v) {
+                    s = (s as NSString).replacingCharacters(in: match.range, with: String(scalar))
+                }
+            }
+        }
+        return s
     }
 }

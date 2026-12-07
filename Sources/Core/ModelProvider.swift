@@ -41,6 +41,17 @@ enum ProviderError: Error, LocalizedError, Equatable {
         let t = text.lowercased()
         return t.contains("max_tokens") || t.contains("max_completion_tokens")
     }
+
+    /// True when a third-party Anthropic-compatible proxy rejects `cache_control` blocks.
+    var isUnsupportedCacheControl: Bool {
+        let text: String
+        switch self {
+        case .http(let status, let b) where status == 400 || status == 422: text = b
+        case .api(let s): text = s
+        default: return false
+        }
+        return text.lowercased().contains("cache_control")
+    }
 }
 
 typealias DeltaHandler = @MainActor (StreamDelta) -> Void
@@ -51,12 +62,27 @@ protocol ModelProvider: AnyObject {
     func complete(_ request: ModelRequest, onDelta: DeltaHandler?) async throws -> ModelResponse
 }
 
-/// Real HTTP provider for both wire formats, with SSE streaming.
+/// Real HTTP provider for both wire formats, with SSE streaming and transient-failure backoff retry.
 @MainActor
 final class HTTPModelProvider: ModelProvider {
+    private struct TransientHTTPError: Error {
+        let status: Int
+        let body: String
+        let retryAfter: TimeInterval?
+    }
+
     let profile: ProviderProfile
     let apiKey: String
     let session: URLSession
+    var maxRetries: Int = 3
+    var baseRetryDelay: TimeInterval = 1.0
+    var maxRetryDelay: TimeInterval = 30.0
+    var useJitter: Bool = true
+    var onRetry: (@MainActor (_ attempt: Int, _ delay: TimeInterval, _ reason: String) -> Void)?
+    var sleeper: (TimeInterval) async throws -> Void = { secs in
+        try await Task.sleep(nanoseconds: UInt64(max(0, secs) * 1_000_000_000))
+    }
+    private var useAnthropicCacheControl: Bool = true
 
     init(profile: ProviderProfile, apiKey: String, session: URLSession = .shared) {
         self.profile = profile
@@ -66,7 +92,7 @@ final class HTTPModelProvider: ModelProvider {
 
     var label: String { "\(profile.name) · \(profile.model)" }
 
-    func buildURLRequest(_ request: ModelRequest, stream: Bool) throws -> URLRequest {
+    func buildURLRequest(_ request: ModelRequest, stream: Bool, anthropicCacheControl: Bool = true) throws -> URLRequest {
         guard let url = profile.endpointURL else { throw ProviderError.notConfigured("地址无效：\(profile.baseURL)") }
         guard !profile.model.isEmpty else { throw ProviderError.notConfigured("没有填写模型名") }
         var req = URLRequest(url: url)
@@ -83,7 +109,7 @@ final class HTTPModelProvider: ModelProvider {
         case .anthropic:
             if !apiKey.isEmpty { req.setValue(apiKey, forHTTPHeaderField: "x-api-key") }
             req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            body = AnthropicCodec.encodeRequest(request, profile: profile, stream: stream)
+            body = AnthropicCodec.encodeRequest(request, profile: profile, stream: stream, cacheControl: anthropicCacheControl)
         }
         if stream { req.setValue("text/event-stream", forHTTPHeaderField: "Accept") }
         for (k, v) in profile.extraHeaders { req.setValue(v, forHTTPHeaderField: k) }
@@ -93,7 +119,7 @@ final class HTTPModelProvider: ModelProvider {
 
     func complete(_ request: ModelRequest, onDelta: DeltaHandler?) async throws -> ModelResponse {
         do {
-            return try await completeOnce(request, onDelta: onDelta)
+            return try await completeWithCacheFallback(request, onDelta: onDelta)
         } catch let err as ProviderError
             where profile.kind == .anthropic && request.maxTokens == nil && profile.maxTokens == nil && err.isInvalidMaxTokens {
             // Anthropic requires `max_tokens`; if an older/compatible model caps below 32k, step down automatically.
@@ -101,16 +127,116 @@ final class HTTPModelProvider: ModelProvider {
             for fallback in [8192, 4096] where fallback < initial {
                 var retry = request
                 retry.maxTokens = fallback
-                do { return try await completeOnce(retry, onDelta: onDelta) }
+                do { return try await completeWithCacheFallback(retry, onDelta: onDelta) }
                 catch let retryErr as ProviderError where retryErr.isInvalidMaxTokens { continue }
             }
             throw err
         }
     }
 
+    private func completeWithCacheFallback(_ request: ModelRequest, onDelta: DeltaHandler?) async throws -> ModelResponse {
+        do {
+            return try await completeWithRetry(request, onDelta: onDelta)
+        } catch let err as ProviderError where profile.kind == .anthropic && useAnthropicCacheControl && err.isUnsupportedCacheControl {
+            useAnthropicCacheControl = false
+            return try await completeWithRetry(request, onDelta: onDelta)
+        }
+    }
+
+    private func completeWithRetry(_ request: ModelRequest, onDelta: DeltaHandler?) async throws -> ModelResponse {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await completeOnce(request, onDelta: onDelta)
+            } catch {
+                if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                    throw error
+                }
+                let normalizedError: Error
+                let retryInfo: (reason: String, retryAfter: TimeInterval?)?
+                if let transient = error as? TransientHTTPError {
+                    normalizedError = ProviderError.http(status: transient.status, body: transient.body)
+                    retryInfo = (reason: "HTTP \(transient.status)", retryAfter: transient.retryAfter)
+                } else {
+                    normalizedError = error
+                    retryInfo = Self.retryClassification(for: error)
+                }
+                guard attempt < maxRetries, let info = retryInfo else {
+                    throw normalizedError
+                }
+                attempt += 1
+                let delay = computeRetryDelay(attempt: attempt, retryAfter: info.retryAfter)
+                onRetry?(attempt, delay, info.reason)
+                try await sleeper(delay)
+            }
+        }
+    }
+
+    private func computeRetryDelay(attempt: Int, retryAfter: TimeInterval?) -> TimeInterval {
+        if let serverDelay = retryAfter, serverDelay > 0 {
+            return min(maxRetryDelay, max(0.05, serverDelay))
+        }
+        let exp = baseRetryDelay * pow(2.0, Double(max(0, attempt - 1)))
+        let clamped = min(maxRetryDelay, max(0.05, exp))
+        return useJitter ? clamped * Double.random(in: 0.85...1.15) : clamped
+    }
+
+    static func isRetryableHTTPStatus(_ status: Int) -> Bool {
+        status == 408 || status == 409 || status == 425 || status == 429 || (500...599).contains(status)
+    }
+
+    static func parseRetryAfter(_ response: HTTPURLResponse) -> TimeInterval? {
+        if let msStr = response.value(forHTTPHeaderField: "retry-after-ms")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let ms = Double(msStr), ms > 0 {
+            return ms / 1000.0
+        }
+        guard let raw = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        if let secs = Double(raw), secs >= 0 { return secs }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 0)
+        df.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let date = df.date(from: raw) {
+            let delta = date.timeIntervalSinceNow
+            return delta > 0 ? delta : 0
+        }
+        return nil
+    }
+
+    private static func retryClassification(for error: Error) -> (reason: String, retryAfter: TimeInterval?)? {
+        if let providerErr = error as? ProviderError {
+            switch providerErr {
+            case .http(let status, _) where isRetryableHTTPStatus(status):
+                return ("HTTP \(status)", nil)
+            case .api(let msg):
+                let lower = msg.lowercased()
+                if ["overloaded", "rate limit", "rate_limit", "temporarily unavailable", "server_error", "too many requests"].contains(where: { lower.contains($0) }) {
+                    return ("接口繁忙", nil)
+                }
+                return nil
+            default:
+                return nil
+            }
+        }
+        if let urlErr = error as? URLError {
+            let transientCodes: Set<URLError.Code> = [
+                .timedOut, .networkConnectionLost, .notConnectedToInternet,
+                .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                .resourceUnavailable, .secureConnectionFailed,
+                .internationalRoamingOff, .callIsActive, .dataNotAllowed,
+            ]
+            if transientCodes.contains(urlErr.code) {
+                return ("网络波动 (\(urlErr.code.rawValue))", nil)
+            }
+        }
+        return nil
+    }
+
     private func completeOnce(_ request: ModelRequest, onDelta: DeltaHandler?) async throws -> ModelResponse {
         let stream = profile.stream
-        let urlRequest = try buildURLRequest(request, stream: stream)
+        let urlRequest = try buildURLRequest(request, stream: stream, anthropicCacheControl: useAnthropicCacheControl)
         if !stream {
             let (data, response) = try await session.data(for: urlRequest)
             try Self.check(response, body: data)
@@ -120,7 +246,11 @@ final class HTTPModelProvider: ModelProvider {
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             var data = Data()
             for try await b in bytes { data.append(b); if data.count > 64_000 { break } }
-            throw ProviderError.http(status: http.statusCode, body: String(decoding: data, as: UTF8.self))
+            let bodyText = String(decoding: data, as: UTF8.self)
+            if Self.isRetryableHTTPStatus(http.statusCode) {
+                throw TransientHTTPError(status: http.statusCode, body: bodyText, retryAfter: Self.parseRetryAfter(http))
+            }
+            throw ProviderError.http(status: http.statusCode, body: bodyText)
         }
         var parser = SSELineParser()
         let openAI = OpenAICodec.StreamAccumulator()
@@ -155,7 +285,11 @@ final class HTTPModelProvider: ModelProvider {
 
     static func check(_ response: URLResponse, body: Data) throws {
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw ProviderError.http(status: http.statusCode, body: String(decoding: body, as: UTF8.self))
+            let bodyText = String(decoding: body, as: UTF8.self)
+            if isRetryableHTTPStatus(http.statusCode) {
+                throw TransientHTTPError(status: http.statusCode, body: bodyText, retryAfter: parseRetryAfter(http))
+            }
+            throw ProviderError.http(status: http.statusCode, body: bodyText)
         }
     }
 }

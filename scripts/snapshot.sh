@@ -9,5 +9,5 @@ PLUGIN_PATH="/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platfor
 SOURCES=$(find "$ROOT/Sources" -name '*.swift' ! -name 'HarnessStudioApp.swift' | sort)
 TMPDIR="$BUILD/tmp" swiftc -parse-as-library -swift-version 5 -Onone -module-name HarnessStudioSnap \
     -module-cache-path "$BUILD/module-cache" -plugin-path "$PLUGIN_PATH" -target "$(uname -m)-apple-macos14.0" \
-    -framework SwiftUI -framework AppKit $SOURCES "$ROOT/Tests/SnapshotTests.swift" -o "$BUILD/SnapshotTests"
+    -framework SwiftUI -framework AppKit -framework UserNotifications $SOURCES "$ROOT/Tests/SnapshotTests.swift" -o "$BUILD/SnapshotTests"
 "$BUILD/SnapshotTests"

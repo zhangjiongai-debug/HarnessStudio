@@ -304,7 +304,8 @@ struct ChatView: View {
     private var subtitle: String {
         let u = session.record.usage
         let profile = model.selectedProfile.map { "\($0.name) · \($0.model)" } ?? "未配置模型"
-        return "\(profile)　输入 \(u.input) / 输出 \(u.output) tokens"
+        let cacheText = u.cacheRead > 0 ? "（缓存命中 \(u.cacheRead)）" : ""
+        return "\(profile)　输入 \(u.input)\(cacheText) / 输出 \(u.output) tokens"
     }
 
     private var emptyState: some View {

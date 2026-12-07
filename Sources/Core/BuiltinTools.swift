@@ -21,7 +21,7 @@ extension Harness {
         }
 
         r.register("read_file", "Read UTF-8 text file contents (optionally a line window). For images, use read_image.",
-                   schema: Schema.object(["path": Schema.string(), "limit": Schema.integer("Max lines"), "offset": Schema.integer("1-based start line")], required: ["path"])) { input, ctx in
+                   schema: Schema.object(["path": Schema.string(), "limit": Schema.integer("Max lines"), "offset": Schema.integer("1-based start line")], required: ["path"])) { [weak self] input, ctx in
             guard let p = input["path"]?.stringValue else { return "Error: path is required" }
             let url = PathTools.resolve(p, cwd: ctx.cwd)
             var isDir: ObjCBool = false
@@ -35,6 +35,7 @@ extension Harness {
             if data.prefix(8192).contains(0) || String(data: data, encoding: .utf8) == nil {
                 return "Error: '\(p)' is a binary or non-UTF-8 file (\(data.count) bytes) and cannot be read as text."
             }
+            self?.recordFileObserved(url)
             let text = String(data: data, encoding: .utf8)!
             var lines = text.components(separatedBy: "\n")
             let offset = max((input["offset"]?.intValue ?? 1) - 1, 0)
@@ -67,28 +68,38 @@ extension Harness {
 
         r.register("write_file", "Write content to a file (creates parent directories).",
                    schema: Schema.object(["path": Schema.string(), "content": Schema.string()], required: ["path", "content"]),
-                   mutating: true) { input, ctx in
+                   mutating: true) { [weak self] input, ctx in
             guard let p = input["path"]?.stringValue, let content = input["content"]?.stringValue else { return "Error: path and content are required" }
             let url = PathTools.resolve(p, cwd: ctx.cwd)
+            if let conflict = self?.externalModificationError(for: url, displayPath: p) {
+                return conflict
+            }
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try content.write(to: url, atomically: true, encoding: .utf8)
+            self?.recordFileObserved(url)
             return "Wrote \(content.utf8.count) bytes to \(p)"
         }
 
-        r.register("edit_file", "Replace exact text in a file. Pass old_text + new_text for a single replacement, or edits=[{old_text, new_text}, ...] to apply multiple replacements in one file atomically.",
+        r.register("edit_file", "Replace exact text in a file. old_text must match uniquely unless replace_all=true. Pass old_text + new_text for a single replacement, or edits=[{old_text, new_text, replace_all?}, ...] to apply multiple replacements in one file atomically.",
                    schema: Schema.object([
                        "path": Schema.string(),
-                       "old_text": Schema.string("Exact text to replace (single-edit mode)"),
+                       "old_text": Schema.string("Exact text to replace (single-edit mode; must be unique unless replace_all=true)"),
                        "new_text": Schema.string("Replacement text (single-edit mode)"),
-                       "edits": Schema.array(of: Schema.object(["old_text": Schema.string(), "new_text": Schema.string()], required: ["old_text", "new_text"]), "Multiple sequential replacements in the same file"),
+                       "replace_all": Schema.boolean("Replace every occurrence of old_text instead of requiring a unique match (default false)"),
+                       "edits": Schema.array(of: Schema.object([
+                           "old_text": Schema.string(),
+                           "new_text": Schema.string(),
+                           "replace_all": Schema.boolean("Replace every occurrence of this old_text (default false)"),
+                       ], required: ["old_text", "new_text"]), "Multiple sequential replacements in the same file"),
                    ], required: ["path"]),
-                   mutating: true) { input, ctx in
+                   mutating: true) { [weak self] input, ctx in
             guard let p = input["path"]?.stringValue, !p.isEmpty else {
                 return "Error: path is required"
             }
+            let defaultReplaceAll = input["replace_all"]?.boolValue ?? false
             var rawEdits = input["edits"]
             if case .string(let s) = rawEdits { rawEdits = JSONValue.parse(s) }
-            var pairs: [(old: String, new: String)] = []
+            var pairs: [(old: String, new: String, replaceAll: Bool)] = []
             var batchMode = false
             if let list = rawEdits?.arrayValue, !list.isEmpty {
                 batchMode = true
@@ -97,25 +108,38 @@ extension Harness {
                         return "Error: edits[\(i)] requires old_text and new_text"
                     }
                     if old.isEmpty { return "Error: edits[\(i)] old_text must not be empty" }
-                    pairs.append((old, new))
+                    let repAll = item["replace_all"]?.boolValue ?? defaultReplaceAll
+                    pairs.append((old, new, repAll))
                 }
             } else if let old = input["old_text"]?.stringValue, let new = input["new_text"]?.stringValue {
                 if old.isEmpty { return "Error: old_text must not be empty" }
-                pairs.append((old, new))
+                pairs.append((old, new, defaultReplaceAll))
             } else {
                 return "Error: path, old_text and new_text (or non-empty edits) are required"
             }
             let url = PathTools.resolve(p, cwd: ctx.cwd)
+            if let conflict = self?.externalModificationError(for: url, displayPath: p) {
+                return conflict
+            }
             guard var text = try? String(contentsOf: url, encoding: .utf8) else { return "Error: cannot read \(p)" }
             for (i, pair) in pairs.enumerated() {
-                guard let range = text.range(of: pair.old) else {
+                let ranges = Self.nonOverlappingRanges(of: pair.old, in: text)
+                if ranges.isEmpty {
                     return batchMode
                         ? "Error: edits[\(i)] text not found in \(p) (no changes written)"
                         : "Error: text not found in \(p)"
                 }
-                text.replaceSubrange(range, with: pair.new)
+                if ranges.count > 1 && !pair.replaceAll {
+                    return batchMode
+                        ? "Error: edits[\(i)] old_text matches \(ranges.count) locations in \(p) (no changes written). Include more surrounding context to make old_text unique, or set replace_all=true."
+                        : "Error: old_text matches \(ranges.count) locations in \(p). Include more surrounding context to make old_text unique, or set replace_all=true."
+                }
+                for range in ranges.reversed() {
+                    text.replaceSubrange(range, with: pair.new)
+                }
             }
             try text.write(to: url, atomically: true, encoding: .utf8)
+            self?.recordFileObserved(url)
             return pairs.count == 1 ? "Edited \(p)" : "Edited \(p) (\(pairs.count) edits)"
         }
 
@@ -152,6 +176,18 @@ extension Harness {
                 contextLines: input["context"]?.intValue ?? 0,
                 limit: input["limit"]?.intValue ?? 100
             ))
+        }
+
+        r.register("web_fetch", "Fetch an HTTP/HTTPS URL (documentation, API JSON, or web page) and return readable text without requiring any API key.",
+                   schema: Schema.object([
+                       "url": Schema.string("HTTP or HTTPS URL to fetch"),
+                       "max_chars": Schema.integer("Maximum characters to return (500-100000, default 25000)"),
+                       "raw": Schema.boolean("Return raw body instead of converting HTML to readable text, default false"),
+                   ], required: ["url"])) { input, _ in
+            guard let url = input["url"]?.stringValue, !url.isEmpty else { return "Error: url is required" }
+            let maxChars = input["max_chars"]?.intValue ?? 25_000
+            let raw = input["raw"]?.boolValue ?? false
+            return await WebFetcher.fetch(urlString: url, maxChars: maxChars, raw: raw)
         }
 
         // s05 planning
@@ -335,5 +371,17 @@ extension Harness {
     func runner(for ctx: ToolContext) -> AgentRunner? {
         guard let id = ctx.sessionID else { return nil }
         return runners.first { $0.value?.id == id }?.value
+    }
+
+    nonisolated static func nonOverlappingRanges(of needle: String, in haystack: String) -> [Range<String.Index>] {
+        guard !needle.isEmpty else { return [] }
+        var ranges: [Range<String.Index>] = []
+        var searchStart = haystack.startIndex
+        while searchStart < haystack.endIndex,
+              let r = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            ranges.append(r)
+            searchStart = r.upperBound
+        }
+        return ranges
     }
 }

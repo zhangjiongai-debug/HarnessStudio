@@ -32,7 +32,7 @@ for ARCH in arm64 x86_64; do
         -module-cache-path "$BUILD/module-cache" \
         -plugin-path "$PLUGIN_PATH" \
         -target ${ARCH}-apple-macos14.0 \
-        -framework SwiftUI -framework AppKit -framework Security -framework Sparkle \
+        -framework SwiftUI -framework AppKit -framework Security -framework UserNotifications -framework Sparkle \
         -F "$SPARKLE_ROOT" \
         -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
         $SOURCES -o "$BUILD/HarnessStudio-${ARCH}"

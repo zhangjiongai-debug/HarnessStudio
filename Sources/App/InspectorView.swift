@@ -316,7 +316,9 @@ struct PlanContent: View {
         }
         Divider()
         PanelHeader(title: "用量")
-        Text("输入 \(session.record.usage.input) · 输出 \(session.record.usage.output) tokens · \(session.record.messages.count) 条消息")
+        let u = session.record.usage
+        let cachePart = u.cacheRead > 0 ? "（缓存 \(u.cacheRead)）" : ""
+        Text("输入 \(u.input)\(cachePart) · 输出 \(u.output) tokens · \(session.record.messages.count) 条消息")
             .font(.caption).foregroundStyle(.secondary)
     }
 }

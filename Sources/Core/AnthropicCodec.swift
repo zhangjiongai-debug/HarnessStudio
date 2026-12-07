@@ -2,18 +2,61 @@ import Foundation
 
 /// Anthropic Messages API wire format.
 enum AnthropicCodec {
-    static func encodeRequest(_ r: ModelRequest, profile: ProviderProfile, stream: Bool) -> JSONValue {
+    private static let ephemeralCacheControl: JSONValue = .object(["type": "ephemeral"])
+
+    static func encodeRequest(_ r: ModelRequest, profile: ProviderProfile, stream: Bool, cacheControl: Bool = true) -> JSONValue {
         let maxTokens = (r.maxTokens ?? profile.maxTokens).flatMap { $0 > 0 ? $0 : nil }
             ?? ProviderProfile.defaultAnthropicMaxTokens(model: profile.model)
+        var encodedMessages = encodeMessages(r.messages)
+        if cacheControl, encodedMessages.count >= 2 {
+            let bpIndex = encodedMessages.count - 2
+            if var msgObj = encodedMessages[bpIndex].objectValue,
+               var contentArr = msgObj["content"]?.arrayValue,
+               let lastIdx = contentArr.indices.last,
+               var lastBlock = contentArr[lastIdx].objectValue {
+                lastBlock["cache_control"] = ephemeralCacheControl
+                contentArr[lastIdx] = .object(lastBlock)
+                msgObj["content"] = .array(contentArr)
+                encodedMessages[bpIndex] = .object(msgObj)
+            }
+        }
+        if !r.runtimeContext.isEmpty {
+            let ctxBlock: JSONValue = .object(["type": "text", "text": .string(r.runtimeContext)])
+            if let lastIdx = encodedMessages.indices.last,
+               var lastObj = encodedMessages[lastIdx].objectValue,
+               lastObj["role"]?.stringValue == "user",
+               var contentArr = lastObj["content"]?.arrayValue {
+                contentArr.append(ctxBlock)
+                lastObj["content"] = .array(contentArr)
+                encodedMessages[lastIdx] = .object(lastObj)
+            } else {
+                encodedMessages.append(.object(["role": "user", "content": .array([ctxBlock])]))
+            }
+        }
         var body: [String: JSONValue] = [
             "model": .string(profile.model),
             "max_tokens": .number(Double(maxTokens)),
-            "messages": .array(encodeMessages(r.messages)),
+            "messages": .array(encodedMessages),
         ]
-        if !r.system.isEmpty { body["system"] = .string(r.system) }
+        if !r.system.isEmpty {
+            if cacheControl {
+                body["system"] = .array([
+                    .object(["type": "text", "text": .string(r.system), "cache_control": ephemeralCacheControl]),
+                ])
+            } else {
+                body["system"] = .string(r.system)
+            }
+        }
         if let t = r.temperature ?? profile.temperature { body["temperature"] = .number(t) }
         if !r.tools.isEmpty {
-            body["tools"] = .array(r.tools.map { .object(["name": .string($0.name), "description": .string($0.description), "input_schema": $0.inputSchema]) })
+            var encodedTools: [JSONValue] = r.tools.map {
+                .object(["name": .string($0.name), "description": .string($0.description), "input_schema": $0.inputSchema])
+            }
+            if cacheControl, let lastIdx = encodedTools.indices.last, var lastTool = encodedTools[lastIdx].objectValue {
+                lastTool["cache_control"] = ephemeralCacheControl
+                encodedTools[lastIdx] = .object(lastTool)
+            }
+            body["tools"] = .array(encodedTools)
         }
         if stream { body["stream"] = true }
         return .object(body)
@@ -129,7 +172,14 @@ enum AnthropicCodec {
             throw ProviderError.api(root["error"]?["message"]?.stringValue ?? root.jsonString())
         }
         let blocks = (root["content"]?.arrayValue ?? []).compactMap(decodeBlock)
-        let usage = TokenUsage(input: root["usage"]?["input_tokens"]?.intValue ?? 0, output: root["usage"]?["output_tokens"]?.intValue ?? 0)
+        let u = root["usage"]
+        let rawIn = u?["input_tokens"]?.intValue ?? 0
+        let cacheRead = u?["cache_read_input_tokens"]?.intValue ?? 0
+        let cacheWrite = u?["cache_creation_input_tokens"]?.intValue ?? 0
+        let usage = TokenUsage(input: rawIn + cacheRead + cacheWrite,
+                               output: u?["output_tokens"]?.intValue ?? 0,
+                               cacheRead: cacheRead,
+                               cacheWrite: cacheWrite)
         return ModelResponse(blocks: blocks, stopReason: mapStop(root["stop_reason"]?.stringValue, hasTools: blocks.contains { $0.isToolUse }), usage: usage)
     }
 
@@ -137,7 +187,10 @@ enum AnthropicCodec {
         private enum Partial { case text(String), thinking(String), tool(id: String, name: String, json: String) }
         private var parts: [Int: Partial] = [:]
         private var stop: String?
-        private var usage = TokenUsage()
+        private var rawInput = 0
+        private var outputTokens = 0
+        private var cacheReadTokens = 0
+        private var cacheWriteTokens = 0
         private(set) var done = false
         private(set) var receivedAny = false
 
@@ -148,8 +201,11 @@ enum AnthropicCodec {
             var deltas: [StreamDelta] = []
             switch type {
             case "message_start":
-                usage.input = v["message"]?["usage"]?["input_tokens"]?.intValue ?? 0
-                usage.output = v["message"]?["usage"]?["output_tokens"]?.intValue ?? 0
+                let u = v["message"]?["usage"]
+                rawInput = u?["input_tokens"]?.intValue ?? 0
+                outputTokens = u?["output_tokens"]?.intValue ?? 0
+                cacheReadTokens = u?["cache_read_input_tokens"]?.intValue ?? 0
+                cacheWriteTokens = u?["cache_creation_input_tokens"]?.intValue ?? 0
             case "content_block_start":
                 let idx = v["index"]?.intValue ?? parts.count
                 let cb = v["content_block"]
@@ -187,8 +243,11 @@ enum AnthropicCodec {
                 }
             case "message_delta":
                 if let s = v["delta"]?["stop_reason"]?.stringValue { stop = s }
-                if let o = v["usage"]?["output_tokens"]?.intValue { usage.output = o }
-                if let i = v["usage"]?["input_tokens"]?.intValue, i > 0 { usage.input = i }
+                let u = v["usage"]
+                if let o = u?["output_tokens"]?.intValue { outputTokens = o }
+                if let i = u?["input_tokens"]?.intValue, i > 0 { rawInput = i }
+                if let cr = u?["cache_read_input_tokens"]?.intValue, cr > 0 { cacheReadTokens = cr }
+                if let cw = u?["cache_creation_input_tokens"]?.intValue, cw > 0 { cacheWriteTokens = cw }
             case "message_stop": done = true
             case "error": throw ProviderError.api(v["error"]?["message"]?.stringValue ?? data)
             default: break
@@ -208,6 +267,10 @@ enum AnthropicCodec {
                     blocks.append(.toolUse(id: id, name: name, input: input))
                 }
             }
+            let usage = TokenUsage(input: rawInput + cacheReadTokens + cacheWriteTokens,
+                                   output: outputTokens,
+                                   cacheRead: cacheReadTokens,
+                                   cacheWrite: cacheWriteTokens)
             return ModelResponse(blocks: blocks, stopReason: AnthropicCodec.mapStop(stop, hasTools: blocks.contains { $0.isToolUse }), usage: usage)
         }
     }

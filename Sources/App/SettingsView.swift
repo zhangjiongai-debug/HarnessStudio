@@ -363,7 +363,23 @@ struct GeneralSettingsView: View {
                 }
                 Toggle("死循环保护（连续重复调用或空转时询问/暂停）", isOn: binding(\.doomLoopProtection))
                 Stepper("后台定时任务轮数上限：\(model.config.settings.backgroundMaxTurns) 轮", value: binding(\.backgroundMaxTurns), in: 10...500, step: 10)
-                Stepper("上下文压缩阈值：\(model.config.settings.contextCharLimit / 1000)k 字符", value: binding(\.contextCharLimit), in: 20_000...1_000_000, step: 10_000)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Toggle("自定义上下文压缩字符阈值", isOn: binding(\.customContextLimit))
+                        Spacer()
+                        if model.config.settings.customContextLimit {
+                            Stepper("\(model.config.settings.contextCharLimit / 1000)k 字符", value: binding(\.contextCharLimit), in: 20_000...1_000_000, step: 10_000)
+                                .fixedSize()
+                        } else {
+                            let autoTokens = model.selectedProfile.map { ProviderProfile.estimatedContextWindow(model: $0.model) } ?? 128_000
+                            Text("自动（当前模型窗口 \(autoTokens / 1000)k tokens 的 80%）")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("关闭时优先按 API 返回的真实输入 token 与模型窗口自动触发压缩。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Toggle("后台任务/团队消息完成后自动唤醒智能体", isOn: binding(\.autoWake))
                 Text("单次输出 token 上限跟随每个模型独立配置（设置 → 模型，默认自动）。")
                     .font(.caption).foregroundStyle(.secondary)

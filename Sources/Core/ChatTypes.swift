@@ -128,8 +128,32 @@ struct ToolSpec: Codable, Equatable, Sendable {
 struct TokenUsage: Codable, Equatable, Sendable {
     var input: Int = 0
     var output: Int = 0
+    var cacheRead: Int = 0
+    var cacheWrite: Int = 0
+
     var total: Int { input + output }
-    static func + (a: TokenUsage, b: TokenUsage) -> TokenUsage { TokenUsage(input: a.input + b.input, output: a.output + b.output) }
+
+    init(input: Int = 0, output: Int = 0, cacheRead: Int = 0, cacheWrite: Int = 0) {
+        self.input = input
+        self.output = output
+        self.cacheRead = cacheRead
+        self.cacheWrite = cacheWrite
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        input = try c.decodeIfPresent(Int.self, forKey: .input) ?? 0
+        output = try c.decodeIfPresent(Int.self, forKey: .output) ?? 0
+        cacheRead = try c.decodeIfPresent(Int.self, forKey: .cacheRead) ?? 0
+        cacheWrite = try c.decodeIfPresent(Int.self, forKey: .cacheWrite) ?? 0
+    }
+
+    static func + (a: TokenUsage, b: TokenUsage) -> TokenUsage {
+        TokenUsage(input: a.input + b.input,
+                   output: a.output + b.output,
+                   cacheRead: a.cacheRead + b.cacheRead,
+                   cacheWrite: a.cacheWrite + b.cacheWrite)
+    }
 }
 
 enum StopReason: String, Codable, Sendable { case endTurn = "end_turn", toolUse = "tool_use", maxTokens = "max_tokens", other }
@@ -155,4 +179,5 @@ struct ModelRequest: Sendable {
     var tools: [ToolSpec]
     var maxTokens: Int? = nil
     var temperature: Double? = nil
+    var runtimeContext: String = ""
 }

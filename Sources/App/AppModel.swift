@@ -1,6 +1,63 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UserNotifications
+
+final class SystemNotificationManager: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = SystemNotificationManager()
+    private var didRequestAuth = false
+    var onSelectSession: ((UUID) -> Void)?
+
+    private override init() {
+        super.init()
+        guard Self.isAppBundleAvailable else { return }
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    static var isAppBundleAvailable: Bool {
+        guard let id = Bundle.main.bundleIdentifier, !id.isEmpty else { return false }
+        return Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+    }
+
+    func notifyIfBackground(title: String, body: String, sessionID: UUID? = nil) {
+        guard Self.isAppBundleAvailable else { return }
+        guard NSApp?.isActive != true else { return }
+        let center = UNUserNotificationCenter.current()
+        if !didRequestAuth {
+            didRequestAuth = true
+            center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        let oneLine = body
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        content.body = oneLine.isEmpty ? "点击查看详情" : String(oneLine.prefix(160))
+        content.sound = .default
+        if let sessionID {
+            content.userInfo = ["sessionID": sessionID.uuidString]
+        }
+        let req = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        center.add(req, withCompletionHandler: nil)
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let sidStr = response.notification.request.content.userInfo["sessionID"] as? String
+        let sid = sidStr.flatMap(UUID.init(uuidString:))
+        DispatchQueue.main.async { [weak self] in
+            if let sid { self?.onSelectSession?(sid) }
+            NSApp?.activate(ignoringOtherApps: true)
+            for w in NSApp?.windows ?? [] where w.canBecomeMain && !(w is NSPanel) {
+                if w.isMiniaturized { w.deminiaturize(nil) }
+                w.makeKeyAndOrderFront(nil)
+                break
+            }
+        }
+        completionHandler()
+    }
+}
 
 struct AppConfig: Codable {
     var profiles: [ProviderProfile] = []
@@ -408,8 +465,15 @@ final class AppModel: ObservableObject {
     func requestApproval(_ req: ApprovalRequest) async -> ApprovalAnswer {
         guard !Task.isCancelled else { return .deny }
         let id = req.id
+        let sessionTitle = req.sessionID.flatMap { sid in sessions.first { $0.id == sid }?.record.title } ?? "HarnessStudio"
         return await withTaskCancellationHandler {
             NSApp?.requestUserAttention(.informationalRequest)
+            SystemNotificationManager.shared.onSelectSession = { [weak self] sid in self?.selectedSessionID = sid }
+            SystemNotificationManager.shared.notifyIfBackground(
+                title: "等待审批 · \(sessionTitle)",
+                body: "\(req.toolName)：\(req.reason)",
+                sessionID: req.sessionID
+            )
             return await withCheckedContinuation { cont in
                 if Task.isCancelled {
                     cont.resume(returning: .deny)
@@ -798,11 +862,16 @@ final class SessionController: ObservableObject, Identifiable {
         stream.tools = [:]
         runTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            var finalOutput = ""
+            var runError: Error?
+            var wasCancelled = false
             do {
-                _ = try await self.runner.run(input?.text, images: input?.images ?? [])
+                finalOutput = try await self.runner.run(input?.text, images: input?.images ?? [])
             } catch is CancellationError {
+                wasCancelled = true
                 self.record.notices.append(ChatNotice(text: "已停止"))
             } catch {
+                runError = error
                 self.record.notices.append(ChatNotice(text: "出错：\(error.localizedDescription)"))
             }
             self.runner.repairDanglingToolUses()
@@ -812,7 +881,25 @@ final class SessionController: ObservableObject, Identifiable {
             self.stream.thinking = ""
             self.save()
             self.app.bump()
-            if !self.queued.isEmpty { self.start(self.queued.removeFirst()) }
+            if !self.queued.isEmpty {
+                self.start(self.queued.removeFirst())
+            } else if !wasCancelled {
+                SystemNotificationManager.shared.onSelectSession = { [weak app = self.app] sid in app?.selectedSessionID = sid }
+                if let runError {
+                    SystemNotificationManager.shared.notifyIfBackground(
+                        title: "执行出错 · \(self.record.title)",
+                        body: runError.localizedDescription,
+                        sessionID: self.id
+                    )
+                } else {
+                    let summary = finalOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    SystemNotificationManager.shared.notifyIfBackground(
+                        title: "任务已完成 · \(self.record.title)",
+                        body: summary.isEmpty ? "本轮执行已结束" : summary,
+                        sessionID: self.id
+                    )
+                }
+            }
         }
     }
 

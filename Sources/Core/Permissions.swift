@@ -58,15 +58,30 @@ struct PermissionPolicy {
     var alwaysAllowed: Set<String> = []
 
     static let denyList = ["rm -rf /", "rm -rf ~", "sudo ", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda", ":(){ :|:& };:"]
-    static let destructiveFragments = ["rm ", "> /etc/", "chmod 777", "git push --force", "git reset --hard", "git clean -f"]
+    static let destructiveFragments = [
+        "rm ", "> /etc/", "chmod 777", "git push --force", "git push -f",
+        "git reset --hard", "git clean -f", "git checkout -- ", "git branch -D",
+    ]
+    static let destructivePatterns = [
+        #"(?i)(?:^|[;&|()\n])\s*(?:rm|del|rmdir|mv|chmod|chown|chflags|kill|killall|pkill|crontab|launchctl|osascript|eval)(?=\s|$|[;&|()])"#,
+        #"(?i)\|\s*(?:env\s+)?(?:/usr/bin/|/bin/)?(?:sh|bash|zsh|dash|ksh|python\d*|ruby|perl|osascript)(?=\s|$|[;&|()])"#,
+        #"(?i)\bgit\s+(?:push\b[^\n;&|]*\s(?:-f|--force|--force-with-lease)|clean\s+-[a-z]*f|reset\s+--hard|restore\s+\.)\b"#,
+        #"(?i)\bfind\b[^\n]*\s-delete\b"#,
+        #"(?i)(?:^|[^0-9&])>{1,2}\s*(?:~(?:/|$)|\$HOME\b|/(?!dev/null\b|tmp/)[^\s;&|]+)"#,
+    ]
     static let pathTools: Set<String> = ["read_file", "read_image", "write_file", "edit_file", "grep"]
-    static let readOnlyTools: Set<String> = ["read_file", "read_image", "glob", "grep", "list_tasks", "get_task", "load_skill", "todo_write", "list_crons",
+    static let readOnlyTools: Set<String> = ["read_file", "read_image", "glob", "grep", "web_fetch", "list_tasks", "get_task", "load_skill", "todo_write", "list_crons",
                                              "list_teammates", "check_background", "compact", "task", "memory_search", "goal_status"]
 
     static func checkDenyList(_ command: String) -> String? {
-        let c = command.trimmingCharacters(in: .whitespaces)
-        for p in denyList {
-            if p == "sudo " { if c.hasPrefix("sudo ") || c.contains(" sudo ") || c.contains(";sudo ") || c.contains("&& sudo ") { return "命中禁止列表：'sudo'" }; continue }
+        let c = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        if c.range(of: #"(?i)(?:^|[;&|()\n`])\s*sudo(?=\s|$)"#, options: .regularExpression) != nil {
+            return "命中禁止列表：'sudo'"
+        }
+        if c.range(of: #"(?i)(?:^|[;&|()\n])\s*rm\s+-(?:rf|fr|r\s+-f|-recursive\s+-f)\s+(?:/(?:\*|\s|$|;)|~(?:/|\*|\s|$|;)|\$HOME(?:/|\*|\s|$|;))"#, options: .regularExpression) != nil {
+            return "命中禁止列表：'rm -rf / 或 ~'"
+        }
+        for p in denyList where p != "sudo " {
             if p == "rm -rf /" {
                 // Block the root itself, not every absolute path.
                 if let r = c.range(of: "rm -rf /") {
@@ -81,8 +96,9 @@ struct PermissionPolicy {
     }
 
     static func isDestructive(_ command: String) -> Bool {
-        let pattern = #"(?i)(?:^|[;&|()\n])\s*(?:rm|del|rmdir|mv)(?=\s|$|[;&|()])"#
-        if command.range(of: pattern, options: .regularExpression) != nil { return true }
+        for pat in destructivePatterns where command.range(of: pat, options: .regularExpression) != nil {
+            return true
+        }
         return destructiveFragments.contains { command.contains($0) }
     }
 

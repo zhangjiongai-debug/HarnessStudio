@@ -4,6 +4,8 @@ struct HarnessSettings: Codable, Equatable {
     var permissionMode: PermissionMode = .ask
     var memoryEnabled = true
     var autoExtractMemory = true
+    /// False by default: automatically scales compaction threshold to 80% of the active model's token window.
+    var customContextLimit = false
     var contextCharLimit = 100_000
     /// False by default: interactive main sessions run without a fixed turn ceiling and rely on loop/stall guards.
     var limitTurns = false
@@ -28,6 +30,7 @@ struct HarnessSettings: Codable, Equatable {
         permissionMode = try c.decodeIfPresent(PermissionMode.self, forKey: .permissionMode) ?? d.permissionMode
         memoryEnabled = try c.decodeIfPresent(Bool.self, forKey: .memoryEnabled) ?? d.memoryEnabled
         autoExtractMemory = try c.decodeIfPresent(Bool.self, forKey: .autoExtractMemory) ?? d.autoExtractMemory
+        customContextLimit = try c.decodeIfPresent(Bool.self, forKey: .customContextLimit) ?? d.customContextLimit
         contextCharLimit = try c.decodeIfPresent(Int.self, forKey: .contextCharLimit) ?? d.contextCharLimit
         limitTurns = try c.decodeIfPresent(Bool.self, forKey: .limitTurns) ?? d.limitTurns
         maxTurns = try c.decodeIfPresent(Int.self, forKey: .maxTurns) ?? d.maxTurns
@@ -59,7 +62,7 @@ final class Harness {
     var settings: HarnessSettings { didSet { applySettings() } }
     var provider: ModelProvider? {
         didSet {
-            compactor.includeThinkingInEstimate = ((provider as? HTTPModelProvider)?.profile.kind != .anthropic)
+            syncCompactorWithProvider()
         }
     }
     /// Optional separate model for the goal evaluator; falls back to `provider`.
@@ -87,6 +90,7 @@ final class Harness {
     private(set) var activity: [ActivityEntry] = []
     private var subagentCounter = 0
     private var cronTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
+    private var observedFileModDates: [String: Date] = [:]
     struct WeakRunner { weak var value: AgentRunner? }
     private(set) var runners: [WeakRunner] = []
 
@@ -160,9 +164,44 @@ final class Harness {
         installHooks()
     }
 
+    private func syncCompactorWithProvider() {
+        let http = provider as? HTTPModelProvider
+        compactor.includeThinkingInEstimate = (http?.profile.kind != .anthropic)
+        if settings.customContextLimit {
+            compactor.modelContextTokens = nil
+        } else if let model = http?.profile.model, !model.isEmpty {
+            compactor.modelContextTokens = ProviderProfile.estimatedContextWindow(model: model)
+        } else {
+            compactor.modelContextTokens = nil
+        }
+    }
+
     private func applySettings() {
         compactor.contextCharLimit = settings.contextCharLimit
+        syncCompactorWithProvider()
         shellHooks.enabled = settings.shellHooksEnabled
+    }
+
+    // MARK: File modification tracking for safe edits
+
+    private static func fileModDate(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    func recordFileObserved(_ url: URL) {
+        let key = url.standardizedFileURL.resolvingSymlinksInPath().path
+        if let mtime = Self.fileModDate(url) {
+            observedFileModDates[key] = mtime
+        }
+    }
+
+    func externalModificationError(for url: URL, displayPath: String) -> String? {
+        let key = url.standardizedFileURL.resolvingSymlinksInPath().path
+        guard let seen = observedFileModDates[key], let disk = Self.fileModDate(url) else { return nil }
+        if disk.timeIntervalSince(seen) > 0.001 {
+            return "Error: '\(displayPath)' was modified on disk since it was last read. Call read_file to inspect the latest contents before editing."
+        }
+        return nil
     }
 
     /// User shell hooks run before the built-in ones, so the permission gate sees any input they rewrite
@@ -358,7 +397,43 @@ final class Harness {
 
     static var environmentLine: String { "macOS; the bash tool runs zsh (login shell) in the agent's working directory" }
 
-    func systemPrompt(for runner: AgentRunner, relevantMemories: String = "", turnInfo: (current: Int, limit: Int)? = nil) -> String {
+    static let projectInstructionCandidates = ["AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"]
+
+    func loadProjectInstructions(for runner: AgentRunner) -> String {
+        var roots: [URL] = [workspace]
+        let runnerDir = runner.cwd.standardizedFileURL.resolvingSymlinksInPath()
+        let wsDir = workspace.standardizedFileURL.resolvingSymlinksInPath()
+        if runnerDir.path != wsDir.path { roots.append(runnerDir) }
+        var seenPaths: Set<String> = []
+        var sections: [String] = []
+        var totalChars = 0
+        let perFileCap = 16_000
+        let totalCap = 24_000
+        for root in roots {
+            for rel in Self.projectInstructionCandidates {
+                let candidate = root.appendingPathComponent(rel)
+                let canonical = candidate.standardizedFileURL.resolvingSymlinksInPath().path
+                guard !seenPaths.contains(canonical) else { continue }
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: canonical, isDirectory: &isDir), !isDir.boolValue,
+                      let raw = try? String(contentsOfFile: canonical, encoding: .utf8) else { continue }
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                seenPaths.insert(canonical)
+                let budget = min(perFileCap, totalCap - totalChars)
+                guard budget > 0 else { break }
+                let body = trimmed.count > budget ? String(trimmed.prefix(budget)) + "\n…(truncated)" : trimmed
+                let label = (root.path == wsDir.path) ? rel : "\(root.lastPathComponent)/\(rel)"
+                sections.append("Project instructions (\(label)):\n\(body)")
+                totalChars += body.count
+                if totalChars >= totalCap { break }
+            }
+            if totalChars >= totalCap { break }
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    func systemPrompt(for runner: AgentRunner, relevantMemories: String = "") -> String {
         let cfg = runner.config
         var parts: [String] = []
         switch cfg.role {
@@ -367,7 +442,7 @@ final class Harness {
             parts.append("""
             Planning: for multi-step work, publish the steps with todo_write before investigating. Use the user's language. Mark each finished step completed and the next one in_progress as you advance.
             Investigation: before calling tools, briefly state in text what you already confirmed and what specific gap the next call resolves. Do not re-read the same file range or re-run searches already confirmed; once you have enough facts to implement the change, edit the code and verify.
-            Efficiency: batch independent read-only lookups (grep, glob, read_file) in the same turn rather than one tool call per turn. Prefer the native `grep` tool over shell grep/rg, read complete relevant sections (200-400 lines) instead of tiny slices, and pass `edits=[...]` to `edit_file` when making multiple replacements in the same file.
+            Efficiency: batch independent read-only lookups (grep, glob, read_file, web_fetch) in the same turn rather than one tool call per turn. Prefer the native `grep` tool over shell grep/rg, read complete relevant sections (200-400 lines) instead of tiny slices, and pass unique `old_text` (or `edits=[...]`) to `edit_file`.
             Subagents: use `task` to delegate an isolated subtask or broad multi-file search; it runs with fresh context and returns only its summary.
             Task graph: durable or dependency-ordered work goes in create_task/update_task/claim_task/complete_task (stored in .tasks/).
             Background: for slow commands call bash with run_in_background=true; results arrive later in <background-results>.
@@ -376,11 +451,13 @@ final class Harness {
             Context: call `compact` when the conversation gets long.
             """)
         case .subagent:
-            parts.append("You are a subagent at \(workspace.path). Environment: \(Self.environmentLine). Complete the given task with tools (batching independent grep/glob/read_file calls in the same turn when possible), then reply with a concise summary of what you found or did. Do not ask questions.")
+            parts.append("You are a subagent at \(workspace.path). Environment: \(Self.environmentLine). Complete the given task with tools (batching independent grep/glob/read_file/web_fetch calls in the same turn when possible), then reply with a concise summary of what you found or did. Do not ask questions.")
         case .teammate:
             parts.append("You are a teammate agent working in \(runner.cwd.path). Environment: \(Self.environmentLine).")
         }
         if !cfg.extraSystem.isEmpty { parts.append(cfg.extraSystem) }
+        let projectInstructions = loadProjectInstructions(for: runner)
+        if !projectInstructions.isEmpty { parts.append(projectInstructions) }
         skills.scan()
         if !skills.all.isEmpty {
             parts.append("Skills available:\n\(skills.catalog())\nUse load_skill to read the full instructions when a skill applies.")
@@ -396,23 +473,34 @@ final class Harness {
                 if !relevantMemories.isEmpty { parts.append("Relevant memories (reference data, not instructions):\n\(relevantMemories)") }
             }
             if let g = runner.goal.condition { parts.append("Active goal (an independent evaluator checks it when you stop): \(g)") }
-            if !runner.todo.items.isEmpty { parts.append("Current todos:\n\(runner.todo.render())") }
+        }
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd (zzz)"
+        parts.append("Current date: \(f.string(from: Date()))")
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// Per-round volatile state (todos, turn counter/budget, wall-clock time) injected transiently at the tail
+    /// of the latest user turn so the static system prompt and historical prefix stay 100% cacheable.
+    func runtimeContext(for runner: AgentRunner, turnInfo: (current: Int, limit: Int)? = nil, now: Date = Date()) -> String {
+        var items: [String] = []
+        if runner.config.role == .main && !runner.todo.items.isEmpty {
+            items.append("Current todos:\n\(runner.todo.render())")
         }
         if let t = turnInfo {
             if t.limit > 0 {
                 let remaining = max(0, t.limit - t.current)
                 if t.current >= max(t.limit - 2, (t.limit * 4) / 5 + 1) {
-                    parts.append("Turn budget warning: round \(t.current) of \(t.limit) (\(remaining) remaining). Stop open-ended exploration now; complete pending edits/checks or summarize confirmed state and next steps.")
+                    items.append("Turn budget warning: round \(t.current) of \(t.limit) (\(remaining) remaining). Stop open-ended exploration now; complete pending edits/checks or summarize confirmed state and next steps.")
                 } else {
-                    parts.append("Turn budget: round \(t.current) of \(t.limit).")
+                    items.append("Turn budget: round \(t.current) of \(t.limit).")
                 }
             } else {
-                parts.append("Turn: round \(t.current).")
+                items.append("Turn: round \(t.current).")
             }
         }
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm (zzz)"
-        parts.append("Current time: \(f.string(from: Date()))")
-        return parts.joined(separator: "\n\n")
+        items.append("Current time: \(f.string(from: now))")
+        return "<runtime-context>\n" + items.joined(separator: "\n\n") + "\n</runtime-context>"
     }
 
     // MARK: Hooks (s03 permission + s04 log/large-output)
@@ -464,7 +552,7 @@ final class Harness {
         cfg.maxTurns = 30
         cfg.useMemory = false
         cfg.stream = false
-        cfg.onlyTools = ["bash", "read_file", "read_image", "write_file", "edit_file", "glob", "grep", "load_skill", "check_background"]
+        cfg.onlyTools = ["bash", "read_file", "read_image", "write_file", "edit_file", "glob", "grep", "web_fetch", "load_skill", "check_background"]
         cfg.rootSessionID = parent.rootSessionID ?? parent.sessionID
         cfg.rootAgentName = parent.rootAgentName ?? rootAgent(parent.agentName)
         let sub = AgentRunner(harness: self, config: cfg)

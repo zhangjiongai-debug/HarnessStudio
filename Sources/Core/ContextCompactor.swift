@@ -3,7 +3,16 @@ import Foundation
 /// s08: tool-result budget → snip → micro-compact → fit → full summary. Reactive compact on prompt_too_long.
 @MainActor
 final class ContextCompactor {
+    struct UsageSnapshot: Equatable, Sendable {
+        var inputTokens: Int
+        var messageChars: Int
+    }
+
     var contextCharLimit = 100_000
+    /// When set (auto-derived from the active model unless overridden), compaction triggers at `contextUsageRatio`
+    /// of this token window using real API `usage.input` tokens when available.
+    var modelContextTokens: Int? = nil
+    var contextUsageRatio: Double = 0.80
     var toolResultBatchCharLimit = 200_000
     var largeResultCharLimit = 30_000
     var summaryInputCharLimit = 80_000
@@ -12,6 +21,38 @@ final class ContextCompactor {
     var snipTarget = 36
     /// False for providers (like Anthropic wire format) that strip raw `thinking` blocks on replay.
     var includeThinkingInEstimate = true
+
+    var effectiveTokenLimit: Int? {
+        guard let window = modelContextTokens, window > 0 else { return nil }
+        return max(4_096, Int(Double(window) * contextUsageRatio))
+    }
+
+    var effectiveCharLimit: Int {
+        if let tokenLimit = effectiveTokenLimit {
+            return max(20_000, tokenLimit * 3)
+        }
+        return contextCharLimit
+    }
+
+    func targetCharBudget(usageSnapshot: UsageSnapshot?) -> Int {
+        guard let tokenLimit = effectiveTokenLimit,
+              let snap = usageSnapshot, snap.inputTokens > 0 else {
+            return effectiveCharLimit
+        }
+        let headroomTokens = tokenLimit - snap.inputTokens
+        return max(20_000, snap.messageChars + headroomTokens * 3)
+    }
+
+    func exceedsBudget(_ messages: [ChatMessage], usageSnapshot: UsageSnapshot?) -> Bool {
+        let chars = estimate(messages)
+        if let tokenLimit = effectiveTokenLimit,
+           let snap = usageSnapshot, snap.inputTokens > 0 {
+            let deltaChars = chars - snap.messageChars
+            let estimatedTokens = max(1, snap.inputTokens + deltaChars / 3)
+            return estimatedTokens > tokenLimit
+        }
+        return chars > effectiveCharLimit
+    }
 
     let transcriptDir: URL
     let toolResultsDir: URL
@@ -161,6 +202,8 @@ final class ContextCompactor {
             return "grep(\(details.joined(separator: ", ")))"
         case "bash":
             return "bash(\(clip(input["command"]?.stringValue ?? "?", 90)))"
+        case "web_fetch":
+            return "web_fetch(\(clip(input["url"]?.stringValue ?? "?", 90)))"
         case "load_skill":
             return "load_skill(\(clip(input["name"]?.stringValue ?? "?")))"
         case "todo_write":
@@ -258,6 +301,10 @@ final class ContextCompactor {
                         if let cmd = input["command"]?.stringValue {
                             let one = cmd.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
                             ArchiveDigest.appendUnique(one.count > 80 ? String(one.prefix(80)) + "…" : one, to: &d.commands, cap: 20)
+                        }
+                    case "web_fetch":
+                        if let u = input["url"]?.stringValue {
+                            ArchiveDigest.appendUnique("web_fetch(\(u.count > 80 ? String(u.prefix(80)) + "…" : u))", to: &d.commands, cap: 20)
                         }
                     case "todo_write":
                         if let list = input["todos"]?.arrayValue, !list.isEmpty {
@@ -481,15 +528,16 @@ final class ContextCompactor {
     }
 
     /// Runs before every model call.
-    func prepare(_ messages: [ChatMessage], activeRequest: String) async -> [ChatMessage] {
+    func prepare(_ messages: [ChatMessage], activeRequest: String, usageSnapshot: UsageSnapshot? = nil) async -> [ChatMessage] {
         var m = toolResultBudget(messages)
         m = snipCompact(m)
-        if estimate(m) <= contextCharLimit { return m }
+        if !exceedsBudget(m, usageSnapshot: usageSnapshot) { return m }
         m = dropOldImages(m)
-        if estimate(m) <= contextCharLimit { return m }
-        m = microCompact(m, targetChars: contextCharLimit)
-        m = fitToolResults(m, targetChars: contextCharLimit)
-        if estimate(m) <= contextCharLimit { return m }
+        if !exceedsBudget(m, usageSnapshot: usageSnapshot) { return m }
+        let targetChars = targetCharBudget(usageSnapshot: usageSnapshot)
+        m = microCompact(m, targetChars: targetChars)
+        m = fitToolResults(m, targetChars: targetChars)
+        if !exceedsBudget(m, usageSnapshot: usageSnapshot) { return m }
         return await compactHistory(m, activeRequest: activeRequest)
     }
 }

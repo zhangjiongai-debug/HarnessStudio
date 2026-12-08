@@ -250,6 +250,14 @@ final class AppModel: ObservableObject {
         applyProvider()
     }
 
+    /// Persists the thinking depth for a Responses profile and re-applies providers immediately.
+    func setReasoningEffort(_ effort: ReasoningEffort?, for id: UUID) {
+        guard let idx = config.profiles.firstIndex(where: { $0.id == id }) else { return }
+        config.profiles[idx].reasoningEffort = effort
+        saveConfig()
+        applyProvider()
+    }
+
     func updateSettings(_ s: HarnessSettings) {
         config.settings = s
         for h in harnesses.values { h.settings = s }

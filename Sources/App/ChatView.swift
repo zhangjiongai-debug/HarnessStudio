@@ -841,6 +841,8 @@ struct ComposerModelPopover: View {
     @EnvironmentObject var model: AppModel
     var onClose: () -> Void
     var onOpenSettings: () -> Void
+    /// Responses profile whose second-level thinking-effort menu is expanded.
+    @State private var expandedReasoningID: UUID?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -884,47 +886,117 @@ struct ComposerModelPopover: View {
                 let detail = profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? profile.kind.displayName
                     : "\(profile.name) · \(profile.kind.displayName)"
-                Button {
-                    model.selectProfile(profile.id)
-                    onClose()
-                } label: {
-                    HStack(alignment: .center, spacing: 8) {
-                        // Title column is exactly the longest model name. The
-                        // profile detail sits underneath and truncates instead
-                        // of stretching the menu.
-                        ZStack(alignment: .leading) {
-                            ForEach(modelMenuTitles, id: \.self) { name in
-                                Text(name)
+                VStack(alignment: .leading, spacing: 0) {
+                    Button {
+                        model.selectProfile(profile.id)
+                        if profile.kind == .openAIResponses {
+                            withAnimation(.easeOut(duration: 0.12)) {
+                                expandedReasoningID = expandedReasoningID == profile.id ? nil : profile.id
+                            }
+                        } else {
+                            onClose()
+                        }
+                    } label: {
+                        HStack(alignment: .center, spacing: 8) {
+                            // Title column is exactly the longest model name. The
+                            // profile detail sits underneath and truncates instead
+                            // of stretching the menu.
+                            ZStack(alignment: .leading) {
+                                ForEach(modelMenuTitles, id: \.self) { name in
+                                    Text(name)
+                                        .font(.body.weight(.medium))
+                                        .lineLimit(1)
+                                        .hidden()
+                                }
+                                Text(title)
                                     .font(.body.weight(.medium))
                                     .lineLimit(1)
-                                    .hidden()
                             }
-                            Text(title)
-                                .font(.body.weight(.medium))
-                                .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.bottom, 15)
+                            .overlay(alignment: .bottomLeading) {
+                                Text(detail)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            if profile.kind == .openAIResponses {
+                                Text("思考·\(profile.reasoningEffort?.displayName ?? "默认")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: expandedReasoningID == profile.id ? "chevron.up" : "chevron.down")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Image(systemName: "checkmark")
+                                .font(.body.weight(.semibold))
+                                .opacity(selected ? 1 : 0)
                         }
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.bottom, 15)
-                        .overlay(alignment: .bottomLeading) {
-                            Text(detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        Image(systemName: "checkmark")
-                            .font(.body.weight(.semibold))
-                            .opacity(selected ? 1 : 0)
+                        .padding(.vertical, 7)
+                        .padding(.horizontal, 4)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.vertical, 7)
-                    .padding(.horizontal, 4)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .help(detail)
+                    if profile.kind == .openAIResponses && expandedReasoningID == profile.id {
+                        reasoningEffortMenu(for: profile)
+                    }
                 }
-                .buttonStyle(.plain)
-                .help(detail)
             }
         }
         .fixedSize(horizontal: true, vertical: false)
+        .onAppear {
+            if let p = model.selectedProfile, p.kind == .openAIResponses {
+                expandedReasoningID = p.id
+            }
+        }
+    }
+
+    /// Second-level menu: thinking depth (`reasoning.effort`) for a Responses profile.
+    private func reasoningEffortMenu(for profile: ProviderProfile) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("思考级别")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.leading, 4)
+                .padding(.bottom, 2)
+            reasoningEffortRow(profile: profile, effort: nil, title: "默认", detail: "跟随模型自身默认级别（不发送参数）")
+            ForEach(ReasoningEffort.allCases) { effort in
+                reasoningEffortRow(profile: profile, effort: effort, title: effort.displayName, detail: effort.menuDetail)
+            }
+        }
+        .padding(.leading, 22)
+        .padding(.bottom, 6)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func reasoningEffortRow(profile: ProviderProfile, effort: ReasoningEffort?, title: String, detail: String) -> some View {
+        let selected = profile.reasoningEffort == effort
+        return Button {
+            model.setReasoningEffort(effort, for: profile.id)
+            model.selectProfile(profile.id)
+            onClose()
+        } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.callout.weight(.medium))
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 12)
+                Image(systemName: "checkmark")
+                    .font(.callout.weight(.semibold))
+                    .opacity(selected ? 1 : 0)
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(detail)
     }
 }
 

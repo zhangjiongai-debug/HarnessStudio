@@ -177,6 +177,15 @@ struct ProfileEditor: View {
             if profile.kind == .openAICompatible {
                 Toggle("使用 max_completion_tokens（新版 OpenAI 模型）", isOn: $profile.useMaxCompletionTokens)
             }
+            if profile.kind == .openAIResponses {
+                Picker("思考级别", selection: $profile.reasoningEffort) {
+                    Text("默认（不发送）").tag(ReasoningEffort?.none)
+                    ForEach(ReasoningEffort.allCases) { effort in
+                        Text("\(effort.displayName)（\(effort.rawValue)）").tag(ReasoningEffort?.some(effort))
+                    }
+                }
+                .help("随请求发送 reasoning.effort。仅推理模型（如 gpt-5 / o 系列）支持；不支持的模型请保持「默认」。")
+            }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Toggle("指定单次输出上限", isOn: $useMaxTokens)

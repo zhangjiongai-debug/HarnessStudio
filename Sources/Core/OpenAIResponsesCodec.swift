@@ -17,6 +17,9 @@ enum OpenAIResponsesCodec {
         if let t = r.temperature ?? profile.temperature {
             body["temperature"] = .number(t)
         }
+        if let effort = profile.reasoningEffort {
+            body["reasoning"] = .object(["effort": .string(effort.rawValue)])
+        }
         if !r.tools.isEmpty {
             body["tools"] = .array(r.tools.map { tool in
                 .object([

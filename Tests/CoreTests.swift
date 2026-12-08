@@ -328,6 +328,14 @@ struct CoreTests {
               "OpenAI Responses: omits optional max_output_tokens / instructions / stream when unset")
         check(autoBody["input"]?.arrayValue?.count == 1 && autoBody["input"]?[0]?["content"]?.arrayValue?.count == 2,
               "OpenAI Responses: runtimeContext merges into trailing user message")
+        check(autoBody["reasoning"] == nil, "OpenAI Responses: reasoning omitted when effort unset")
+        for effort in ReasoningEffort.allCases {
+            var p = profile
+            p.reasoningEffort = effort
+            let effortBody = OpenAIResponsesCodec.encodeRequest(ModelRequest(system: "", messages: [.user("hi")], tools: []), profile: p, stream: false)
+            check(effortBody["reasoning"]?["effort"]?.stringValue == effort.rawValue,
+                  "OpenAI Responses: reasoning.effort=\(effort.rawValue) encoded")
+        }
 
         let respJSON = #"""
         {

@@ -22,6 +22,29 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Thinking depth for reasoning-capable models on the OpenAI Responses API
+/// (`reasoning.effort`). `nil` on the profile means "model default" (field omitted).
+enum ReasoningEffort: String, Codable, CaseIterable, Identifiable, Sendable {
+    case minimal, low, medium, high
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .minimal: return "最低"
+        case .low: return "低"
+        case .medium: return "中"
+        case .high: return "高"
+        }
+    }
+    var menuDetail: String {
+        switch self {
+        case .minimal: return "几乎不思考，响应最快"
+        case .low: return "少量思考，速度与质量兼顾"
+        case .medium: return "适中思考，日常推荐"
+        case .high: return "深入思考，慢但适合复杂任务"
+        }
+    }
+}
+
 struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     var id: UUID = UUID()
     var name: String
@@ -38,6 +61,8 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     var extraHeaders: [String: String] = [:]
     /// Whether the model takes image input. nil = guess from the model name (see `acceptsImages`).
     var supportsVision: Bool? = nil
+    /// Thinking depth sent as `reasoning.effort` (Responses API only). nil = model default.
+    var reasoningEffort: ReasoningEffort? = nil
     /// Last successfully fetched model list for this profile (nil = never fetched).
     var cachedModels: [CatalogModel]? = nil
     var cachedModelsAt: Date? = nil
@@ -47,7 +72,7 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, name, kind, baseURL, model
         case maxTokens = "maxOutputTokens"
-        case temperature, stream, useMaxCompletionTokens, extraHeaders, supportsVision, cachedModels, cachedModelsAt
+        case temperature, stream, useMaxCompletionTokens, extraHeaders, supportsVision, reasoningEffort, cachedModels, cachedModelsAt
     }
 
     /// Trims the model id (and base URL) so typoed spaces don't get sent to the API.

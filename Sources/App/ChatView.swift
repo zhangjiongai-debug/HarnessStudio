@@ -249,7 +249,7 @@ struct ChatView: View {
             Divider()
             composer
         }
-        .overlay { modelPickerLayer }
+        .overlay(alignment: .bottomTrailing) { modelPickerLayer }
         .animation(.easeOut(duration: 0.12), value: showModelPicker)
         .navigationTitle(session.record.title)
         .navigationSubtitle(showDetails ? subtitle : "")
@@ -265,6 +265,8 @@ struct ChatView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture { showModelPicker = false }
+                // The card's bottom edge sits right above the composer instead of a card-height
+                // above the button that opened it.
                 ComposerModelPopover(
                     onClose: { showModelPicker = false },
                     onOpenSettings: {
@@ -277,7 +279,7 @@ struct ChatView: View {
                 .environmentObject(model)
                 .fixedSize()
                 .padding(.trailing, 20)
-                .padding(.bottom, composerHeight)
+                .padding(.bottom, composerHeight + 8)
                 .transition(.opacity)
             }
         }

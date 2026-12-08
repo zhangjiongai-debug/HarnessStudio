@@ -27,7 +27,7 @@ struct ModelSettingsView: View {
                         HStack {
                             VStack(alignment: .leading) {
                                 Text(p.name)
-                                Text(p.kind == .anthropic ? "Anthropic" : "OpenAI 兼容").font(.caption2).foregroundStyle(.secondary)
+                                Text(p.kind.shortDisplayName).font(.caption2).foregroundStyle(.secondary)
                             }
                             Spacer()
                             if p.id == model.config.selectedProfileID { Image(systemName: "checkmark").foregroundStyle(.tint) }
@@ -41,6 +41,7 @@ struct ModelSettingsView: View {
                         }
                         Divider()
                         Button("自定义 OpenAI 兼容") { add(ProviderProfile(name: "自定义", kind: .openAICompatible, baseURL: "https://", model: "")) }
+                        Button("自定义 OpenAI Responses") { add(ProviderProfile(name: "自定义 Responses", kind: .openAIResponses, baseURL: "https://api.openai.com/v1", model: "")) }
                         Button("自定义 Anthropic") { add(ProviderProfile(name: "自定义 Claude", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "")) }
                     } label: { Image(systemName: "plus") }
                     .menuStyle(.borderlessButton).frame(width: 30)
@@ -100,6 +101,17 @@ struct ProfileEditor: View {
     @State private var modelListMessage = ""
 
     private var modelOptions: [CatalogModel] { ModelCatalog.displayedModels(for: profile) }
+
+    private var maxTokensHint: String {
+        switch profile.kind {
+        case .openAICompatible:
+            return "关闭时不发送 max_tokens / max_completion_tokens，交由服务端使用该模型的原生默认上限。"
+        case .openAIResponses:
+            return "关闭时不发送 max_output_tokens，交由服务端使用该模型的原生默认上限。"
+        case .anthropic:
+            return "Anthropic Messages 协议要求必传 max_tokens；关闭时按模型自动选择默认上限。"
+        }
+    }
 
     private var modelListHint: String {
         let n = modelOptions.count
@@ -187,16 +199,14 @@ struct ProfileEditor: View {
                         .fixedSize()
                         .help("常用输出上限预设")
                     } else {
-                        Text(profile.kind == .openAICompatible
-                             ? "自动（不传）"
-                             : "自动（\(ProviderProfile.defaultAnthropicMaxTokens(model: profile.model))）")
+                        Text(profile.kind == .anthropic
+                             ? "自动（\(ProviderProfile.defaultAnthropicMaxTokens(model: profile.model))）"
+                             : "自动（不传）")
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
                 }
-                Text(profile.kind == .openAICompatible
-                     ? "关闭时不发送 max_tokens / max_completion_tokens，交由服务端使用该模型的原生默认上限。"
-                     : "Anthropic Messages 协议要求必传 max_tokens；关闭时按模型自动选择默认上限。")
+                Text(maxTokensHint)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -32,6 +32,18 @@ enum ModelCatalog {
                 while base.hasSuffix("/") { base.removeLast() }
             }
             path = base.hasSuffix("/models") ? base : base + "/models"
+        case .openAIResponses:
+            for suffix in ["/responses", "/chat/completions"] where base.hasSuffix(suffix) {
+                base.removeLast(suffix.count)
+                while base.hasSuffix("/") { base.removeLast() }
+            }
+            if base.hasSuffix("/models") {
+                path = base
+            } else if let u = URL(string: base), u.host?.lowercased() == "api.openai.com", u.path.isEmpty {
+                path = base + "/v1/models"
+            } else {
+                path = base + "/models"
+            }
         case .anthropic:
             if base.hasSuffix("/messages") {
                 base.removeLast("/messages".count)
@@ -59,7 +71,7 @@ enum ModelCatalog {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         switch profile.kind {
-        case .openAICompatible:
+        case .openAICompatible, .openAIResponses:
             if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         case .anthropic:
             if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "x-api-key") }
@@ -87,6 +99,14 @@ enum ModelCatalog {
                 ids = ["qwen2.5-coder:7b", "qwen2.5:7b", "llama3.2", "deepseek-r1", "mistral", "codellama"]
             } else if host.contains("openai.com") {
                 ids = ["gpt-4o-mini", "gpt-4o", "gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano", "o3", "o3-mini", "o4-mini"]
+            } else {
+                ids = []
+            }
+        case .openAIResponses:
+            if host.contains("openai.com") {
+                ids = ["gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano", "gpt-5", "gpt-5-mini", "gpt-5-nano", "gpt-5-codex", "o3", "o4-mini", "gpt-4o", "gpt-4o-mini"]
+            } else if host.contains("localhost") || host.contains("127.0.0.1") {
+                ids = ["qwen2.5-coder:7b", "qwen2.5:7b", "llama3.2", "deepseek-r1", "mistral"]
             } else {
                 ids = []
             }

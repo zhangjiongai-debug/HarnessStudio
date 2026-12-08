@@ -39,7 +39,7 @@ enum ProviderError: Error, LocalizedError, Equatable {
         default: return false
         }
         let t = text.lowercased()
-        return t.contains("max_tokens") || t.contains("max_completion_tokens")
+        return t.contains("max_tokens") || t.contains("max_completion_tokens") || t.contains("max_output_tokens")
     }
 
     /// True when a third-party Anthropic-compatible proxy rejects `cache_control` blocks.
@@ -106,6 +106,9 @@ final class HTTPModelProvider: ModelProvider {
         case .openAICompatible:
             if !apiKey.isEmpty { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
             body = OpenAICodec.encodeRequest(request, profile: profile, stream: stream)
+        case .openAIResponses:
+            if !apiKey.isEmpty { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
+            body = OpenAIResponsesCodec.encodeRequest(request, profile: profile, stream: stream)
         case .anthropic:
             if !apiKey.isEmpty { req.setValue(apiKey, forHTTPHeaderField: "x-api-key") }
             req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
@@ -254,17 +257,26 @@ final class HTTPModelProvider: ModelProvider {
         }
         var parser = SSELineParser()
         let openAI = OpenAICodec.StreamAccumulator()
+        let openAIResponses = OpenAIResponsesCodec.StreamAccumulator()
         let anthropic = AnthropicCodec.StreamAccumulator()
         for try await line in bytes.lines {
             try Task.checkCancellation()
             guard let ev = parser.feed(line: line) else { continue }
             let deltas: [StreamDelta]
+            let streamDone: Bool
             switch profile.kind {
-            case .openAICompatible: deltas = try openAI.consume(ev.data)
-            case .anthropic: deltas = try anthropic.consume(event: ev.event, data: ev.data)
+            case .openAICompatible:
+                deltas = try openAI.consume(ev.data)
+                streamDone = openAI.done
+            case .openAIResponses:
+                deltas = try openAIResponses.consume(event: ev.event, data: ev.data)
+                streamDone = openAIResponses.done
+            case .anthropic:
+                deltas = try anthropic.consume(event: ev.event, data: ev.data)
+                streamDone = anthropic.done
             }
             if let onDelta { for d in deltas { onDelta(d) } }
-            if (profile.kind == .openAICompatible && openAI.done) || (profile.kind == .anthropic && anthropic.done) { break }
+            if streamDone { break }
         }
         if !parser.sawSSE, !parser.nonSSELines.isEmpty {
             // Server ignored "stream": decode the plain JSON body instead.
@@ -272,6 +284,7 @@ final class HTTPModelProvider: ModelProvider {
         }
         switch profile.kind {
         case .openAICompatible: return openAI.finishResponse()
+        case .openAIResponses: return openAIResponses.finishResponse()
         case .anthropic: return anthropic.finishResponse()
         }
     }
@@ -279,6 +292,7 @@ final class HTTPModelProvider: ModelProvider {
     private func decodeWhole(_ data: Data) throws -> ModelResponse {
         switch profile.kind {
         case .openAICompatible: return try OpenAICodec.decodeResponse(data)
+        case .openAIResponses: return try OpenAIResponsesCodec.decodeResponse(data)
         case .anthropic: return try AnthropicCodec.decodeResponse(data)
         }
     }

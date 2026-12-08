@@ -84,6 +84,8 @@ struct CoreTests {
         testSSE()
         testOpenAICodec()
         testOpenAIStream()
+        testOpenAIResponsesCodec()
+        testOpenAIResponsesStream()
         testAnthropicCodec()
         testAnthropicStream()
         testImages()
@@ -235,6 +237,9 @@ struct CoreTests {
         let o = OpenAICodec.encodeMessages(system: "", messages: [msg])
         check(o[0]["content"]?[0]?["text"]?.stringValue == "what is this", "OpenAI: text part")
         check(o[0]["content"]?[1]?["image_url"]?["url"]?.stringValue == "data:image/png;base64,\(b64)", "OpenAI: image_url data URL")
+        let or = OpenAIResponsesCodec.encodeInput(messages: [msg])
+        check(or[0]["content"]?[0]?["type"]?.stringValue == "input_text" && or[0]["content"]?[0]?["text"]?.stringValue == "what is this", "OpenAI Responses: input_text part")
+        check(or[0]["content"]?[1]?["type"]?.stringValue == "input_image" && or[0]["content"]?[1]?["image_url"]?.stringValue == "data:image/png;base64,\(b64)", "OpenAI Responses: input_image string data URL")
         check(OpenAICodec.encodeMessages(system: "", messages: [.user("hi")])[0]["content"]?.stringValue == "hi", "OpenAI: text-only content stays a string")
         let gone = ImageRef(path: dir.appendingPathComponent("missing.png").path, mediaType: "image/png", width: 1, height: 1)
         check(OpenAICodec.encodeMessages(system: "", messages: [ChatMessage(role: .user, blocks: [.image(gone)])])[0]["content"]?.stringValue == gone.placeholder, "OpenAI: missing file becomes a placeholder")
@@ -284,6 +289,141 @@ struct CoreTests {
         check(starts == 2, "OpenAI stream: two tool starts")
         check(r.toolUseCount == 2 && r.blocks.contains(.toolUse(id: "call_a", name: "bash", input: ["command": "pwd"])), "OpenAI stream: split arguments reassembled")
         check(r.stopReason == .toolUse && r.usage.output == 9, "OpenAI stream: finish + usage")
+    }
+
+    static func testOpenAIResponsesCodec() {
+        let profile = ProviderProfile(name: "OpenAI Responses", kind: .openAIResponses, baseURL: "https://api.openai.com/v1", model: "gpt-4.1")
+        let tools = [ToolSpec(name: "bash", description: "Run", inputSchema: Schema.object(["command": Schema.string()], required: ["command"]))]
+        let req = ModelRequest(system: "SYS_INSTR", messages: sampleConversation(), tools: tools, maxTokens: 256, temperature: 0.3, runtimeContext: "<ctx>now</ctx>")
+        let body = OpenAIResponsesCodec.encodeRequest(req, profile: profile, stream: true)
+        check(body["model"]?.stringValue == "gpt-4.1" && body["instructions"]?.stringValue == "SYS_INSTR" && body["store"]?.boolValue == false,
+              "OpenAI Responses: model + instructions + store=false")
+        check(body["max_output_tokens"]?.intValue == 256 && body["temperature"]?.doubleValue == 0.3 && body["stream"]?.boolValue == true,
+              "OpenAI Responses: max_output_tokens + temperature + stream")
+        check(body["tools"]?[0]?["type"]?.stringValue == "function"
+              && body["tools"]?[0]?["name"]?.stringValue == "bash"
+              && body["tools"]?[0]?["function"] == nil
+              && body["tools"]?[0]?["parameters"]?["type"]?.stringValue == "object",
+              "OpenAI Responses: flat function tool schema")
+        let items = body["input"]?.arrayValue ?? []
+        // sampleConversation: user("List files") -> assistant("Checking." + toolUse(call_1, bash)) -> user(toolResult(call_1) + text("<reminder>x</reminder>")) -> assistant("Two files.") -> + runtimeContext user message
+        check(items.count == 7, "OpenAI Responses: user + assistant(msg) + function_call + function_call_output + user(reminder) + assistant(msg) + user(runtimeContext) = 7 (got \(items.count))")
+        check(items[0]["type"]?.stringValue == "message" && items[0]["role"]?.stringValue == "user" && items[0]["content"]?[0]?["type"]?.stringValue == "input_text",
+              "OpenAI Responses: user message uses input_text")
+        check(items[1]["type"]?.stringValue == "message" && items[1]["role"]?.stringValue == "assistant" && items[1]["content"]?[0]?["type"]?.stringValue == "output_text",
+              "OpenAI Responses: assistant message replay uses output_text")
+        check(items[2]["type"]?.stringValue == "function_call" && items[2]["call_id"]?.stringValue == "call_1" && items[2]["name"]?.stringValue == "bash",
+              "OpenAI Responses: assistant toolUse encoded as top-level function_call")
+        check(JSONValue.parse(items[2]["arguments"]?.stringValue ?? "")?["command"]?.stringValue == "ls",
+              "OpenAI Responses: function_call arguments JSON string")
+        check(items[3]["type"]?.stringValue == "function_call_output" && items[3]["call_id"]?.stringValue == "call_1" && items[3]["output"]?.stringValue == "a.txt\nb.txt",
+              "OpenAI Responses: toolResult encoded as function_call_output")
+        check(items[4]["role"]?.stringValue == "user" && items[4]["content"]?[0]?["text"]?.stringValue == "<reminder>x</reminder>",
+              "OpenAI Responses: user text after toolResult becomes user message")
+        check(items[6]["role"]?.stringValue == "user" && items[6]["content"]?[0]?["text"]?.stringValue == "<ctx>now</ctx>",
+              "OpenAI Responses: runtimeContext appended after assistant message")
+
+        let autoBody = OpenAIResponsesCodec.encodeRequest(ModelRequest(system: "", messages: [.user("hi")], tools: [], runtimeContext: "<env/>"), profile: profile, stream: false)
+        check(autoBody["max_output_tokens"] == nil && autoBody["instructions"] == nil && autoBody["stream"] == nil,
+              "OpenAI Responses: omits optional max_output_tokens / instructions / stream when unset")
+        check(autoBody["input"]?.arrayValue?.count == 1 && autoBody["input"]?[0]?["content"]?.arrayValue?.count == 2,
+              "OpenAI Responses: runtimeContext merges into trailing user message")
+
+        let respJSON = #"""
+        {
+          "id": "resp_1",
+          "object": "response",
+          "status": "completed",
+          "output": [
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "Plan step 1"}]},
+            {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": "Checking file"}]},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_xyz", "name": "read_file", "arguments": "{\"path\":\"README.md\"}"}
+          ],
+          "usage": {
+            "input_tokens": 500,
+            "output_tokens": 42,
+            "input_tokens_details": {"cached_tokens": 384}
+          }
+        }
+        """#
+        do {
+            let r = try OpenAIResponsesCodec.decodeResponse(Data(respJSON.utf8))
+            check(r.blocks.contains(.thinking("Plan step 1")), "OpenAI Responses decode: reasoning summary extracted")
+            check(r.text == "Checking file" && r.stopReason == .toolUse, "OpenAI Responses decode: output_text + toolUse stopReason")
+            check(r.blocks.contains(.toolUse(id: "call_xyz", name: "read_file", input: ["path": "README.md"])),
+                  "OpenAI Responses decode: function_call uses call_id")
+            check(r.usage == TokenUsage(input: 500, output: 42, cacheRead: 384, cacheWrite: 0),
+                  "OpenAI Responses decode: usage + cached_tokens")
+        } catch {
+            check(false, "OpenAI Responses decode threw \(error)")
+        }
+
+        let incompleteJSON = #"{"id":"resp_2","object":"response","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"part"}]}],"usage":{"input_tokens":10,"output_tokens":32}}"#
+        let inc = try? OpenAIResponsesCodec.decodeResponse(Data(incompleteJSON.utf8))
+        check(inc?.stopReason == .maxTokens && inc?.text == "part", "OpenAI Responses decode: status=incomplete maps to .maxTokens")
+
+        let failedJSON = #"{"id":"resp_3","object":"response","status":"failed","error":{"code":"server_error","message":"Upstream failed"},"output":[]}"#
+        do {
+            _ = try OpenAIResponsesCodec.decodeResponse(Data(failedJSON.utf8))
+            check(false, "OpenAI Responses failed status should throw")
+        } catch {
+            check((error as? ProviderError) == .api("Upstream failed"), "OpenAI Responses decode: status=failed surfaces error message")
+        }
+    }
+
+    static func testOpenAIResponsesStream() {
+        let acc = OpenAIResponsesCodec.StreamAccumulator()
+        let events: [(String, String)] = [
+            ("response.created", #"{"type":"response.created","response":{"id":"resp_s1","status":"in_progress"}}"#),
+            ("response.output_item.added", #"{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_1","type":"reasoning","summary":[]}}"#),
+            ("response.reasoning_summary_text.delta", #"{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"Think "}"#),
+            ("response.reasoning_summary_text.delta", #"{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":"fast"}"#),
+            ("response.reasoning_summary_text.done", #"{"type":"response.reasoning_summary_text.done","item_id":"rs_1","output_index":0,"summary_index":0,"text":"Think fast"}"#),
+            ("response.output_item.added", #"{"type":"response.output_item.added","output_index":1,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}"#),
+            ("response.output_text.delta", #"{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":"Hi "}"#),
+            ("response.output_text.delta", #"{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":"world"}"#),
+            ("response.output_text.done", #"{"type":"response.output_text.done","item_id":"msg_1","output_index":1,"content_index":0,"text":"Hi world"}"#),
+            ("response.output_item.added", #"{"type":"response.output_item.added","output_index":2,"item":{"id":"fc_1","type":"function_call","call_id":"call_r1","name":"bash","arguments":""}}"#),
+            ("response.function_call_arguments.delta", #"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":2,"delta":"{\"comm"}"#),
+            ("response.function_call_arguments.delta", #"{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":2,"delta":"and\":\"ls\"}"}"#),
+            ("response.function_call_arguments.done", #"{"type":"response.function_call_arguments.done","item_id":"fc_1","output_index":2,"arguments":"{\"command\":\"ls\"}"}"#),
+            ("response.output_item.added", #"{"type":"response.output_item.added","output_index":3,"item":{"id":"fc_2","type":"function_call","call_id":"call_r2","name":"glob","arguments":""}}"#),
+            ("response.function_call_arguments.delta", #"{"type":"response.function_call_arguments.delta","item_id":"fc_2","output_index":3,"delta":"{\"pattern\":\"*.md\"}"}"#),
+            ("response.completed", #"{"type":"response.completed","response":{"id":"resp_s1","status":"completed","usage":{"input_tokens":120,"output_tokens":35,"input_tokens_details":{"cached_tokens":64}}}}"#),
+        ]
+        var streamedText = ""
+        var streamedThinking = ""
+        var toolStarts = 0
+        for (ev, data) in events {
+            for d in (try? acc.consume(event: ev, data: data)) ?? [] {
+                switch d {
+                case .text(let t): streamedText += t
+                case .thinking(let t): streamedThinking += t
+                case .toolStart: toolStarts += 1
+                case .toolInput: break
+                }
+            }
+        }
+        let r = acc.finishResponse()
+        check(acc.done, "OpenAI Responses stream: completed marks done")
+        check(streamedThinking == "Think fast" && r.blocks.first == .thinking("Think fast"),
+              "OpenAI Responses stream: reasoning summary deltas accumulate without .done duplication")
+        check(streamedText == "Hi world" && r.text == "Hi world",
+              "OpenAI Responses stream: text deltas accumulate without .done duplication")
+        check(toolStarts == 2 && r.toolUseCount == 2, "OpenAI Responses stream: two parallel function_call items")
+        check(r.blocks.contains(.toolUse(id: "call_r1", name: "bash", input: ["command": "ls"]))
+              && r.blocks.contains(.toolUse(id: "call_r2", name: "glob", input: ["pattern": "*.md"])),
+              "OpenAI Responses stream: function_call arguments reassembled with call_id")
+        check(r.stopReason == .toolUse && r.usage == TokenUsage(input: 120, output: 35, cacheRead: 64, cacheWrite: 0),
+              "OpenAI Responses stream: stopReason + usage")
+
+        let errAcc = OpenAIResponsesCodec.StreamAccumulator()
+        do {
+            _ = try errAcc.consume(event: "response.failed", data: #"{"type":"response.failed","response":{"error":{"message":"Rate limit exceeded"}}}"#)
+            check(false, "OpenAI Responses stream response.failed should throw")
+        } catch {
+            check((error as? ProviderError) == .api("Rate limit exceeded"), "OpenAI Responses stream: response.failed throws ProviderError.api")
+        }
     }
 
     static func testAnthropicCodec() {
@@ -343,6 +483,10 @@ struct CoreTests {
 
     static func testEndpoints() {
         check(ProviderProfile(name: "", kind: .openAICompatible, baseURL: "http://localhost:11434/v1/", model: "m").endpointURL?.absoluteString == "http://localhost:11434/v1/chat/completions", "Endpoint: OpenAI-compatible")
+        check(ProviderProfile(name: "", kind: .openAIResponses, baseURL: "https://api.openai.com/v1/", model: "m").endpointURL?.absoluteString == "https://api.openai.com/v1/responses", "Endpoint: OpenAI Responses /v1")
+        check(ProviderProfile(name: "", kind: .openAIResponses, baseURL: "https://api.openai.com", model: "m").endpointURL?.absoluteString == "https://api.openai.com/v1/responses", "Endpoint: OpenAI Responses bare api.openai.com")
+        check(ProviderProfile(name: "", kind: .openAIResponses, baseURL: "https://api.openai.com/v1/responses", model: "m").endpointURL?.absoluteString == "https://api.openai.com/v1/responses", "Endpoint: OpenAI Responses full path")
+        check(ProviderProfile(name: "", kind: .openAIResponses, baseURL: "https://api.openai.com/v1/chat/completions", model: "m").endpointURL?.absoluteString == "https://api.openai.com/v1/responses", "Endpoint: OpenAI Responses replaces /chat/completions")
         check(ProviderProfile(name: "", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "m").endpointURL?.absoluteString == "https://api.anthropic.com/v1/messages", "Endpoint: Anthropic base")
         check(ProviderProfile(name: "", kind: .anthropic, baseURL: "https://x.com/anthropic/v1", model: "m").endpointURL?.absoluteString == "https://x.com/anthropic/v1/messages", "Endpoint: Anthropic /v1 base")
     }
@@ -427,6 +571,9 @@ struct CoreTests {
         }
         check(listURL(.openAICompatible, "https://api.deepseek.com/v1") == "https://api.deepseek.com/v1/models?limit=200", "Model list URL: OpenAI-compatible")
         check(listURL(.openAICompatible, "https://api.openai.com/v1/chat/completions") == "https://api.openai.com/v1/models?limit=200", "Model list URL: strips /chat/completions")
+        check(listURL(.openAIResponses, "https://api.openai.com/v1") == "https://api.openai.com/v1/models?limit=200", "Model list URL: OpenAI Responses /v1")
+        check(listURL(.openAIResponses, "https://api.openai.com/v1/responses") == "https://api.openai.com/v1/models?limit=200", "Model list URL: strips /responses")
+        check(listURL(.openAIResponses, "https://api.openai.com") == "https://api.openai.com/v1/models?limit=200", "Model list URL: bare api.openai.com for Responses")
         check(listURL(.anthropic, "https://api.anthropic.com") == "https://api.anthropic.com/v1/models?limit=200", "Model list URL: Anthropic base")
         check(listURL(.anthropic, "https://api.anthropic.com/v1") == "https://api.anthropic.com/v1/models?limit=200", "Model list URL: Anthropic /v1")
         check(listURL(.anthropic, "https://api.deepseek.com/anthropic/", after: "abc") == "https://api.deepseek.com/anthropic/v1/models?limit=200&after_id=abc", "Model list URL: after_id pagination")
@@ -435,6 +582,8 @@ struct CoreTests {
         check(anthReq?.httpMethod == "GET" && anthReq?.value(forHTTPHeaderField: "x-api-key") == "sk-test" && anthReq?.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01", "Model list: Anthropic uses x-api-key and anthropic-version")
         let oaReq = try? ModelCatalog.listRequest(profile: ProviderProfile(name: "", kind: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "m"), apiKey: "sk")
         check(oaReq?.value(forHTTPHeaderField: "Authorization") == "Bearer sk", "Model list: OpenAI-compatible uses Bearer token")
+        let oarReq = try? ModelCatalog.listRequest(profile: ProviderProfile(name: "", kind: .openAIResponses, baseURL: "https://api.openai.com/v1", model: "gpt-4.1"), apiKey: "sk-resp")
+        check(oarReq?.value(forHTTPHeaderField: "Authorization") == "Bearer sk-resp", "Model list: OpenAI Responses uses Bearer token")
 
         let dirty = ProviderProfile(name: "  DeepSeek  ", kind: .openAICompatible, baseURL: " https://api.deepseek.com/v1/ ", model: "  deepseek  v4.1-flash 1017  ")
         let clean = dirty.normalized()

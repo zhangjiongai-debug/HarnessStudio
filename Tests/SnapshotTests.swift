@@ -53,7 +53,10 @@ struct SnapshotTests {
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: legacyWS, withIntermediateDirectories: true)
         var cfg = AppConfig()
-        cfg.profiles = [ProviderProfile.presets[0], ProviderProfile.presets[6]]
+        cfg.profiles = [
+            ProviderProfile.presets[0],
+            ProviderProfile.presets.first { $0.kind == .anthropic } ?? ProviderProfile.presets.last!,
+        ]
         cfg.selectedProfileID = cfg.profiles[0].id
         cfg.workspacePath = legacyWS.path
         cfg.settings.permissionMode = .autoApprove

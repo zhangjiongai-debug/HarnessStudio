@@ -3,12 +3,21 @@ import Security
 
 enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case openAICompatible
+    case openAIResponses
     case anthropic
     var id: String { rawValue }
     var displayName: String {
         switch self {
         case .openAICompatible: return "OpenAI 兼容（Chat Completions）"
+        case .openAIResponses: return "OpenAI Responses"
         case .anthropic: return "Anthropic 原生（Messages）"
+        }
+    }
+    var shortDisplayName: String {
+        switch self {
+        case .openAICompatible: return "OpenAI 兼容"
+        case .openAIResponses: return "OpenAI Responses"
+        case .anthropic: return "Anthropic"
         }
     }
 }
@@ -98,6 +107,16 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
         case .openAICompatible:
             if base.hasSuffix("/chat/completions") { return URL(string: base) }
             return URL(string: base + "/chat/completions")
+        case .openAIResponses:
+            if base.hasSuffix("/responses") { return URL(string: base) }
+            if base.hasSuffix("/chat/completions") {
+                base.removeLast("/chat/completions".count)
+                while base.hasSuffix("/") { base.removeLast() }
+            }
+            if let u = URL(string: base), u.host?.lowercased() == "api.openai.com", u.path.isEmpty {
+                return URL(string: base + "/v1/responses")
+            }
+            return URL(string: base + "/responses")
         case .anthropic:
             if base.hasSuffix("/messages") { return URL(string: base) }
             if base.hasSuffix("/v1") { return URL(string: base + "/messages") }
@@ -112,6 +131,7 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
         ProviderProfile(name: "智谱 GLM", kind: .openAICompatible, baseURL: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4.6"),
         ProviderProfile(name: "Ollama 本地", kind: .openAICompatible, baseURL: "http://localhost:11434/v1", model: "qwen2.5-coder:7b"),
         ProviderProfile(name: "OpenAI", kind: .openAICompatible, baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini"),
+        ProviderProfile(name: "OpenAI Responses", kind: .openAIResponses, baseURL: "https://api.openai.com/v1", model: "gpt-4.1"),
         ProviderProfile(name: "Claude", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "claude-sonnet-4-5"),
         ProviderProfile(name: "DeepSeek（Anthropic 接口）", kind: .anthropic, baseURL: "https://api.deepseek.com/anthropic", model: "deepseek-chat"),
     ]

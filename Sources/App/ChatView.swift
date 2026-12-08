@@ -558,7 +558,11 @@ struct ChatView: View {
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
-        .help(profile.map { "当前模型：\($0.name) · \($0.model)" } ?? "选择模型")
+        .help(profile.map { p in
+            p.kind == .openAIResponses
+                ? "当前模型：\(p.name) · \(p.model) · \(reasoningBadge(for: p.reasoningEffort))"
+                : "当前模型：\(p.name) · \(p.model)"
+        } ?? "选择模型")
         .popover(isPresented: $showModelPicker, arrowEdge: .bottom) {
             ComposerModelPopover(onClose: { showModelPicker = false }, onOpenSettings: {
                 showModelPicker = false
@@ -571,13 +575,19 @@ struct ChatView: View {
 
     private func composerModelTitle(_ profile: ProviderProfile?) -> String {
         guard let profile else { return "选择模型" }
-        return modelPickerTitle(of: profile)
+        return modelPickerLabel(of: profile)
     }
 
     /// Model names currently shown in the picker. The button reserves the longest
     /// of these so a short selection doesn't sit in a wide, empty capsule.
+    /// A Responses profile also reserves the widest thinking badge ("思考·默认"),
+    /// so switching effort doesn't resize the capsule.
     private var composerModelTitles: [String] {
-        let titles = modelPickerTitles(in: model.config.profiles)
+        var titles = modelPickerTitles(in: model.config.profiles)
+        if let p = model.selectedProfile, p.kind == .openAIResponses {
+            let reserved = "\(modelPickerTitle(of: p)) · \(reasoningBadge(for: nil))"
+            if !titles.contains(reserved) { titles.append(reserved) }
+        }
         let current = composerModelTitle(model.selectedProfile)
         return titles.contains(current) ? titles : titles + [current]
     }
@@ -841,37 +851,57 @@ struct ComposerModelPopover: View {
     @EnvironmentObject var model: AppModel
     var onClose: () -> Void
     var onOpenSettings: () -> Void
-    /// Responses profile whose second-level thinking-effort menu is expanded.
-    @State private var expandedReasoningID: UUID?
+    /// Snapshot/testing hook: show the thinking-depth flyout for this profile immediately.
+    var initialHoverReasoningID: UUID? = nil
+    /// Responses profile the pointer is on; its thinking-depth flyout sits beside the list.
+    @State private var hoveredReasoningID: UUID?
+    /// Invalidates a pending hover-out close when the pointer moves into the flyout.
+    @State private var hoverToken = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("选择模型")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .padding(.bottom, 6)
-
-            if model.config.profiles.isEmpty {
-                Text("还没有模型，请先在设置里添加")
-                    .font(.callout)
+        HStack(alignment: .top, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("选择模型")
+                    .font(.subheadline)
                     .foregroundStyle(.secondary)
-                    .padding(.vertical, 6)
-            } else if model.config.profiles.count > 8 {
-                ScrollView { modelRows }
-                    .frame(height: 280)
-                    .fixedSize(horizontal: true, vertical: false)
-            } else {
-                modelRows
-            }
+                    .padding(.bottom, 6)
 
-            Divider().padding(.vertical, 4)
-            Button("模型设置…", action: onOpenSettings)
-                .buttonStyle(.plain)
-                .font(.callout)
-                .padding(.vertical, 4)
+                if model.config.profiles.isEmpty {
+                    Text("还没有模型，请先在设置里添加")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 6)
+                } else if model.config.profiles.count > 8 {
+                    ScrollView { modelRows }
+                        .frame(height: 280)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    modelRows
+                }
+
+                Divider().padding(.vertical, 4)
+                Button("模型设置…", action: onOpenSettings)
+                    .buttonStyle(.plain)
+                    .font(.callout)
+                    .padding(.vertical, 4)
+            }
+            if let profile = hoveredProfile {
+                reasoningFlyout(for: profile)
+            }
         }
         .padding(14)
         .fixedSize(horizontal: true, vertical: false)
+        .onAppear {
+            if let initialHoverReasoningID,
+               model.config.profiles.contains(where: { $0.id == initialHoverReasoningID }) {
+                hoveredReasoningID = initialHoverReasoningID
+            }
+        }
+    }
+
+    private var hoveredProfile: ProviderProfile? {
+        guard let hoveredReasoningID else { return nil }
+        return model.config.profiles.first { $0.id == hoveredReasoningID }
     }
 
     private var modelMenuTitles: [String] {
@@ -889,13 +919,7 @@ struct ComposerModelPopover: View {
                 VStack(alignment: .leading, spacing: 0) {
                     Button {
                         model.selectProfile(profile.id)
-                        if profile.kind == .openAIResponses {
-                            withAnimation(.easeOut(duration: 0.12)) {
-                                expandedReasoningID = expandedReasoningID == profile.id ? nil : profile.id
-                            }
-                        } else {
-                            onClose()
-                        }
+                        onClose()
                     } label: {
                         HStack(alignment: .center, spacing: 8) {
                             // Title column is exactly the longest model name. The
@@ -922,10 +946,10 @@ struct ComposerModelPopover: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             if profile.kind == .openAIResponses {
-                                Text("思考·\(profile.reasoningEffort?.displayName ?? "默认")")
+                                Text(reasoningBadge(for: profile.reasoningEffort))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                Image(systemName: expandedReasoningID == profile.id ? "chevron.up" : "chevron.down")
+                                Image(systemName: "chevron.right")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.secondary)
                             }
@@ -939,36 +963,67 @@ struct ComposerModelPopover: View {
                     }
                     .buttonStyle(.plain)
                     .help(detail)
-                    if profile.kind == .openAIResponses && expandedReasoningID == profile.id {
-                        reasoningEffortMenu(for: profile)
+                    .onHover { hovering in
+                        guard profile.kind == .openAIResponses else {
+                            if hovering {
+                                hoverToken += 1
+                                hoveredReasoningID = nil
+                            }
+                            return
+                        }
+                        if hovering { showReasoningFlyout(for: profile.id) } else { scheduleFlyoutHide() }
                     }
                 }
             }
         }
         .fixedSize(horizontal: true, vertical: false)
-        .onAppear {
-            if let p = model.selectedProfile, p.kind == .openAIResponses {
-                expandedReasoningID = p.id
-            }
-        }
     }
 
-    /// Second-level menu: thinking depth (`reasoning.effort`) for a Responses profile.
-    private func reasoningEffortMenu(for profile: ProviderProfile) -> some View {
+    /// Second-level flyout: thinking depth (`reasoning.effort`) for a Responses profile.
+    private func reasoningFlyout(for profile: ProviderProfile) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("思考级别")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-                .padding(.leading, 4)
-                .padding(.bottom, 2)
+                .padding(.leading, 6)
+                .padding(.bottom, 3)
             reasoningEffortRow(profile: profile, effort: nil, title: "默认", detail: "跟随模型自身默认级别（不发送参数）")
             ForEach(ReasoningEffort.allCases) { effort in
                 reasoningEffortRow(profile: profile, effort: effort, title: effort.displayName, detail: effort.menuDetail)
             }
         }
-        .padding(.leading, 22)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 6)
+        .frame(width: 236, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.1))
+        )
         .fixedSize(horizontal: true, vertical: false)
+        .onHover { inside in
+            if inside { hoverToken += 1 } else { scheduleFlyoutHide() }
+        }
+    }
+
+    private func showReasoningFlyout(for id: UUID) {
+        hoverToken += 1
+        if hoveredReasoningID != id {
+            withAnimation(.easeOut(duration: 0.1)) { hoveredReasoningID = id }
+        }
+    }
+
+    /// Small delay so the pointer can travel from a model row into the flyout.
+    private func scheduleFlyoutHide() {
+        hoverToken += 1
+        let token = hoverToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            guard token == hoverToken else { return }
+            withAnimation(.easeOut(duration: 0.1)) { hoveredReasoningID = nil }
+        }
     }
 
     private func reasoningEffortRow(profile: ProviderProfile, effort: ReasoningEffort?, title: String, detail: String) -> some View {
@@ -1005,6 +1060,17 @@ fileprivate func modelPickerTitle(of profile: ProviderProfile) -> String {
     if !raw.isEmpty { return raw }
     let name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
     return name.isEmpty ? "未命名模型" : name
+}
+
+/// Composer capsule / picker label: model id plus the thinking badge for Responses profiles.
+fileprivate func modelPickerLabel(of profile: ProviderProfile) -> String {
+    let title = modelPickerTitle(of: profile)
+    guard profile.kind == .openAIResponses else { return title }
+    return "\(title) · \(reasoningBadge(for: profile.reasoningEffort))"
+}
+
+fileprivate func reasoningBadge(for effort: ReasoningEffort?) -> String {
+    "思考·\(effort?.displayName ?? "默认")"
 }
 
 fileprivate func modelPickerTitles(in profiles: [ProviderProfile]) -> [String] {

@@ -107,13 +107,15 @@ struct SnapshotTests {
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-tasks.png")
         model.openInspectorTab(.memory)
         snapshot(ContentView().environmentObject(model).environment(\.colorScheme, .dark), size: size, path: "/tmp/harnessstudio-memory-dark.png")
-        // Responses model picker with second-level thinking-effort menu expanded.
+        // Responses model picker with the hover flyout for thinking depth open.
         var responsesProfile = ProviderProfile.presets.first { $0.kind == .openAIResponses }!
         responsesProfile.model = "gpt-5"
         responsesProfile.reasoningEffort = .medium
         model.config.profiles.append(responsesProfile)
         model.selectProfile(responsesProfile.id)
-        snapshot(ComposerModelPopover(onClose: {}, onOpenSettings: {}).environmentObject(model), size: CGSize(width: 460, height: 560), path: "/tmp/harnessstudio-model-reasoning.png")
+        snapshot(ComposerModelPopover(onClose: {}, onOpenSettings: {}, initialHoverReasoningID: responsesProfile.id).environmentObject(model), size: CGSize(width: 560, height: 420), path: "/tmp/harnessstudio-model-reasoning.png")
+        // Composer capsule must show the thinking badge and keep enough room for it.
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-composer-reasoning.png")
         model.selectProfile(cfg.profiles[0].id)
         model.config.profiles.removeAll { $0.id == responsesProfile.id }
         snapshot(SettingsView().environmentObject(model).frame(width: 760, height: 560), size: CGSize(width: 760, height: 560), path: "/tmp/harnessstudio-settings.png")

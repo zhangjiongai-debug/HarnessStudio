@@ -60,7 +60,6 @@ struct ContentView: View {
                 }
             )
         }
-        .toolbar { windowToolbar }
         // Keep this on the split view itself. 1.0.11 only applied it on SidebarView,
         // and the system toggle (left-column gray plate) came back.
         .modifier(HideDefaultSidebarToggle())
@@ -86,30 +85,6 @@ struct ContentView: View {
         }
     }
 
-    private var settingsToolbarLink: some View {
-        SettingsLink {
-            ToolbarHoverIcon(title: "设置", systemImage: "gearshape")
-        }
-        .buttonStyle(.plain)
-        .help("设置")
-    }
-
-    @ToolbarContentBuilder
-    private var windowToolbar: some ToolbarContent {
-        // The sidebar toggle is NOT a toolbar item: SwiftUI hoists sidebar-column toolbar items into
-        // the middle column and duplicates them when the sidebar is hidden (1.0.12 bug). The single
-        // toggle lives in a title-bar accessory (`SidebarToggleInstaller`), right of the traffic lights.
-        if #available(macOS 26.0, *) {
-            ToolbarItem(placement: .primaryAction) {
-                settingsToolbarLink
-            }
-            .sharedBackgroundVisibility(.hidden)
-        } else {
-            ToolbarItem(placement: .primaryAction) {
-                settingsToolbarLink
-            }
-        }
-    }
 }
 
 /// The system sidebar toggle always paints a glass plate, even with the pointer away.
@@ -329,6 +304,7 @@ struct SidebarView: View {
     @State private var renaming: UUID?
     @State private var renameText = ""
     @State private var trashingWorkspace: String?
+    @State private var settingsHovered = false
 
     private var collapsedWorkspaces: Set<String> {
         Set(collapsedStore.split(separator: "\n").map(String.init))
@@ -362,6 +338,37 @@ struct SidebarView: View {
 
     var body: some View {
         let _ = model.stateVersion
+        // 设置入口固定在左栏底部（列表下方），不再放右上角工具栏。
+        VStack(spacing: 0) {
+            sidebarList
+            settingsFooter
+        }
+    }
+
+    private var settingsFooter: some View {
+        SettingsLink {
+            // Label 的图标会被 accentColor 染蓝；与其他侧栏行一样用显式 HStack。
+            HStack(spacing: 8) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 14))
+                    .frame(width: 17)
+                    .accessibilityHidden(true)
+                Text("设置")
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(SidebarRowText.color(emphasized: settingsHovered))
+            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+            .contentShape(Rectangle())
+            .background(HoverTracker(hovering: $settingsHovered))
+        }
+        .buttonStyle(.plain)
+        .help("设置（⌘,）")
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+    }
+
+    private var sidebarList: some View {
         List(selection: $model.selectedSessionID) {
             // 新建会话放在左栏最上方，工作区列表整体下移。
             Section {

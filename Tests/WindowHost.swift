@@ -157,7 +157,115 @@ enum HostRunner {
         print("  hover \(over ? "enter" : "exit") sent to \(trackers) tracker view(s)")
     }
 
+    /// Frame (window coordinates) of the first accessibility element with this identifier.
+    static func axFrame(_ id: String) -> NSRect? {
+        guard let window, let root = window.contentView else { return nil }
+        var all: [NSObject] = []
+        axElements(root, into: &all)
+        for o in all where (ask(o, "accessibilityIdentifier") as? String) == id {
+            if let v = ask(o, "accessibilityFrame") as? NSValue {
+                let screen = v.rectValue
+                let r = window.convertFromScreen(screen)
+                return r
+            }
+        }
+        return nil
+    }
+
+    static func click(_ r: NSRect) {
+        guard let window else { return }
+        let p = NSPoint(x: r.midX, y: r.midY)
+        func ev(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                               windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+        }
+        guard let down = ev(.leftMouseDown), let up = ev(.leftMouseUp) else { return }
+        window.sendEvent(down)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        window.sendEvent(up)
+    }
+
+    /// Click at a point given as fractions of the window (x from left, y from top).
+    static func clickAt(_ fx: CGFloat, _ fy: CGFloat) {
+        guard let w = window else { return }
+        click(NSRect(x: w.frame.width * fx, y: w.frame.height * (1 - fy), width: 1, height: 1))
+    }
+
+    static var model: AppModel?
+
+    /// Pixel hash of a window region (fractions of the window, from the top-left) for "is something drawn here" checks.
+    static func regionBytes(_ fx: CGFloat, _ fy: CGFloat, _ fw: CGFloat, _ fh: CGFloat) -> [UInt8] {
+        guard let window else { return [] }
+        typealias CaptureFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let hd = dlopen(nil, RTLD_NOW), let sym = dlsym(hd, "CGWindowListCreateImage") else { return [] }
+        let fn = unsafeBitCast(sym, to: CaptureFn.self)
+        guard let img = fn(.null, 1 << 3, UInt32(window.windowNumber), (1 << 0) | (1 << 3))?.takeRetainedValue(),
+              let crop = img.cropping(to: CGRect(x: CGFloat(img.width) * fx, y: CGFloat(img.height) * fy, width: CGFloat(img.width) * fw, height: CGFloat(img.height) * fh)),
+              let data = crop.dataProvider?.data as Data? else { return [] }
+        return [UInt8](data)
+    }
+
+    /// Fraction of bytes that differ noticeably (>12) between two region captures.
+    static func diff(_ a: [UInt8], _ b: [UInt8]) -> Double {
+        guard a.count == b.count, !a.isEmpty else { return 1 }
+        var n = 0
+        for i in 0..<a.count where abs(Int(a[i]) - Int(b[i])) > 6 { n += 1 }
+        return Double(n) / Double(a.count)
+    }
+
+    /// The card is nearly the chat background colour, so compare text/edge pixels: open differs by >0.5%.
+    static func isOpen(_ card: (CGFloat, CGFloat, CGFloat, CGFloat), _ closed: [UInt8]) -> Bool {
+        let d = diff(regionBytes(card.0, card.1, card.2, card.3), closed)
+        print(String(format: "    region diff vs closed: %.4f", d))
+        return d > 0.005
+    }
+
+    static func moveMouse(_ fx: CGFloat, _ fy: CGFloat) {
+        guard let w = window else { return }
+        let p = NSPoint(x: w.frame.width * fx, y: w.frame.height * (1 - fy))
+        if let e = NSEvent.mouseEvent(with: .mouseMoved, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                      windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0) {
+            w.sendEvent(e)
+        }
+    }
+
+    static func runPicker() {
+        let t: (Double, @escaping @MainActor () -> Void) -> Void = { d, f in DispatchQueue.main.asyncAfter(deadline: .now() + d) { MainActor.assumeIsolated { f() } } }
+        // Card area (fractions): list column of the picker above the composer.
+        let card: (CGFloat, CGFloat, CGFloat, CGFloat) = (0.50, 0.44, 0.15, 0.40)
+        var closed: [UInt8] = []
+        t(2.5) {
+            closed = regionBytes(card.0, card.1, card.2, card.3)
+            capture("/tmp/harnessstudio-picker-closed.png")
+            clickAt(0.869, 0.949)                         // click the model capsule
+        }
+        t(3.6) {
+            capture("/tmp/harnessstudio-picker-open.png")
+            check(isOpen(card, closed), "clicking the capsule opens the picker")
+            moveMouse(0.625, 0.598)                       // hover the OpenAI Responses row
+        }
+        t(4.6) { capture("/tmp/harnessstudio-picker-hover.png") }
+        t(5.0) { clickAt(0.625, 0.723) }                   // choose the Kimi row
+        t(6.0) {
+            check(model?.selectedProfile?.model == "kimi-k2-0905-preview", "choosing a row selects that model (now: \(model?.selectedProfile?.model ?? "nil"))")
+            check(!isOpen(card, closed), "picker closed after choosing a row")
+            capture("/tmp/harnessstudio-picker-after-select.png")
+            clickAt(0.869, 0.949)                         // reopen
+        }
+        t(7.0) {
+            check(isOpen(card, closed), "picker reopens")
+            clickAt(0.35, 0.30)                           // click elsewhere in the chat area
+        }
+        t(8.0) {
+            capture("/tmp/harnessstudio-picker-outside.png")
+            check(!isOpen(card, closed), "clicking outside closes the picker")
+            print(failures == 0 ? "PICKER CHECK PASSED" : "PICKER CHECK FAILED: \(failures)")
+            exit(failures == 0 ? 0 : 1)
+        }
+    }
+
     static func run() {
+        if ProcessInfo.processInfo.environment["HARNESS_MODE"] == "picker" { runPicker(); return }
         let t: (Double, @escaping @MainActor () -> Void) -> Void = { d, f in DispatchQueue.main.asyncAfter(deadline: .now() + d) { MainActor.assumeIsolated { f() } } }
         t(2.5) {
             report("sidebar shown")
@@ -202,7 +310,7 @@ struct WindowHostApp: App {
         let workspacesRoot = root.appendingPathComponent("workspaces")
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         var cfg = AppConfig()
-        cfg.profiles = [ProviderProfile.presets[0]]
+        cfg.profiles = [ProviderProfile.presets[0], ProviderProfile.presets[6], ProviderProfile.presets[7], ProviderProfile.presets[2]]
         cfg.selectedProfileID = cfg.profiles[0].id
         cfg.workspacePath = workspacesRoot.appendingPathComponent("default").path
         cfg.settings.autoExtractMemory = false
@@ -215,7 +323,7 @@ struct WindowHostApp: App {
             ContentView()
                 .environmentObject(model)
                 .frame(minWidth: 1000, minHeight: 640)
-                .onAppear { HostRunner.run() }
+                .onAppear { HostRunner.model = model; HostRunner.run() }
         }
         .defaultSize(width: 1220, height: 700)
     }

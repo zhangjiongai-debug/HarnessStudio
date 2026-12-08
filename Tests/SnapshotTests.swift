@@ -113,7 +113,13 @@ struct SnapshotTests {
         responsesProfile.reasoningEffort = .medium
         model.config.profiles.append(responsesProfile)
         model.selectProfile(responsesProfile.id)
-        snapshot(ComposerModelPopover(onClose: {}, onOpenSettings: {}, initialHoverReasoningID: responsesProfile.id).environmentObject(model), size: CGSize(width: 560, height: 420), path: "/tmp/harnessstudio-model-reasoning.png")
+        for preset in ["Claude", "Kimi"] {
+            model.config.profiles.append(ProviderProfile.presets.first { $0.name == preset }!)
+        }
+        let extraPresets = model.config.profiles.suffix(2).map(\.id)
+        snapshot(ComposerModelPopover(onClose: {}, onOpenSettings: {}, initialHoverReasoningID: responsesProfile.id)
+            .environmentObject(model).padding(28).background(Color(white: 0.09)), size: CGSize(width: 640, height: 470), path: "/tmp/harnessstudio-model-reasoning.png")
+        model.config.profiles.removeAll { extraPresets.contains($0.id) }
         // Composer capsule must show the thinking badge and keep enough room for it.
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-composer-reasoning.png")
         model.selectProfile(cfg.profiles[0].id)

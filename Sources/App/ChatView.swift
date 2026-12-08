@@ -204,6 +204,8 @@ struct ChatView: View {
     @State private var showGoalEditor = false
     @State private var showPermissionPicker = false
     @State private var showModelPicker = false
+    @State private var composerWidth: CGFloat = 800
+    @State private var composerHeight: CGFloat = 120
 
     @State private var showDetails = false
 
@@ -247,9 +249,38 @@ struct ChatView: View {
             Divider()
             composer
         }
+        .overlay { modelPickerLayer }
+        .animation(.easeOut(duration: 0.12), value: showModelPicker)
         .navigationTitle(session.record.title)
         .navigationSubtitle(showDetails ? subtitle : "")
         .sheet(isPresented: $showGoalEditor) { goalEditor }
+    }
+
+    /// Model picker: a custom dark card growing upward from the bottom bar. It lives at the top of
+    /// the chat view (not inside the composer) so a click anywhere else can close it.
+    @ViewBuilder
+    private var modelPickerLayer: some View {
+        if showModelPicker {
+            ZStack(alignment: .bottomTrailing) {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { showModelPicker = false }
+                ComposerModelPopover(
+                    onClose: { showModelPicker = false },
+                    onOpenSettings: {
+                        showModelPicker = false
+                        UserDefaults.standard.set("models", forKey: "settings.selectedTab")
+                        openSettings()
+                    },
+                    flyoutSide: composerWidth >= ComposerModelPopover.fullWidth + 40 ? .trailing : .leading
+                )
+                .environmentObject(model)
+                .fixedSize()
+                .padding(.trailing, 20)
+                .padding(.bottom, composerHeight)
+                .transition(.opacity)
+            }
+        }
     }
 
     private var progressView: some View {
@@ -464,9 +495,19 @@ struct ChatView: View {
                     .padding(.trailing, 8)
             }
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear.onChange(of: geo.size.width, initial: true) { _, w in composerWidth = w }
+            }
+        )
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 12)
+        .background(
+            GeometryReader { geo in
+                Color.clear.onChange(of: geo.size.height, initial: true) { _, h in composerHeight = h }
+            }
+        )
         .background(WindowReader(box: windowBox))
         .onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in handleDrop(providers) }
         .onAppear {
@@ -534,7 +575,7 @@ struct ChatView: View {
             showPermissionPicker = false
             showModelPicker.toggle()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 ZStack(alignment: .trailing) {
                     ForEach(labels.indices, id: \.self) { idx in
                         capsuleLabel(labels[idx]).hidden()
@@ -543,7 +584,7 @@ struct ChatView: View {
                         .truncationMode(.middle)
                 }
                 .fixedSize(horizontal: true, vertical: false)
-                Image(systemName: "chevron.up.chevron.down")
+                Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.secondary)
             }
@@ -556,19 +597,12 @@ struct ChatView: View {
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
+        .accessibilityIdentifier("composer-model-button")
         .help(profile.map { p in
             p.kind == .openAIResponses
                 ? "当前模型：\(p.name) · \(p.model) · 思考级别 \(reasoningLevelLabel(p.reasoningEffort))"
                 : "当前模型：\(p.name) · \(p.model)"
         } ?? "选择模型")
-        .popover(isPresented: $showModelPicker, arrowEdge: .bottom) {
-            ComposerModelPopover(onClose: { showModelPicker = false }, onOpenSettings: {
-                showModelPicker = false
-                UserDefaults.standard.set("models", forKey: "settings.selectedTab")
-                openSettings()
-            })
-            .environmentObject(model)
-        }
     }
 
     private func composerModelLabel(_ profile: ProviderProfile?) -> (name: String, level: String?) {
@@ -872,14 +906,40 @@ private struct RowOffsetKey: PreferenceKey {
     }
 }
 
-/// Model picker anchored at the bottom-right of the composer.
-/// Width is the longest model name currently listed, not a fixed frame.
+/// Dark card chrome shared by both picker levels.
+private struct PickerCardStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(red: 0x1C / 255, green: 0x1C / 255, blue: 0x1E / 255))
+                    .shadow(color: .black.opacity(0.45), radius: 18, y: 8)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+            )
+    }
+}
+
+private extension Color {
+    static let pickerText = Color.white
+    static let pickerSecondary = Color(white: 0.56)
+    static let pickerHover = Color.white.opacity(0.08)
+    static let pickerSelected = Color.white.opacity(0.11)
+}
+
+/// Model picker, drawn as a dark custom card above the composer (not a system popover, which
+/// cannot be restyled). Level 1 lists models; hovering a Responses model opens level 2 (thinking
+/// effort) attached to its side. Selection and effort behaviour is unchanged.
 struct ComposerModelPopover: View {
     @EnvironmentObject var model: AppModel
     var onClose: () -> Void
     var onOpenSettings: () -> Void
     /// Snapshot/testing hook: show the thinking-depth flyout for this profile immediately.
     var initialHoverReasoningID: UUID? = nil
+    /// Which side of the list the effort card opens on (room is reserved so the list never jumps).
+    var flyoutSide: HorizontalEdge = .trailing
     /// Responses profile the pointer is on; its thinking-depth flyout sits beside the list.
     @State private var hoveredReasoningID: UUID?
     /// Row that currently draws the hover plate.
@@ -888,59 +948,29 @@ struct ComposerModelPopover: View {
     @State private var rowOffsets: [UUID: CGFloat] = [:]
     /// Invalidates a pending hover-out close when the pointer moves into the flyout.
     @State private var hoverToken = 0
+    @State private var listHeight: CGFloat = 0
+
+    static let listWidth: CGFloat = 300
+    static let flyoutWidth: CGFloat = 216
+    static let gap: CGFloat = 8
+    /// Space the picker needs to open both levels side by side.
+    static var fullWidth: CGFloat { listWidth + gap + flyoutWidth }
+    private static let rowHeight: CGFloat = 44
+    /// Effort card: header 35 + 5 rows x 40 + bottom 6. The list is never shorter, so the card always fits beside it.
+    static let flyoutHeight: CGFloat = 35 + 5 * 40 + 6
+    private static let popoverSpace = "composerModelPopover"
+
+    private var hasFlyouts: Bool { model.config.profiles.contains { $0.kind == .openAIResponses } }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 6) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("模型")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 4)
-
-                if model.config.profiles.isEmpty {
-                    Text("还没有模型，请先在设置里添加")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 6)
-                } else if model.config.profiles.count > 8 {
-                    ScrollView { modelRows }
-                        .frame(height: 280)
-                        .fixedSize(horizontal: true, vertical: false)
-                } else {
-                    modelRows
-                }
-
-                Divider().padding(.vertical, 6)
-                Button(action: onOpenSettings) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 12, weight: .medium))
-                        Text("模型设置…")
-                        Spacer(minLength: 16)
-                    }
-                    .padding(.vertical, 5)
-                    .padding(.horizontal, 8)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .font(.callout)
-            }
-            .frame(width: 268, alignment: .leading)
-            if let profile = hoveredProfile {
-                // The spacer reserves height so the popover grows instead of
-                // clipping the flyout at its bottom edge.
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                        .frame(height: flyoutOffset(for: profile))
-                    reasoningFlyout(for: profile)
-                }
-            }
+        HStack(alignment: .top, spacing: Self.gap) {
+            if flyoutSide == .leading, hasFlyouts { flyoutSlot }
+            listCard
+            if flyoutSide == .trailing, hasFlyouts { flyoutSlot }
         }
         .coordinateSpace(name: Self.popoverSpace)
         .onPreferenceChange(RowOffsetKey.self) { rowOffsets = $0 }
-        .padding(12)
-        .fixedSize(horizontal: true, vertical: false)
+        .environment(\.colorScheme, .dark)
         .onAppear {
             if let initialHoverReasoningID,
                model.config.profiles.contains(where: { $0.id == initialHoverReasoningID }) {
@@ -950,11 +980,163 @@ struct ComposerModelPopover: View {
         }
     }
 
-    private static let popoverSpace = "composerModelPopover"
+    // MARK: Level 1
 
-    /// Top of the flyout: the hovered row, nudged up a little like a system menu.
+    private var listCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("模型")
+                .font(.system(size: 13))
+                .foregroundStyle(Color.pickerSecondary)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 6)
+
+            if model.config.profiles.isEmpty {
+                Text("还没有模型，请先在设置里添加")
+                    .font(.system(size: 14))
+                    .foregroundStyle(Color.pickerSecondary)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+            } else if model.config.profiles.count > 8 {
+                ScrollView { modelRows }
+                    .frame(height: Self.rowHeight * 8)
+            } else {
+                modelRows
+            }
+
+            hairline.padding(.vertical, 6)
+            Button(action: onOpenSettings) {
+                HStack(spacing: 10) {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.pickerSecondary)
+                        .frame(width: 20)
+                    Text("模型设置…")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Color.pickerText)
+                    Spacer(minLength: 16)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 40)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 6)
+            .padding(.bottom, 6)
+        }
+        .frame(width: Self.listWidth, alignment: .leading)
+        .frame(minHeight: hasFlyouts ? Self.flyoutHeight : nil, alignment: .top)
+        .background(GeometryReader { geo in
+            Color.clear.onChange(of: geo.size.height, initial: true) { _, h in listHeight = h }
+        })
+        .modifier(PickerCardStyle())
+    }
+
+    private var hairline: some View {
+        Rectangle().fill(Color.white.opacity(0.09)).frame(height: 1)
+    }
+
+    private var modelRows: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(model.config.profiles) { profile in
+                modelRow(profile)
+            }
+        }
+    }
+
+    private func modelRow(_ profile: ProviderProfile) -> some View {
+        let selected = profile.id == model.config.selectedProfileID
+        let hasMenu = profile.kind == .openAIResponses
+        let detail = profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? profile.kind.displayName
+            : "\(profile.name) · \(profile.kind.displayName)"
+        return Button {
+            model.selectProfile(profile.id)
+            onClose()
+        } label: {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Text(modelPickerTitle(of: profile))
+                        .foregroundStyle(Color.pickerText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if hasMenu {
+                        Text(reasoningLevelLabel(profile.reasoningEffort))
+                            .foregroundStyle(Color.pickerSecondary)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                    }
+                }
+                .font(.system(size: 15))
+                Spacer(minLength: 8)
+                if hasMenu {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.pickerSecondary)
+                }
+                Image(systemName: "checkmark")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.pickerText)
+                    .frame(width: 14)
+                    .opacity(selected ? 1 : 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: Self.rowHeight)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(hoveredRowID == profile.id ? Color.pickerHover : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 6)
+        .accessibilityIdentifier("model-row-\(modelPickerTitle(of: profile))")
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: RowOffsetKey.self,
+                    value: [profile.id: geo.frame(in: .named(Self.popoverSpace)).minY]
+                )
+            }
+        )
+        .help(detail)
+        .onHover { hovering in
+            if hovering {
+                hoveredRowID = profile.id
+            } else if hoveredRowID == profile.id {
+                hoveredRowID = nil
+            }
+            guard hasMenu else {
+                if hovering {
+                    hoverToken += 1
+                    hoveredReasoningID = nil
+                }
+                return
+            }
+            if hovering { showReasoningFlyout(for: profile.id) } else { scheduleFlyoutHide() }
+        }
+    }
+
+    // MARK: Level 2
+
+    /// Reserves the flyout's column and draws the effort card level with the hovered row.
+    private var flyoutSlot: some View {
+        ZStack(alignment: .topLeading) {
+            Color.clear.frame(width: Self.flyoutWidth, height: 1)
+            if let profile = hoveredProfile {
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0).frame(height: flyoutOffset(for: profile))
+                    reasoningFlyout(for: profile)
+                }
+            }
+        }
+        .frame(width: Self.flyoutWidth, alignment: .topLeading)
+    }
+
+    /// Top of the flyout card sits on the hovered row.
     private func flyoutOffset(for profile: ProviderProfile) -> CGFloat {
-        max(0, (rowOffsets[profile.id] ?? 0) - 8)
+        let wanted = (rowOffsets[profile.id] ?? 0) - 6
+        return max(0, min(wanted, listHeight - Self.flyoutHeight))
     }
 
     private var hoveredProfile: ProviderProfile? {
@@ -962,125 +1144,30 @@ struct ComposerModelPopover: View {
         return model.config.profiles.first { $0.id == hoveredReasoningID }
     }
 
-    /// Every picker row as it is drawn: model name plus the gray level that follows it.
-    /// Rendered hidden to give all rows the width of the longest one.
-    private var modelRowLabels: [(name: String, level: String?)] {
-        model.config.profiles.map { profile in
-            (modelPickerTitle(of: profile),
-             profile.kind == .openAIResponses ? reasoningLevelLabel(profile.reasoningEffort) : nil)
-        }
-    }
-
-    @ViewBuilder
-    private func modelRowLabel(_ name: String, level: String?) -> some View {
-        HStack(spacing: 6) {
-            Text(name)
-                .font(.body.weight(.medium))
-            if let level {
-                Text(level)
-                    .font(.body)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .lineLimit(1)
-    }
-
-    private var modelRows: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            ForEach(model.config.profiles) { profile in
-                let selected = profile.id == model.config.selectedProfileID
-                let title = modelPickerTitle(of: profile)
-                let detail = profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    ? profile.kind.displayName
-                    : "\(profile.name) · \(profile.kind.displayName)"
-                Button {
-                    model.selectProfile(profile.id)
-                    onClose()
-                } label: {
-                    HStack(spacing: 8) {
-                        // Rows are measured against the widest "name + level" pair,
-                        // while each row draws its level right after the name.
-                        ZStack(alignment: .leading) {
-                            ForEach(Array(modelRowLabels.enumerated()), id: \.offset) { _, label in
-                                modelRowLabel(label.name, level: label.level).hidden()
-                            }
-                            modelRowLabel(title, level: profile.kind == .openAIResponses
-                                ? reasoningLevelLabel(profile.reasoningEffort) : nil)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                        Spacer(minLength: 20)
-                        if profile.kind == .openAIResponses {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        Image(systemName: "checkmark")
-                            .font(.callout.weight(.semibold))
-                            .opacity(selected ? 1 : 0)
-                    }
-                    .padding(.vertical, 7)
-                    .padding(.horizontal, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(hoveredRowID == profile.id ? Color.primary.opacity(0.08) : Color.clear)
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .background(
-                    GeometryReader { geo in
-                        Color.clear.preference(
-                            key: RowOffsetKey.self,
-                            value: [profile.id: geo.frame(in: .named(Self.popoverSpace)).minY]
-                        )
-                    }
-                )
-                .help(detail)
-                .onHover { hovering in
-                    if hovering {
-                        hoveredRowID = profile.id
-                    } else if hoveredRowID == profile.id {
-                        hoveredRowID = nil
-                    }
-                    guard profile.kind == .openAIResponses else {
-                        if hovering {
-                            hoverToken += 1
-                            hoveredReasoningID = nil
-                        }
-                        return
-                    }
-                    if hovering { showReasoningFlyout(for: profile.id) } else { scheduleFlyoutHide() }
-                }
-            }
-        }
-        .fixedSize(horizontal: true, vertical: false)
-    }
-
-    /// Second-level flyout: thinking depth (`reasoning.effort`) for a Responses profile.
+    /// Second-level card: thinking depth (`reasoning.effort`) for a Responses profile.
     private func reasoningFlyout(for profile: ProviderProfile) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text("思考级别")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 8)
-                .padding(.bottom, 6)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("思考级别")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color.pickerSecondary)
+                Spacer(minLength: 8)
+                Image(systemName: "info.circle")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.pickerSecondary)
+                    .help("对应 Responses 接口的 reasoning.effort；选“默认”则不发送该参数")
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 6)
             reasoningEffortRow(profile: profile, effort: nil, title: "默认", detail: "跟随模型自身默认级别（不发送参数）")
             ForEach(ReasoningEffort.allCases) { effort in
                 reasoningEffortRow(profile: profile, effort: effort, title: effort.displayName, detail: effort.menuDetail)
             }
+            Spacer().frame(height: 6)
         }
-        .padding(10)
-        .frame(width: 176, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.1))
-        )
-        .fixedSize(horizontal: true, vertical: false)
+        .frame(width: Self.flyoutWidth, alignment: .leading)
+        .modifier(PickerCardStyle())
         .onHover { inside in
             if inside { hoverToken += 1 } else { scheduleFlyoutHide() }
         }
@@ -1105,24 +1192,44 @@ struct ComposerModelPopover: View {
 
     private func reasoningEffortRow(profile: ProviderProfile, effort: ReasoningEffort?, title: String, detail: String) -> some View {
         let selected = profile.reasoningEffort == effort
-        return Button {
+        return EffortRow(title: title, detail: detail, selected: selected) {
             model.setReasoningEffort(effort, for: profile.id)
             model.selectProfile(profile.id)
             onClose()
-        } label: {
+        }
+    }
+}
+
+private struct EffortRow: View {
+    let title: String
+    let detail: String
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
             HStack(spacing: 8) {
                 Text(title)
-                    .font(.body)
+                    .font(.system(size: 15))
+                    .foregroundStyle(Color.pickerText)
                 Spacer(minLength: 12)
                 Image(systemName: "checkmark")
-                    .font(.callout.weight(.semibold))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.pickerText)
                     .opacity(selected ? 1 : 0)
             }
-            .padding(.vertical, 6)
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 10)
+            .frame(height: 40)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? Color.pickerSelected : (hovering ? Color.pickerHover : Color.clear))
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .padding(.horizontal, 6)
+        .onHover { hovering = $0 }
         .help(detail)
     }
 }

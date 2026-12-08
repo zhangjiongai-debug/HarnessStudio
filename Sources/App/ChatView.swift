@@ -204,7 +204,6 @@ struct ChatView: View {
     @State private var showGoalEditor = false
     @State private var showPermissionPicker = false
     @State private var showModelPicker = false
-    @State private var composerWidth: CGFloat = 800
     @State private var composerHeight: CGFloat = 120
 
     @State private var showDetails = false
@@ -265,8 +264,7 @@ struct ChatView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture { showModelPicker = false }
-                // The card's bottom edge sits right above the composer instead of a card-height
-                // above the button that opened it.
+                // composerHeight already ends at the divider above the input box, so no extra gap.
                 ComposerModelPopover(
                     onClose: { showModelPicker = false },
                     onOpenSettings: {
@@ -274,12 +272,11 @@ struct ChatView: View {
                         UserDefaults.standard.set("models", forKey: "settings.selectedTab")
                         openSettings()
                     },
-                    flyoutSide: composerWidth >= ComposerModelPopover.fullWidth + 40 ? .trailing : .leading
                 )
                 .environmentObject(model)
                 .fixedSize()
                 .padding(.trailing, 20)
-                .padding(.bottom, composerHeight + 8)
+                .padding(.bottom, composerHeight)
                 .transition(.opacity)
             }
         }
@@ -497,11 +494,6 @@ struct ChatView: View {
                     .padding(.trailing, 8)
             }
         }
-        .background(
-            GeometryReader { geo in
-                Color.clear.onChange(of: geo.size.width, initial: true) { _, w in composerWidth = w }
-            }
-        )
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 12)
@@ -941,7 +933,6 @@ struct ComposerModelPopover: View {
     /// Snapshot/testing hook: show the thinking-depth flyout for this profile immediately.
     var initialHoverReasoningID: UUID? = nil
     /// Which side of the list the effort card opens on (room is reserved so the list never jumps).
-    var flyoutSide: HorizontalEdge = .trailing
     /// Responses profile the pointer is on; its thinking-depth flyout sits beside the list.
     @State private var hoveredReasoningID: UUID?
     /// Row that currently draws the hover plate.
@@ -965,10 +956,12 @@ struct ComposerModelPopover: View {
     private var hasFlyouts: Bool { model.config.profiles.contains { $0.kind == .openAIResponses } }
 
     var body: some View {
-        HStack(alignment: .top, spacing: Self.gap) {
-            if flyoutSide == .leading, hasFlyouts { flyoutSlot }
+        // The effort card always opens on the LEFT of the model list. The list keeps its trailing
+        // edge next to the model button. The flyout lives in a column of zero layout width placed
+        // before the list, so it never shifts the list and is never clipped by an overlay.
+        HStack(alignment: .top, spacing: 0) {
+            flyoutColumn
             listCard
-            if flyoutSide == .trailing, hasFlyouts { flyoutSlot }
         }
         .coordinateSpace(name: Self.popoverSpace)
         .onPreferenceChange(RowOffsetKey.self) { rowOffsets = $0 }
@@ -1121,18 +1114,20 @@ struct ComposerModelPopover: View {
 
     // MARK: Level 2
 
-    /// Reserves the flyout's column and draws the effort card level with the hovered row.
-    private var flyoutSlot: some View {
-        ZStack(alignment: .topLeading) {
-            Color.clear.frame(width: Self.flyoutWidth, height: 1)
-            if let profile = hoveredProfile {
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0).frame(height: flyoutOffset(for: profile))
-                    reasoningFlyout(for: profile)
+    /// Zero-width column ending `gap` before the list's leading edge; the flyout hangs to its left.
+    private var flyoutColumn: some View {
+        Color.clear
+            .frame(width: 0)
+            .overlay(alignment: .topTrailing) {
+                if let profile = hoveredProfile {
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0).frame(height: flyoutOffset(for: profile))
+                        reasoningFlyout(for: profile)
+                    }
+                    .fixedSize()
+                    .padding(.trailing, Self.gap)
                 }
             }
-        }
-        .frame(width: Self.flyoutWidth, alignment: .topLeading)
     }
 
     /// Top of the flyout card sits on the hovered row.

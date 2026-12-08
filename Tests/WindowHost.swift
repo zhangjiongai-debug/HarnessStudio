@@ -232,7 +232,7 @@ enum HostRunner {
     static func runPicker() {
         let t: (Double, @escaping @MainActor () -> Void) -> Void = { d, f in DispatchQueue.main.asyncAfter(deadline: .now() + d) { MainActor.assumeIsolated { f() } } }
         // Card area (fractions): list column of the picker above the composer.
-        let card: (CGFloat, CGFloat, CGFloat, CGFloat) = (0.50, 0.44, 0.15, 0.40)
+        let card: (CGFloat, CGFloat, CGFloat, CGFloat) = (0.70, 0.44, 0.25, 0.40)
         var closed: [UInt8] = []
         t(2.5) {
             closed = regionBytes(card.0, card.1, card.2, card.3)
@@ -242,10 +242,10 @@ enum HostRunner {
         t(3.6) {
             capture("/tmp/harnessstudio-picker-open.png")
             check(isOpen(card, closed), "clicking the capsule opens the picker")
-            moveMouse(0.625, 0.598)                       // hover the OpenAI Responses row
+            moveMouse(0.824, 0.575)                       // hover the OpenAI Responses row
         }
         t(4.6) { capture("/tmp/harnessstudio-picker-hover.png") }
-        t(5.0) { clickAt(0.625, 0.723) }                   // choose the Kimi row
+        t(5.0) { clickAt(0.824, 0.715) }                   // choose the Kimi row
         t(6.0) {
             check(model?.selectedProfile?.model == "kimi-k2-0905-preview", "choosing a row selects that model (now: \(model?.selectedProfile?.model ?? "nil"))")
             check(!isOpen(card, closed), "picker closed after choosing a row")

@@ -561,23 +561,15 @@ struct ChatView: View {
 
     private var modelButton: some View {
         let profile = model.selectedProfile
-        // Width is the longest model name in the picker, not a fixed frame.
-        // A short selection stays trailing next to the chevron so the capsule
-        // doesn't grow empty space on both sides.
-        let labels = composerModelLabels
+        // Width follows the selected model only, so the capsule grows and shrinks with the pick.
         return Button {
             showPermissionPicker = false
             showModelPicker.toggle()
         } label: {
             HStack(spacing: 6) {
-                ZStack(alignment: .trailing) {
-                    ForEach(labels.indices, id: \.self) { idx in
-                        capsuleLabel(labels[idx]).hidden()
-                    }
-                    capsuleLabel(composerModelLabel(profile))
-                        .truncationMode(.middle)
-                }
-                .fixedSize(horizontal: true, vertical: false)
+                capsuleLabel(composerModelLabel(profile))
+                    .truncationMode(.middle)
+                    .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(.secondary)
@@ -617,26 +609,6 @@ struct ChatView: View {
                     .foregroundStyle(.secondary)
             }
         }
-    }
-
-    /// Model names currently shown in the picker. The button reserves the longest
-    /// of these so a short selection doesn't sit in a wide, empty capsule.
-    /// A Responses profile also reserves the widest thinking level ("默认"),
-    /// so switching effort doesn't resize the capsule.
-    private var composerModelLabels: [(name: String, level: String?)] {
-        var labels = model.config.profiles.map { profile -> (name: String, level: String?) in
-            (modelPickerTitle(of: profile),
-             profile.kind == .openAIResponses ? reasoningLevelLabel(profile.reasoningEffort) : nil)
-        }
-        let current = composerModelLabel(model.selectedProfile)
-        if let p = model.selectedProfile, p.kind == .openAIResponses {
-            labels.append((modelPickerTitle(of: p), reasoningLevelLabel(nil)))
-        }
-        if !labels.contains(where: { $0.name == current.name && $0.level == current.level }) {
-            labels.append(current)
-        }
-        if labels.isEmpty { labels = [("选择模型", nil)] }
-        return labels
     }
 
     @ViewBuilder
@@ -943,11 +915,10 @@ struct ComposerModelPopover: View {
     @State private var hoverToken = 0
     @State private var listHeight: CGFloat = 0
 
-    static let listWidth: CGFloat = 300
-    static let flyoutWidth: CGFloat = 216
+    /// The list hugs its widest row; this floor keeps short names from looking cramped.
+    static let minListWidth: CGFloat = 200
+    static let flyoutWidth: CGFloat = 180
     static let gap: CGFloat = 8
-    /// Space the picker needs to open both levels side by side.
-    static var fullWidth: CGFloat { listWidth + gap + flyoutWidth }
     private static let rowHeight: CGFloat = 44
     /// Effort card: header 35 + 5 rows x 40 + bottom 6. The list is never shorter, so the card always fits beside it.
     static let flyoutHeight: CGFloat = 35 + 5 * 40 + 6
@@ -980,7 +951,7 @@ struct ComposerModelPopover: View {
     private var listCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("模型")
-                .font(.system(size: 13))
+                .font(.subheadline)
                 .foregroundStyle(Color.pickerSecondary)
                 .padding(.horizontal, 16)
                 .padding(.top, 12)
@@ -988,12 +959,13 @@ struct ComposerModelPopover: View {
 
             if model.config.profiles.isEmpty {
                 Text("还没有模型，请先在设置里添加")
-                    .font(.system(size: 14))
+                    .font(.callout)
                     .foregroundStyle(Color.pickerSecondary)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
             } else if model.config.profiles.count > 8 {
                 ScrollView { modelRows }
+                    .frame(minWidth: Self.minListWidth)
                     .frame(height: Self.rowHeight * 8)
             } else {
                 modelRows
@@ -1007,7 +979,7 @@ struct ComposerModelPopover: View {
                         .foregroundStyle(Color.pickerSecondary)
                         .frame(width: 20)
                     Text("模型设置…")
-                        .font(.system(size: 15))
+                        .font(.callout)
                         .foregroundStyle(Color.pickerText)
                     Spacer(minLength: 16)
                 }
@@ -1019,7 +991,8 @@ struct ComposerModelPopover: View {
             .padding(.horizontal, 6)
             .padding(.bottom, 6)
         }
-        .frame(width: Self.listWidth, alignment: .leading)
+        .frame(minWidth: Self.minListWidth, alignment: .leading)
+        .fixedSize(horizontal: true, vertical: false)
         .frame(minHeight: hasFlyouts ? Self.flyoutHeight : nil, alignment: .top)
         .background(GeometryReader { geo in
             Color.clear.onChange(of: geo.size.height, initial: true) { _, h in listHeight = h }
@@ -1062,7 +1035,7 @@ struct ComposerModelPopover: View {
                             .layoutPriority(1)
                     }
                 }
-                .font(.system(size: 15))
+                .font(.callout)
                 Spacer(minLength: 8)
                 if hasMenu {
                     Image(systemName: "chevron.right")
@@ -1146,7 +1119,7 @@ struct ComposerModelPopover: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("思考级别")
-                    .font(.system(size: 13))
+                    .font(.subheadline)
                     .foregroundStyle(Color.pickerSecondary)
                 Spacer(minLength: 8)
                 Image(systemName: "info.circle")
@@ -1163,7 +1136,8 @@ struct ComposerModelPopover: View {
             }
             Spacer().frame(height: 6)
         }
-        .frame(width: Self.flyoutWidth, alignment: .leading)
+        .frame(minWidth: Self.flyoutWidth, alignment: .leading)
+        .fixedSize(horizontal: true, vertical: false)
         .modifier(PickerCardStyle())
         .onHover { inside in
             if inside { hoverToken += 1 } else { scheduleFlyoutHide() }
@@ -1208,7 +1182,7 @@ private struct EffortRow: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Text(title)
-                    .font(.system(size: 15))
+                    .font(.callout)
                     .foregroundStyle(Color.pickerText)
                 Spacer(minLength: 12)
                 Image(systemName: "checkmark")

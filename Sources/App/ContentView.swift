@@ -226,31 +226,25 @@ private struct SidebarActionHint: NSViewRepresentable {
 
         private func showHint() {
             guard hint == nil, !title.isEmpty, let window else { return }
-            let label = NSTextField(labelWithString: title)
-            label.font = .systemFont(ofSize: 12, weight: .medium)
-            label.textColor = .labelColor
-            label.sizeToFit()
-            let badge = NSView()
-            badge.wantsLayer = true
-            badge.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-            badge.layer?.borderColor = NSColor.separatorColor.cgColor
-            badge.layer?.borderWidth = 1
-            let height = label.frame.height + 8
-            badge.layer?.cornerRadius = height / 2
-            label.frame.origin = NSPoint(x: 8, y: 4)
-            badge.addSubview(label)
-            let size = NSSize(width: label.frame.width + 16, height: height)
+            let bubble = DockHintBubble(title: title)
+            let size = bubble.bounds.size
             let icon = convert(bounds, to: nil)
-            let frame = NSRect(x: icon.midX - size.width / 2, y: icon.maxY + 5, width: size.width, height: size.height)
+            let frame = NSRect(x: icon.midX - size.width / 2, y: icon.maxY + 2, width: size.width, height: size.height)
             let panel = NSPanel(contentRect: window.convertToScreen(frame), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
             panel.appearance = effectiveAppearance
             panel.isOpaque = false
             panel.backgroundColor = .clear
             panel.hasShadow = true
             panel.ignoresMouseEvents = true
-            panel.contentView = badge
+            panel.contentView = bubble
             hint = panel
+            // 淡入，接近系统 Dock 名称提示的出现方式。
+            panel.alphaValue = 0
             window.addChildWindow(panel, ordered: .above)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.15
+                panel.animator().alphaValue = 1
+            }
         }
 
         func hideHint() {
@@ -259,6 +253,52 @@ private struct SidebarActionHint: NSViewRepresentable {
             panel.orderOut(nil)
             hint = nil
         }
+    }
+}
+
+/// 仿 macOS 原生（Dock 名称）样式的提示气泡：深色圆角底 + 指向图标的小箭头 + 白色文字。
+private final class DockHintBubble: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private let arrowHeight: CGFloat = 6
+    private let horizontalPadding: CGFloat = 13
+    private let verticalPadding: CGFloat = 4.5
+
+    init(title: String) {
+        super.init(frame: .zero)
+        label.stringValue = title
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = .white
+        label.sizeToFit()
+        addSubview(label)
+        let size = NSSize(
+            width: ceil(label.frame.width) + horizontalPadding * 2,
+            height: ceil(label.frame.height) + verticalPadding * 2 + arrowHeight
+        )
+        setFrameSize(size)
+        label.frame.origin = NSPoint(
+            x: (size.width - label.frame.width) / 2,
+            y: arrowHeight + verticalPadding
+        )
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isOpaque: Bool { false }
+    override var intrinsicContentSize: NSSize { bounds.size }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let bodyRect = NSRect(x: 0, y: arrowHeight, width: bounds.width, height: bounds.height - arrowHeight)
+        let path = NSBezierPath(roundedRect: bodyRect, xRadius: 6, yRadius: 6)
+        // 底部居中的小箭头指向下方图标；向上多画 1pt 避免与圆角底边产生接缝。
+        let tipX = bounds.midX
+        let arrow = NSBezierPath()
+        arrow.move(to: NSPoint(x: tipX - 7, y: arrowHeight + 1))
+        arrow.line(to: NSPoint(x: tipX, y: 0))
+        arrow.line(to: NSPoint(x: tipX + 7, y: arrowHeight + 1))
+        arrow.close()
+        path.append(arrow)
+        NSColor(white: 0.16, alpha: 0.96).setFill()
+        path.fill()
     }
 }
 

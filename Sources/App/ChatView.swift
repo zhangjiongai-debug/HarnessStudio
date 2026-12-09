@@ -462,7 +462,36 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // 工作区选择条在输入框卡片外面，紧贴卡片上沿。
             workspaceBar
+            composerCard
+        }
+        .padding(.horizontal, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 12)
+        .background(
+            GeometryReader { geo in
+                Color.clear.onChange(of: geo.size.height, initial: true) { _, h in composerHeight = h }
+            }
+        )
+        .background(WindowReader(box: windowBox))
+        .onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in handleDrop(providers) }
+        .onAppear {
+            slashMenu.input = $input
+            slashMenu.focusComposer = { composerFocused = true }
+            slashMenu.onExecute = { runSlashCommand($0) }
+            slashMenu.sync(for: input)
+            installPasteMonitor()
+            // 新会话尚未选择工作区时，自动弹出工作区列表提醒用户先选择。
+            if !session.isWorkspaceAssigned { showWorkspacePicker = true }
+        }
+        .onChange(of: input) { _, newValue in slashMenu.sync(for: newValue) }
+        .onDisappear { removePasteMonitor() }
+    }
+
+    /// 输入框卡片（工作区选择条在卡片外面、上方）。
+    private var composerCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
             if !attachments.isEmpty {
                 attachmentStrip
                     .padding(.horizontal, 12)
@@ -529,27 +558,6 @@ struct ChatView: View {
                     .padding(.trailing, 8)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 12)
-        .background(
-            GeometryReader { geo in
-                Color.clear.onChange(of: geo.size.height, initial: true) { _, h in composerHeight = h }
-            }
-        )
-        .background(WindowReader(box: windowBox))
-        .onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in handleDrop(providers) }
-        .onAppear {
-            slashMenu.input = $input
-            slashMenu.focusComposer = { composerFocused = true }
-            slashMenu.onExecute = { runSlashCommand($0) }
-            slashMenu.sync(for: input)
-            installPasteMonitor()
-            // 新会话尚未选择工作区时，自动弹出工作区列表提醒用户先选择。
-            if !session.isWorkspaceAssigned { showWorkspacePicker = true }
-        }
-        .onChange(of: input) { _, newValue in slashMenu.sync(for: newValue) }
-        .onDisappear { removePasteMonitor() }
     }
 
     /// 输入框上方的工作区选择条：显示当前会话的工作区，点开后向上弹出工作区列表。
@@ -569,7 +577,6 @@ struct ChatView: View {
                         .font(.callout.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .frame(maxWidth: 260, alignment: .leading)
                     Image(systemName: "chevron.up")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(assigned ? Color.secondary : Color.orange.opacity(0.8))
@@ -598,8 +605,7 @@ struct ChatView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
+        .padding(.bottom, 5)
     }
 
     private var permissionMode: PermissionMode { model.config.settings.permissionMode }

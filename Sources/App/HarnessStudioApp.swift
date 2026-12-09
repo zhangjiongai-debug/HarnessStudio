@@ -120,7 +120,7 @@ struct HarnessStudioApp: App {
                 Button("检查更新…") { appDelegate.updaterController.checkForUpdates(nil) }
             }
             CommandGroup(replacing: .newItem) {
-                Button("新建会话") { model.newSession() }.keyboardShortcut("n", modifiers: .command)
+                Button("新建会话") { model.newSessionAwaitingWorkspace() }.keyboardShortcut("n", modifiers: .command)
                 Button("复制当前会话") { if let id = model.selectedSessionID { model.duplicateSession(id) } }
                     .keyboardShortcut("d", modifiers: [.command, .shift])
                 Divider()

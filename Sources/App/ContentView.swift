@@ -412,7 +412,7 @@ struct SidebarView: View {
         List(selection: $model.selectedSessionID) {
             // 新建会话放在左栏最上方，工作区列表整体下移。
             Section {
-                Button { model.newSession() } label: {
+                Button { model.newSessionAwaitingWorkspace() } label: {
                     // Label 的图标会被 accentColor 染成蓝色；改用显式 HStack，
                     // 与其他侧栏行图标保持同一灰白色。
                     HStack(spacing: 8) {
@@ -750,11 +750,15 @@ struct NewWorkspaceSheet: View {
         .padding(20)
         .frame(width: 380)
         .onAppear { nameFocused = true }
+        .onDisappear { model.pendingWorkspaceSessionID = nil }
     }
 
     private func create() {
         do {
-            _ = try model.createWorkspace(named: name, select: true)
+            // 从「选择工作区」弹层新建时，工作区直接绑给等待中的会话，不再另建一个空会话。
+            let pendingAssignment = model.pendingWorkspaceSessionID != nil
+            let url = try model.createWorkspace(named: name, select: !pendingAssignment)
+            model.assignPendingWorkspace(url.path)
             dismiss()
         } catch {
             submitError = error.localizedDescription

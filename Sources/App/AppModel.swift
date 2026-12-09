@@ -168,6 +168,9 @@ final class AppModel: ObservableObject {
     @Published var stateVersion = 0
     @Published var lastError: String?
     @Published var showNewWorkspaceSheet = false
+    /// 从输入框上方的「选择工作区」弹层里点「新建工作区」时，记住尚未选定工作区的会话；
+    /// 新工作区创建完成后自动绑定到该会话。
+    var pendingWorkspaceSessionID: UUID?
     private(set) var harnesses: [String: Harness] = [:]
     private var isSwitchingWorkspace = false
     private var hasLoadedSessions = false
@@ -544,7 +547,8 @@ final class AppModel: ObservableObject {
     func sessions(in workspacePath: String) -> [SessionController] {
         let norm = WorkspaceRegistry.normalize(workspacePath)
         return sessions
-            .filter { $0.workspacePath == norm }
+            // 只按会话自身记录的工作区归类；尚未选择工作区的新会话不属于任何工作区。
+            .filter { $0.record.workspacePath.map(WorkspaceRegistry.normalize) == norm }
             .sorted { lhs, rhs in
                 if lhs.record.updatedAt != rhs.record.updatedAt {
                     return lhs.record.updatedAt > rhs.record.updatedAt
@@ -598,6 +602,7 @@ final class AppModel: ObservableObject {
 
     @discardableResult
     func newSession(title: String = "新会话", in workspacePath: String? = nil, select: Bool = true) -> SessionController {
+        discardUnassignedNewSessions(keeping: nil)
         let ws = WorkspaceRegistry.normalize(workspacePath ?? config.workspacePath)
         if !config.workspaces.contains(ws) {
             config.workspaces.append(ws)
@@ -625,6 +630,63 @@ final class AppModel: ObservableObject {
         }
         bump()
         return s
+    }
+
+    /// 新建一个「尚未选择工作区」的会话：输入框上方会提示先选择工作区，选定前不能发送。
+    @discardableResult
+    func newSessionAwaitingWorkspace() -> SessionController {
+        discardUnassignedNewSessions(keeping: nil)
+        // 会话在选定工作区前没有自己的 Harness；先用当前工作区占位，发送会被 SessionController 拦截。
+        _ = harness(for: config.workspacePath)
+        var r = SessionRecord()
+        r.title = "新会话"
+        r.workspacePath = nil
+        let s = SessionController(record: r, app: self)
+        sessions.insert(s, at: 0)
+        selectedSessionID = s.id
+        bump()
+        return s
+    }
+
+    /// 把会话绑定到工作区：用于尚未选定工作区的新会话，或把已有会话切换到另一个工作区。
+    @discardableResult
+    func assign(workspacePath: String, to session: SessionController) -> Bool {
+        guard !session.isRunning else { return false }
+        let norm = WorkspaceRegistry.normalize(workspacePath)
+        guard config.workspaces.contains(norm) else { return false }
+        if session.record.workspacePath == norm { return true }
+        session.record.workspacePath = norm
+        session.attach(harness: harness(for: norm))
+        session.save()
+        if selectedSessionID == session.id {
+            config.workspacePath = norm
+            saveConfig()
+        }
+        bump()
+        return true
+    }
+
+    /// 新建工作区完成后，把它绑定到之前等待选择工作区的会话上。
+    func assignPendingWorkspace(_ path: String) {
+        defer { pendingWorkspaceSessionID = nil }
+        guard let id = pendingWorkspaceSessionID,
+              let session = sessions.first(where: { $0.id == id }),
+              session.record.workspacePath == nil else { return }
+        if assign(workspacePath: path, to: session) {
+            selectedSessionID = session.id
+        }
+    }
+
+    /// 丢弃仍未选择工作区、且从未使用过的「新会话」，避免它们在会话列表里堆积。
+    private func discardUnassignedNewSessions(keeping keepID: UUID?) {
+        let doomed = sessions.filter { $0.record.workspacePath == nil && $0.id != keepID && $0.isUnusedNewSession }
+        guard !doomed.isEmpty else { return }
+        let doomedIDs = Set(doomed.map(\.id))
+        for session in doomed { session.stop() }
+        sessions.removeAll { doomedIDs.contains($0.id) }
+        if let selected = selectedSessionID, doomedIDs.contains(selected) {
+            selectedSessionID = sessions.first?.id
+        }
     }
 
     /// Removes pristine "新会话" rows in `workspacePath`, except `keepID`.
@@ -747,6 +809,8 @@ final class SessionController: ObservableObject, Identifiable {
     private var runTask: Task<Void, Never>?
 
     let id: UUID
+    /// 尚未选择工作区的新会话：record.workspacePath 为 nil，选定前不允许发送。
+    var isWorkspaceAssigned: Bool { record.workspacePath != nil }
     var workspacePath: String { WorkspaceRegistry.normalize(record.workspacePath ?? app.config.workspacePath) }
     var sessionHarness: Harness { app.harness(for: workspacePath) }
 
@@ -764,8 +828,10 @@ final class SessionController: ObservableObject, Identifiable {
 
     init(record: SessionRecord, app: AppModel) {
         var normalizedRecord = record
+        // workspacePath == nil 表示尚未选择工作区的新会话：先用当前工作区占位（创建 Harness/Runner），
+        // 选定工作区后再通过 attach(_:) 重新绑定。
         let ws = WorkspaceRegistry.normalize(record.workspacePath ?? app.config.workspacePath)
-        normalizedRecord.workspacePath = ws
+        normalizedRecord.workspacePath = record.workspacePath == nil ? nil : ws
         self.id = normalizedRecord.id
         self.record = normalizedRecord
         self.app = app
@@ -839,6 +905,8 @@ final class SessionController: ObservableObject, Identifiable {
 
     /// 持久化会话内容，但不改写活动时间戳（批量 save 时不破坏左栏顺序）。
     func persist() {
+        // 尚未选择工作区的空会话不落盘：它只是一个等待选择的临时会话。
+        guard record.workspacePath != nil else { return }
         record.messages = runner.messages
         let e = JSONEncoder()
         try? e.encode(record).write(to: app.sessionsDir.appendingPathComponent("\(record.id.uuidString).json"), options: .atomic)
@@ -852,6 +920,7 @@ final class SessionController: ObservableObject, Identifiable {
     /// Returns false when nothing was accepted, so the composer keeps its draft.
     @discardableResult
     func send(_ text: String, images: [ImageRef] = []) -> Bool {
+        guard isWorkspaceAssigned else { return false }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty || !images.isEmpty else { return false }
         if images.isEmpty && t.hasPrefix("/") && handleCommand(t) { return true }
@@ -865,13 +934,15 @@ final class SessionController: ObservableObject, Identifiable {
     }
 
     func enqueue(_ text: String) {
+        guard isWorkspaceAssigned else { return }
         let input = UserInput(text: text)
         if isRunning { queued.append(input) } else { start(input) }
     }
 
-    func continueRun() { if !isRunning { start(nil) } }
+    func continueRun() { if !isRunning && isWorkspaceAssigned { start(nil) } }
 
     private func start(_ input: UserInput?) {
+        guard isWorkspaceAssigned else { return }
         app.applyProvider()
         // 一次新的运行开始即视为最近活动：左栏把该会话排到最上面。
         markActivity()

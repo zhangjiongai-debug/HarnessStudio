@@ -204,6 +204,7 @@ struct ChatView: View {
     @State private var showGoalEditor = false
     @State private var showPermissionPicker = false
     @State private var showModelPicker = false
+    @State private var showWorkspacePicker = false
     @State private var composerHeight: CGFloat = 120
 
     @State private var showDetails = false
@@ -249,7 +250,9 @@ struct ChatView: View {
             composer
         }
         .overlay(alignment: .bottomTrailing) { modelPickerLayer }
+        .overlay(alignment: .bottomLeading) { workspacePickerLayer }
         .animation(.easeOut(duration: 0.12), value: showModelPicker)
+        .animation(.easeOut(duration: 0.12), value: showWorkspacePicker)
         .navigationTitle(session.record.title)
         .navigationSubtitle(showDetails ? subtitle : "")
         .sheet(isPresented: $showGoalEditor) { goalEditor }
@@ -276,6 +279,37 @@ struct ChatView: View {
                 .environmentObject(model)
                 .fixedSize()
                 .padding(.trailing, 20)
+                .padding(.bottom, composerHeight)
+                .transition(.opacity)
+            }
+        }
+    }
+
+    /// 工作区选择器：从输入框上方的「选择工作区」向上弹出的深色卡片。
+    @ViewBuilder
+    private var workspacePickerLayer: some View {
+        if showWorkspacePicker {
+            ZStack(alignment: .bottomLeading) {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { showWorkspacePicker = false }
+                ComposerWorkspacePopover(
+                    selectedWorkspace: session.isWorkspaceAssigned ? session.workspacePath : nil,
+                    onSelect: { ws in
+                        showWorkspacePicker = false
+                        _ = model.assign(workspacePath: ws, to: session)
+                    },
+                    onCreateWorkspace: {
+                        showWorkspacePicker = false
+                        if !session.isWorkspaceAssigned {
+                            model.pendingWorkspaceSessionID = session.id
+                        }
+                        model.showNewWorkspaceSheet = true
+                    },
+                    onClose: { showWorkspacePicker = false }
+                )
+                .environmentObject(model)
+                .padding(.leading, 20)
                 .padding(.bottom, composerHeight)
                 .transition(.opacity)
             }
@@ -366,7 +400,7 @@ struct ChatView: View {
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("HarnessStudio").font(.largeTitle.bold())
-            Text("工作区：\(session.workspacePath)").foregroundStyle(.secondary)
+            Text("工作区：\(session.isWorkspaceAssigned ? session.workspacePath : "未选择（请点击输入框上方的「选择工作区」）")").foregroundStyle(.secondary)
             Text("直接输入任务即可。可用命令：").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
                 Text("/goal <完成条件>　设定目标，由独立评估器判断是否完成")
@@ -428,6 +462,7 @@ struct ChatView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 0) {
+            workspaceBar
             if !attachments.isEmpty {
                 attachmentStrip
                     .padding(.horizontal, 12)
@@ -510,9 +545,61 @@ struct ChatView: View {
             slashMenu.onExecute = { runSlashCommand($0) }
             slashMenu.sync(for: input)
             installPasteMonitor()
+            // 新会话尚未选择工作区时，自动弹出工作区列表提醒用户先选择。
+            if !session.isWorkspaceAssigned { showWorkspacePicker = true }
         }
         .onChange(of: input) { _, newValue in slashMenu.sync(for: newValue) }
         .onDisappear { removePasteMonitor() }
+    }
+
+    /// 输入框上方的工作区选择条：显示当前会话的工作区，点开后向上弹出工作区列表。
+    private var workspaceBar: some View {
+        let assigned = session.isWorkspaceAssigned
+        let name = assigned ? URL(fileURLWithPath: session.workspacePath).lastPathComponent : "选择工作区"
+        return HStack(spacing: 8) {
+            Button {
+                showModelPicker = false
+                showPermissionPicker = false
+                showWorkspacePicker.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 12, weight: .medium))
+                    Text(name)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 260, alignment: .leading)
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(assigned ? Color.secondary : Color.orange.opacity(0.8))
+                }
+                .foregroundStyle(assigned ? Color.primary : Color.orange)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(assigned ? Color.primary.opacity(0.06) : Color.orange.opacity(0.12))
+                )
+                .overlay(
+                    Capsule().strokeBorder(assigned ? Color.clear : Color.orange.opacity(0.35))
+                )
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(assigned ? "工作区：\(session.workspacePath)\n点击切换" : "请先选择工作区")
+            .accessibilityIdentifier("composer-workspace-button")
+
+            if !assigned {
+                Text("发送前需先选择工作区")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 8)
     }
 
     private var permissionMode: PermissionMode { model.config.settings.permissionMode }
@@ -639,6 +726,10 @@ struct ChatView: View {
     }
 
     private func submit() {
+        guard session.isWorkspaceAssigned else {
+            showWorkspacePicker = true
+            return
+        }
         _ = submit(input, images: attachments)
     }
 
@@ -653,6 +744,10 @@ struct ChatView: View {
     /// Menu selection runs complete commands immediately. The one exception is
     /// /goal, which fills the template so the goal condition can be typed first.
     private func runSlashCommand(_ command: SlashCommand) {
+        guard session.isWorkspaceAssigned else {
+            showWorkspacePicker = true
+            return
+        }
         guard !command.needsArgument else {
             input = command.insertion
             composerFocused = true
@@ -893,6 +988,148 @@ private extension Color {
     static let pickerSecondary = Color(white: 0.56)
     static let pickerHover = Color.white.opacity(0.08)
     static let pickerSelected = Color.white.opacity(0.11)
+}
+
+/// 工作区选择器：从输入框上方按钮向上弹出的深色卡片（搜索 + 新建工作区 + 工作区列表）。
+struct ComposerWorkspacePopover: View {
+    @EnvironmentObject var model: AppModel
+    var selectedWorkspace: String?
+    var onSelect: (String) -> Void
+    var onCreateWorkspace: () -> Void
+    var onClose: () -> Void
+
+    @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
+
+    private static let rowHeight: CGFloat = 36
+    private static let maxVisibleRows = 8
+
+    private var filteredWorkspaces: [String] {
+        let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return model.config.workspaces }
+        return model.config.workspaces.filter {
+            URL(fileURLWithPath: $0).lastPathComponent.localizedCaseInsensitiveContains(keyword)
+                || $0.localizedCaseInsensitiveContains(keyword)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            searchField
+            hairline.padding(.vertical, 6)
+            newWorkspaceRow
+            hairline.padding(.vertical, 6)
+            workspaceList
+        }
+        .padding(14)
+        .frame(width: 320)
+        .modifier(PickerCardStyle())
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var hairline: some View {
+        Rectangle().fill(Color.white.opacity(0.09)).frame(height: 1)
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13))
+                .foregroundStyle(Color.pickerSecondary)
+            TextField("搜索工作区", text: $searchText)
+                .textFieldStyle(.plain)
+                .font(.callout)
+                .foregroundStyle(Color.pickerText)
+                .focused($searchFocused)
+                .onExitCommand { onClose() }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.white.opacity(0.06))
+        )
+        .padding(.bottom, 4)
+        .onAppear { searchFocused = true }
+    }
+
+    private var newWorkspaceRow: some View {
+        Button(action: onCreateWorkspace) {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.pickerSecondary)
+                    .frame(width: 20)
+                Text("新建工作区")
+                    .font(.callout)
+                    .foregroundStyle(Color.pickerText)
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: Self.rowHeight)
+            .contentShape(Rectangle())
+            .hoverFill(RoundedRectangle(cornerRadius: 7, style: .continuous), opacity: 0.08)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private var workspaceList: some View {
+        let workspaces = filteredWorkspaces
+        if workspaces.isEmpty {
+            Text(searchText.trimmingCharacters(in: .whitespaces).isEmpty ? "还没有工作区" : "没有匹配的工作区")
+                .font(.callout)
+                .foregroundStyle(Color.pickerSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+        } else if workspaces.count > Self.maxVisibleRows {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(workspaces, id: \.self) { workspaceRow($0) }
+                }
+            }
+            .frame(height: Self.rowHeight * CGFloat(Self.maxVisibleRows))
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(workspaces, id: \.self) { workspaceRow($0) }
+            }
+        }
+    }
+
+    private func workspaceRow(_ ws: String) -> some View {
+        let selected = selectedWorkspace.map { WorkspaceRegistry.normalize($0) } == WorkspaceRegistry.normalize(ws)
+        return Button {
+            onSelect(ws)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: selected ? "folder.fill" : "folder")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(selected ? Color.white : Color.pickerSecondary)
+                    .frame(width: 20)
+                Text(URL(fileURLWithPath: ws).lastPathComponent)
+                    .font(.callout)
+                    .foregroundStyle(Color.pickerText)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 8)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.white)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: Self.rowHeight)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(selected ? Color.pickerSelected : .clear)
+            )
+            .hoverFill(RoundedRectangle(cornerRadius: 7, style: .continuous), opacity: 0.08)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(ws)
+    }
 }
 
 /// Model picker, drawn as a dark custom card above the composer (not a system popover, which

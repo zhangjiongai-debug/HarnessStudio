@@ -163,6 +163,12 @@ struct SnapshotTests {
         UserDefaults.standard.removeObject(forKey: "sidebar.expandedSessionLists")
         let quant = WorkspaceRegistry.normalize(workspacesRoot.appendingPathComponent("quant-lab").path)
         _ = model.newSession(title: "生成 30×30×150 mm 模型", in: quant, select: false)
+        // 新会话尚未选择工作区：输入框上方提示选择，并自动向上弹出工作区列表（含新建工作区）。
+        let pendingSession = model.newSessionAwaitingWorkspace()
+        snapshot(ChatView(session: pendingSession).environmentObject(model), size: CGSize(width: 1100, height: 760), path: "/tmp/harnessstudio-workspace-picker.png")
+        _ = model.assign(workspacePath: radar, to: pendingSession)
+        snapshot(ChatView(session: pendingSession).environmentObject(model), size: CGSize(width: 1100, height: 760), path: "/tmp/harnessstudio-workspace-assigned.png")
+        model.deleteSession(pendingSession.id)
         snapshot(NewWorkspaceSheet().environmentObject(model), size: CGSize(width: 420, height: 200), path: "/tmp/harnessstudio-new-workspace.png")
         _ = try? model.harness.cron.schedule(cron: "*/5 * * * *", prompt: "抓取彭博与路透公开快讯，筛选重要异动发飞书", mode: .isolated)
         mock.handler = { _ in MockProvider.text("本轮新增 3 条快讯，1 条 P1 已推送飞书。") }
@@ -181,7 +187,6 @@ struct SnapshotTests {
         _ = model.harness.team.requestShutdown("alice")
         for _ in 0..<60 { if model.harness.team.teammates["alice"]?.info.status == "stopped" { break }; try? await Task.sleep(nanoseconds: 50_000_000) }
         print("messages: \(session.record.messages.count), todos: \(session.record.todos.count), tasks: \(model.harness.tasks.list().count), workspaces: \(model.config.workspaces.count)")
-
         // Regression: newest-first order must survive activity bumps and bulk persistence.
         // 放在所有快照之后，避免改写会话状态污染截图。
         let orderBefore = model.sessions(in: radar).map(\.record.title)
@@ -203,6 +208,14 @@ struct SnapshotTests {
         renamed.persist()
         let afterRename = model.sessions(in: radar).map(\.record.title)
         print("CHECK rename keeps order: \(afterRename.first == oldest.record.title ? "PASS" : "FAIL") \(afterRename)")
+        // 新会话 → 选择工作区弹层 → 新建工作区：新工作区应直接绑定到该会话，且不多建空会话。
+        let pending = model.newSessionAwaitingWorkspace()
+        model.pendingWorkspaceSessionID = pending.id
+        let createdURL = (try? model.createWorkspace(named: "assign-check", select: false)) ?? model.workspacesRoot.appendingPathComponent("assign-check")
+        model.assignPendingWorkspace(createdURL.path)
+        let assignedPath = pending.record.workspacePath.map(WorkspaceRegistry.normalize)
+        print("CHECK pending workspace assign: \(assignedPath == WorkspaceRegistry.normalize(createdURL.path) && model.selectedSessionID == pending.id ? "PASS" : "FAIL")")
+        model.deleteSession(pending.id)
         model.shutdownAll()
         try? FileManager.default.removeItem(at: root)
         exit(0)

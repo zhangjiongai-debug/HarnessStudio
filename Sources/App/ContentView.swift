@@ -353,7 +353,7 @@ struct SidebarView: View {
                     .font(.system(size: 14))
                     .frame(width: 17)
                     .accessibilityHidden(true)
-                Text("设置")
+                Text("Settings")
                 Spacer(minLength: 0)
             }
             .foregroundStyle(SidebarRowText.color(emphasized: settingsHovered))
@@ -363,7 +363,7 @@ struct SidebarView: View {
             .background(HoverTracker(hovering: $settingsHovered))
         }
         .buttonStyle(.plain)
-        .help("设置（⌘,）")
+        .help("Settings（⌘,）")
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
     }

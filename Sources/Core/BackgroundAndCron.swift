@@ -282,6 +282,12 @@ final class CronScheduler {
         Set(runs.filter { $0.status == "running" }.map(\.jobID))
     }
 
+    /// Jobs that still count as active: enabled ones plus any that are running right now
+    /// (a job can be disabled while its current run is still in flight).
+    var activeJobs: [CronJob] {
+        jobs.filter { $0.enabled || isRunning($0.id) }
+    }
+
     func isRunning(_ jobID: String) -> Bool {
         runs.contains { $0.jobID == jobID && $0.status == "running" }
     }

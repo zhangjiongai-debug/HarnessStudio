@@ -1587,6 +1587,13 @@ struct CoreTests {
         check(!h.cron.isRunning(isoJob.id) && h.cron.runs.first(where: { $0.id == run2ID })?.status == "cancelled", "Cron disable: also stops in-flight run")
         check(h.cron.jobs.first(where: { $0.id == isoJob.id })?.enabled == false, "Cron disable: job marked disabled and retained")
 
+        // Sidebar badge counts only enabled jobs, plus disabled ones whose run is still in flight.
+        check(h.cron.activeJobs.count == 1, "Cron badge: disabled job is excluded from the active count")
+        let ghostRun = h.cron.beginRun(for: isoJob)
+        check(h.cron.activeJobs.count == 2, "Cron badge: disabled job still counts while its run is in flight")
+        h.cron.finishRun(ghostRun, status: "cancelled", summary: "")
+        check(h.cron.activeJobs.count == 1, "Cron badge: finished run no longer keeps a disabled job active")
+
         // Real async dispatchCron + stopCronRun preserves manual-stop summary and never clobbers an immediate re-trigger.
         _ = h.setCronEnabled(isoJob.id, enabled: true)
         var asyncCall = 0

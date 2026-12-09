@@ -448,11 +448,12 @@ final class AppModel: ObservableObject {
 
     func workspaceCronCount(_ path: String) -> Int {
         let norm = WorkspaceRegistry.normalize(path)
-        if let h = harnesses[norm] { return h.cron.jobs.count }
+        if let h = harnesses[norm] { return h.cron.activeJobs.count }
         let url = URL(fileURLWithPath: norm).appendingPathComponent(".scheduled_tasks.json")
         guard let data = try? Data(contentsOf: url) else { return 0 }
         let d = JSONDecoder(); d.dateDecodingStrategy = .iso8601
-        return ((try? d.decode([CronJob].self, from: data)) ?? []).count
+        // No harness for this workspace yet, so no run can be in flight: count enabled jobs only.
+        return ((try? d.decode([CronJob].self, from: data)) ?? []).filter(\.enabled).count
     }
 
     func shutdownAll() {

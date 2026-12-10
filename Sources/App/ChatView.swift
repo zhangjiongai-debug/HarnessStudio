@@ -1031,6 +1031,8 @@ private struct PickerCardStyle: ViewModifier {
 private extension Color {
     static let pickerText = Color.white
     static let pickerSecondary = Color(white: 0.56)
+    /// Balance text next to a model name: lighter (dimmer) than the secondary gray.
+    static let pickerBalance = Color(white: 0.42)
     static let pickerHover = Color.white.opacity(0.08)
     static let pickerSelected = Color.white.opacity(0.11)
 }
@@ -1208,6 +1210,11 @@ struct ComposerModelPopover: View {
     private static let popoverSpace = "composerModelPopover"
 
     var body: some View {
+        popoverBody
+            .onAppear { model.balances.refresh(profiles: model.config.profiles) }
+    }
+
+    private var popoverBody: some View {
         // The effort card always opens on the LEFT of the model list, aligned so its bottom edge
         // never drops below the list's bottom edge (which hugs the model button). The flyout lives
         // in a zero-width column before the list so it never shifts the list or gets clipped.
@@ -1315,6 +1322,7 @@ struct ComposerModelPopover: View {
                             .lineLimit(1)
                             .layoutPriority(1)
                     }
+                    PickerBalanceLabel(profile: profile, store: model.balances)
                 }
                 .font(.callout)
                 Spacer(minLength: 8)
@@ -1497,6 +1505,45 @@ private struct EffortRow: View {
         .padding(.horizontal, 6)
         .onHover { hovering = $0 }
         .help(detail)
+    }
+}
+
+/// Dimmed balance next to a model name. Nothing for vendors without balance support.
+fileprivate struct PickerBalanceLabel: View {
+    let profile: ProviderProfile
+    @ObservedObject var store: BalanceStore
+
+    var body: some View {
+        // DeepSeek / MiniMax / GLM without an API key yet: nothing to say (the model can't be used either).
+        if let state = store.state(for: profile), let text = balanceText(state),
+           !(state == .notConfigured && BalanceProvider.detect(profile: profile)?.usesModelKey == true) {
+            Text(text)
+                .help(balanceHelp(state))
+                .font(.system(size: 12))
+                .foregroundStyle(Color.pickerBalance)
+                .lineLimit(1)
+                .layoutPriority(1)
+                .accessibilityIdentifier("model-balance-\(modelPickerTitle(of: profile))")
+        }
+    }
+}
+
+fileprivate func balanceText(_ state: BalanceState) -> String? {
+    switch state {
+    case .notConfigured: return "未配置余额"
+    case .loading: return "…"
+    case .ok(let r): return r.display
+    case .failed: return "—"
+    }
+}
+
+/// Tooltip with the details (breakdown, error, or what to configure).
+fileprivate func balanceHelp(_ state: BalanceState) -> String {
+    switch state {
+    case .notConfigured: return "在 设置 › 模型 中填写余额查询凭证后即可显示余额"
+    case .loading: return "正在查询余额…"
+    case .ok(let r): return "余额 " + r.display + (r.note.map { "\n\($0)" } ?? "")
+    case .failed(let msg): return "余额查询失败：\(msg)"
     }
 }
 

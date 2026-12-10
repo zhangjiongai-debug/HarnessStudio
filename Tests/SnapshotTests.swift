@@ -121,6 +121,26 @@ struct SnapshotTests {
             .environmentObject(model).padding(.leading, ComposerModelPopover.flyoutWidth + ComposerModelPopover.gap + 28).padding(28).background(Color(white: 0.09)), size: CGSize(width: 1000, height: 520), path: "/tmp/harnessstudio-model-reasoning.png")
         snapshot(ChatView(session: session, initialShowModelPicker: true, initialHoverReasoningID: responsesProfile.id)
             .environmentObject(model).frame(width: 1000, height: 720), size: CGSize(width: 1000, height: 720), path: "/tmp/harnessstudio-chat-model-popover.png")
+        // Balances next to model names (dimmed): DeepSeek ok, MiniMax loading, Qwen not configured, xAI ok, GLM failed.
+        do {
+            let saved = model.config.profiles
+            var ds = ProviderProfile.presets[0]; ds.model = "deepseek-v4-pro"
+            let mm = ProviderProfile(name: "MiniMax", kind: .anthropic, baseURL: "https://api.minimax.cn/anthropic", model: "MiniMax-M2.7")
+            let qw = ProviderProfile(name: "千问", kind: .openAICompatible, baseURL: "https://ws-1.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", model: "qwen3-max")
+            let xa = ProviderProfile(name: "xAI", kind: .openAICompatible, baseURL: "https://api.x.ai/v1", model: "grok-4")
+            let gl = ProviderProfile(name: "GLM", kind: .openAICompatible, baseURL: "https://open.bigmodel.cn/api/paas/v4", model: "glm-5")
+            let ge = ProviderProfile(name: "Neon", kind: .openAICompatible, baseURL: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3-pro")
+            model.config.profiles = [ds, mm, qw, xa, gl, ge, responsesProfile]
+            model.balances.setStatesForPreview([
+                ds.id: .ok(BalanceResult(amounts: [BalanceAmount(currency: "CNY", value: "110.00")], note: nil)),
+                mm.id: .loading, qw.id: .notConfigured,
+                xa.id: .ok(BalanceResult(amounts: [BalanceAmount(currency: "USD", value: "4.18")], note: nil)),
+                gl.id: .failed("密钥无效或已失效（401）"),
+            ])
+            snapshot(ComposerModelPopover(onClose: {}, onOpenSettings: {})
+                .environmentObject(model).padding(28).background(Color(white: 0.09)), size: CGSize(width: 700, height: 460), path: "/tmp/harnessstudio-model-balance.png")
+            model.config.profiles = saved
+        }
         model.config.profiles.removeAll { extraPresets.contains($0.id) }
         snapshot(ChatView(session: session, initialShowModelPicker: true, initialHoverReasoningID: responsesProfile.id)
             .environmentObject(model).frame(width: 1000, height: 720), size: CGSize(width: 1000, height: 720), path: "/tmp/harnessstudio-chat-model-popover-short.png")

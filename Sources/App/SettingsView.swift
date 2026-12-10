@@ -48,6 +48,8 @@ struct ModelSettingsView: View {
                     Button {
                         guard let id = selection else { return }
                         KeychainStore.delete(account: id.uuidString)
+                        BalanceCredentialStore.deleteAll(profileID: id)
+                        model.balances.invalidate(profileID: id)
                         model.config.profiles.removeAll { $0.id == id }
                         if model.config.selectedProfileID == id { model.config.selectedProfileID = model.config.profiles.first?.id }
                         model.saveConfig(); model.applyProvider()
@@ -90,6 +92,10 @@ struct ProfileEditor: View {
     var onSave: (ProviderProfile) -> Void
     @State private var apiKey = ""
     @State private var keySaved = false
+    @State private var qwenKeyID = ""
+    @State private var qwenKeySecret = ""
+    @State private var xaiManagementKey = ""
+    @State private var balanceSaved = false
     @State private var testing = false
     @State private var testResult = ""
     @State private var useMaxTokens = false
@@ -168,9 +174,11 @@ struct ProfileEditor: View {
                 Button(keySaved ? "已保存" : "保存密钥") {
                     KeychainStore.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), account: profile.id.uuidString)
                     keySaved = true
+                    model.balances.invalidate(profileID: profile.id)
                     model.applyProvider()
                 }
             }
+            balanceSection
             Toggle("流式输出（SSE）", isOn: $profile.stream)
             Toggle("支持图片输入", isOn: Binding(get: { profile.acceptsImages }, set: { profile.supportsVision = $0 }))
                 .help("关闭时不能发送图片；未手动设置时默认允许，只对已知的纯文本模型关闭")
@@ -240,6 +248,7 @@ struct ProfileEditor: View {
         .onAppear {
             apiKey = KeychainStore.load(account: profile.id.uuidString) ?? ""
             keySaved = !apiKey.isEmpty
+            loadBalanceCredentials()
             useMaxTokens = profile.maxTokens != nil
             customMaxTokens = profile.maxTokens ?? 32768
             useTemperature = profile.temperature != nil
@@ -247,6 +256,76 @@ struct ProfileEditor: View {
             headersText = profile.extraHeaders.map { "\($0.key): \($0.value)" }.sorted().joined(separator: "\n")
         }
         .onChange(of: apiKey) { keySaved = false }
+    }
+
+    /// Balance shown in the model picker. DeepSeek / MiniMax / GLM reuse the API key above; 千问 and xAI need
+    /// their own credentials (Keychain, under a separate service).
+    @ViewBuilder
+    private var balanceSection: some View {
+        switch BalanceProvider.detect(profile: profile) {
+        case .none:
+            EmptyView()
+        case .some(let provider) where provider.usesModelKey:
+            Text("余额：直接使用上面的 API 密钥查询（\(provider.displayName)），在输入框的模型菜单中显示。")
+                .font(.caption).foregroundStyle(.secondary)
+        case .some(.qwen):
+            VStack(alignment: .leading, spacing: 6) {
+                Text("余额查询（千问 / 阿里云百炼）").font(.caption.weight(.semibold))
+                SecureField("AccessKey ID（存入钥匙串）", text: $qwenKeyID)
+                SecureField("AccessKey Secret（存入钥匙串）", text: $qwenKeySecret)
+                HStack {
+                    Button(balanceSaved ? "已保存" : "保存余额密钥") { saveBalanceCredentials() }
+                    Spacer()
+                }
+                Text("千问的余额要用阿里云 AccessKey 查询（与模型 API 密钥不同），显示阿里云账号余额（国内站）。建议用只授予 AliyunBSSReadOnlyAccess 的 RAM 用户。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .onChange(of: qwenKeyID) { balanceSaved = false }
+            .onChange(of: qwenKeySecret) { balanceSaved = false }
+        case .some(.xai):
+            VStack(alignment: .leading, spacing: 6) {
+                Text("余额查询（xAI）").font(.caption.weight(.semibold))
+                SecureField("Management Key（存入钥匙串）", text: $xaiManagementKey)
+                TextField("Team ID", text: Binding(
+                    get: { profile.balanceTeamID ?? "" },
+                    set: { profile.balanceTeamID = $0.isEmpty ? nil : $0 }
+                ))
+                .font(.callout.monospaced())
+                HStack {
+                    Button(balanceSaved ? "已保存" : "保存余额密钥") { saveBalanceCredentials() }
+                    Spacer()
+                }
+                Text("xAI 的余额要用 Management Key（console.x.ai › Settings 创建，不是调用模型的 API Key）和 Team ID 查询，显示剩余额度（USD）。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .onChange(of: xaiManagementKey) { balanceSaved = false }
+            .onChange(of: profile.balanceTeamID) { balanceSaved = false }
+        case .some:
+            EmptyView()
+        }
+    }
+
+    private func loadBalanceCredentials() {
+        qwenKeyID = BalanceCredentialStore.load(profileID: profile.id, field: .accessKeyId) ?? ""
+        qwenKeySecret = BalanceCredentialStore.load(profileID: profile.id, field: .accessKeySecret) ?? ""
+        xaiManagementKey = BalanceCredentialStore.load(profileID: profile.id, field: .managementKey) ?? ""
+        balanceSaved = !qwenKeyID.isEmpty || !xaiManagementKey.isEmpty
+    }
+
+    private func saveBalanceCredentials() {
+        switch BalanceProvider.detect(profile: profile) {
+        case .some(.qwen):
+            BalanceCredentialStore.save(qwenKeyID, profileID: profile.id, field: .accessKeyId)
+            BalanceCredentialStore.save(qwenKeySecret, profileID: profile.id, field: .accessKeySecret)
+        case .some(.xai):
+            BalanceCredentialStore.save(xaiManagementKey, profileID: profile.id, field: .managementKey)
+            // Team ID is a normal profile field: persist it together with the key.
+            onSave(collect())
+        default:
+            break
+        }
+        model.balances.invalidate(profileID: profile.id)
+        balanceSaved = true
     }
 
     private func collect() -> ProviderProfile {

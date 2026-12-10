@@ -147,6 +147,8 @@ final class AppModel: ObservableObject {
     let workspacesRoot: URL
 
     @Published var config: AppConfig
+    /// Account balances shown next to models in the model picker.
+    let balances = BalanceStore()
     @Published var sessions: [SessionController] = []
     @Published var selectedSessionID: UUID? {
         didSet {

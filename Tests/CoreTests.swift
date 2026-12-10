@@ -93,6 +93,8 @@ struct CoreTests {
         testAppPaths()
         testModelCatalog()
         await testModelCatalogFetch()
+        testBalance()
+        await testBalanceFetch()
         testPermissions()
         testTodo()
         testSkills()
@@ -616,6 +618,155 @@ struct CoreTests {
         check(ModelCatalog.chineseMessage(for: ProviderError.http(status: 401, body: "")).contains("密钥"), "Model list error: 401 is Chinese")
         check(ModelCatalog.chineseMessage(for: ProviderError.http(status: 404, body: "")).contains("没有模型列表"), "Model list error: 404 is Chinese")
         check(ModelCatalog.chineseMessage(for: ProviderError.notConfigured("还没有 API 密钥。请先填写并保存密钥，再获取模型列表。")).contains("密钥"), "Model list error: missing key is Chinese")
+    }
+
+    // MARK: Balance (picker)
+
+    private static func balanceParse(_ p: BalanceProvider, _ json: String, status: Int = 200) -> String {
+        do { return try BalanceAPI.parse(provider: p, data: Data(json.utf8), status: status).display }
+        catch let e as BalanceError { return "ERR:\(e.message)" }
+        catch { return "ERR:unexpected" }
+    }
+
+    static func testBalance() {
+        // Vendor detection from the Base URL host (user's real profile shapes).
+        check(BalanceProvider.detect(baseURL: "https://api.deepseek.com/v1") == .deepseek, "Balance: DeepSeek detected")
+        check(BalanceProvider.detect(baseURL: "https://api.deepseek.com/anthropic") == .deepseek, "Balance: DeepSeek Anthropic endpoint detected")
+        check(BalanceProvider.detect(baseURL: "https://api.minimax.cn/anthropic") == .minimax, "Balance: MiniMax (minimax.cn) detected")
+        check(BalanceProvider.detect(baseURL: "https://api.minimaxi.com/v1") == .minimax, "Balance: MiniMax (minimaxi.com) detected")
+        check(BalanceProvider.detect(baseURL: "https://open.bigmodel.cn/api/paas/v4") == .glm, "Balance: GLM detected")
+        check(BalanceProvider.detect(baseURL: "https://ws-abc.cn-beijing.maas.aliyuncs.com/compatible-mode/v1") == .qwen, "Balance: Qwen workspace URL detected")
+        check(BalanceProvider.detect(baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1") == .qwen, "Balance: Qwen dashscope detected")
+        check(BalanceProvider.detect(baseURL: "https://api.x.ai/v1") == .xai, "Balance: xAI detected")
+        check(BalanceProvider.detect(baseURL: "https://generativelanguage.googleapis.com/v1beta/openai") == nil, "Balance: Gemini has none")
+        check(BalanceProvider.detect(baseURL: "https://api.openai.com/v1") == nil, "Balance: OpenAI has none")
+        check(BalanceProvider.detect(baseURL: "https://evildeepseek.com/v1") == nil && BalanceProvider.detect(baseURL: "not a url") == nil, "Balance: look-alike hosts and garbage have none")
+        check(BalanceProvider.allCases.filter(\.usesModelKey).map(\.rawValue).sorted() == ["deepseek", "glm", "minimax"], "Balance: only DeepSeek/MiniMax/GLM reuse the model key")
+
+        // DeepSeek
+        check(balanceParse(.deepseek, #"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"110.00","granted_balance":"10.00","topped_up_balance":"100.00"}]}"#) == "¥110.00", "Balance: DeepSeek CNY")
+        check(balanceParse(.deepseek, #"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"1.50"},{"currency":"USD","total_balance":"2.00"}]}"#) == "¥1.50 / $2.00", "Balance: DeepSeek two currencies")
+        check(balanceParse(.deepseek, #"{"error":{"message":"Authentication Fails"}}"#, status: 401) == "ERR:密钥无效或已失效（401）", "Balance: DeepSeek 401")
+        check(balanceParse(.deepseek, "not json") == "ERR:返回内容无法解析", "Balance: bad body")
+
+        // xAI: USD cents, inverted ledger; remaining = -prepaidCredits + prepaidCreditsUsed
+        let xb = #"{"changes":[],"total":{"val":"-1000"}}"#
+        let xp = #"{"coreInvoice":{"prepaidCredits":{"val":"-1000"},"prepaidCreditsUsed":{"val":"-582"}},"billingCycle":{"year":2026,"month":12}}"#
+        func xai(_ b: String, _ p: String) -> String {
+            do { return try BalanceAPI.parseXAI(balance: Data(b.utf8), preview: Data(p.utf8)).display }
+            catch let e as BalanceError { return "ERR:\(e.message)" } catch { return "ERR:unexpected" }
+        }
+        check(xai(xb, xp) == "$4.18", "Balance: xAI remaining = $10.00 - $5.82")
+        if let r = try? BalanceAPI.parseXAI(balance: Data(xb.utf8), preview: Data(xp.utf8)) {
+            check(r.note == "剩余额度 · 充值总额 $10.00 · 本月已用 $5.82（2026年12月）", "Balance: xAI tooltip breakdown")
+        } else { check(false, "Balance: xAI tooltip breakdown") }
+        check(xai(#"{"total":{"val":"-4500"}}"#, #"{"coreInvoice":{"prepaidCredits":{"val":"-4500"},"prepaidCreditsUsed":{"val":"0"}}}"#) == "$45.00", "Balance: xAI no usage")
+        check(xai(#"{"total":{"val":"-1000"}}"#, #"{"coreInvoice":{"prepaidCreditsUsed":{"val":"-250"}}}"#) == "$7.50", "Balance: xAI falls back to prepaid/balance total")
+        check(xai("{}", #"{"coreInvoice":{}}"#) == "ERR:返回内容缺少 prepaidCredits", "Balance: xAI missing credits")
+        check(xai(#"{"total":{"val":"-500"}}"#, #"{"coreInvoice":{"prepaidCredits":{"val":"-500"},"prepaidCreditsUsed":{"val":"-700"}}}"#) == "-$2.00", "Balance: xAI overspent is negative")
+
+        // MiniMax
+        check(balanceParse(.minimax, #"{"available_amount":"1.21","cash_balance":"1.21","voucher_balance":"0.00","credit_balance":"0.00","owed_amount":"0.00","base_resp":{"status_code":0,"status_msg":"success"}}"#) == "¥1.21", "Balance: MiniMax available_amount in CNY")
+        check(balanceParse(.minimax, #"{"base_resp":{"status_code":1004,"status_msg":"invalid api key"}}"#) == "ERR:invalid api key（1004）", "Balance: MiniMax error inside HTTP 200")
+
+        // Qwen (Aliyun BSS)
+        check(balanceParse(.qwen, #"{"Code":"200","Data":{"AvailableAmount":"1,234.50","Currency":"CNY"},"Success":true}"#) == "¥1234.50", "Balance: Qwen strips thousands separator")
+        check(balanceParse(.qwen, #"{"Code":"NotApplicable","Message":"This API is not applicable for caller.","Success":false}"#) == "ERR:NotApplicable：This API is not applicable for caller.", "Balance: Qwen Success=false")
+        check(balanceParse(.qwen, #"{"Code":"NotAuthorized","Message":"no","Success":false}"#, status: 400).hasPrefix("ERR:HTTP 400"), "Balance: Qwen HTTP 400")
+
+        // GLM
+        check(balanceParse(.glm, #"{"code":200,"msg":"操作成功","success":true,"data":{"balance":42.5,"availableBalance":40.0,"rechargeAmount":100.0}}"#) == "¥40.00", "Balance: GLM availableBalance")
+        check(balanceParse(.glm, #"{"code":1000,"msg":"身份验证失败","success":false}"#) == "ERR:身份验证失败", "Balance: GLM bad key")
+        check(BalanceAmount(currency: "EUR", value: "3.00").display == "EUR 3.00", "Balance: unknown currency prefix")
+
+        // Requests
+        func req(_ p: BalanceProvider, _ c: [String: String]) -> URLRequest? { try? BalanceAPI.request(for: p, credentials: c) }
+        let rDS = req(.deepseek, ["apiKey": " fake-key "])
+        check(rDS?.url?.absoluteString == "https://api.deepseek.com/user/balance" && rDS?.value(forHTTPHeaderField: "Authorization") == "Bearer fake-key", "Balance: DeepSeek request uses the (trimmed) model key")
+        let rMM = req(.minimax, ["apiKey": "fake"])
+        check(rMM?.url?.absoluteString == "https://api.minimaxi.com/account/query_balance" && rMM?.httpMethod == "GET" && rMM?.value(forHTTPHeaderField: "Authorization") == "Bearer fake", "Balance: MiniMax request")
+        check(req(.glm, ["apiKey": "fake"])?.url?.absoluteString == "https://www.bigmodel.cn/api/biz/account/query-customer-account-report", "Balance: GLM request url")
+        let team = "65c1e471-205f-4566-9c5a-07198bcdf4ce"
+        check(req(.xai, ["managementKey": "fake", "teamID": team])?.url?.absoluteString == "https://management-api.x.ai/v1/billing/teams/\(team)/prepaid/balance", "Balance: xAI balance url")
+        check((try? BalanceAPI.xaiPreviewRequest(credentials: ["managementKey": "fake", "teamID": team]))?.url?.absoluteString == "https://management-api.x.ai/v1/billing/teams/\(team)/postpaid/invoice/preview", "Balance: xAI preview url")
+        check(req(.xai, ["managementKey": "fake", "teamID": "../x?y"]) == nil && req(.xai, ["managementKey": "fake"]) == nil, "Balance: xAI rejects odd / missing team id")
+        check(req(.deepseek, [:]) == nil, "Balance: missing key throws")
+
+        // Alibaba RPC signature (expected value computed independently with python hmac/hashlib)
+        let params: [String: String] = [
+            "Action": "QueryAccountBalance", "Version": "2017-12-14", "Format": "JSON", "AccessKeyId": "testid",
+            "SignatureMethod": "HMAC-SHA1", "SignatureVersion": "1.0", "SignatureNonce": "nonce-1234",
+            "Timestamp": "2026-12-10T10:00:00Z",
+        ]
+        let (canonical, toSign) = BalanceAPI.aliyunStringToSign(params: params)
+        check(canonical == "AccessKeyId=testid&Action=QueryAccountBalance&Format=JSON&SignatureMethod=HMAC-SHA1&SignatureNonce=nonce-1234&SignatureVersion=1.0&Timestamp=2026-12-10T10%3A00%3A00Z&Version=2017-12-14", "Balance: aliyun canonical query")
+        check(BalanceAPI.aliyunSignature(stringToSign: toSign, accessKeySecret: "testsecret") == "3o326bQBVT0MR7w24DilmJKHJ1E=", "Balance: aliyun HMAC-SHA1 signature")
+        let q = BalanceAPI.aliyunSignedQuery(accessKeyId: "testid", accessKeySecret: "testsecret", timestamp: "2026-12-10T10:00:00Z", nonce: "nonce-1234")
+        check(q.hasSuffix("&Signature=3o326bQBVT0MR7w24DilmJKHJ1E%3D"), "Balance: aliyun query ends with encoded signature")
+        let rQ = req(.qwen, ["accessKeyId": "testid", "accessKeySecret": "testsecret"])
+        check(rQ?.url?.host == "business.aliyuncs.com" && rQ?.url?.absoluteString.contains("testsecret") == false, "Balance: Qwen request on cn host, secret never in URL")
+        check(BalanceAPI.aliyunTimestamp(Date(timeIntervalSince1970: 0)) == "1970-01-01T00:00:00Z", "Balance: aliyun timestamp format")
+
+        // Profile config: team id persists; older configs decode without it
+        var xp2 = ProviderProfile(name: "xAI", kind: .openAICompatible, baseURL: "https://api.x.ai/v1", model: "grok")
+        xp2.balanceTeamID = team
+        if let data = try? JSONEncoder().encode(xp2), let back = try? JSONDecoder().decode(ProviderProfile.self, from: data) {
+            check(back.balanceTeamID == team, "Balance: Team ID round-trips in the profile")
+        } else { check(false, "Balance: Team ID round-trips in the profile") }
+        let noTeam = Data(#"{"id":"00000000-0000-0000-0000-000000000002","name":"x","kind":"openAICompatible","baseURL":"https://api.x.ai/v1","model":"m","stream":true,"useMaxCompletionTokens":false,"extraHeaders":{}}"#.utf8)
+        check((try? JSONDecoder().decode(ProviderProfile.self, from: noTeam))?.balanceTeamID == nil, "Balance: older profiles decode without a Team ID")
+
+        // Credential assembly (model-key vendors never touch the Keychain here)
+        let dsProfile = ProviderProfile(name: "DeepSeek", kind: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat")
+        check(BalanceCredentialStore.credentials(for: .deepseek, profile: dsProfile, modelKey: " k ") == ["apiKey": "k"], "Balance: DeepSeek reuses the model key")
+        check(BalanceCredentialStore.credentials(for: .glm, profile: dsProfile, modelKey: nil) == nil && BalanceCredentialStore.credentials(for: .minimax, profile: dsProfile, modelKey: "") == nil, "Balance: no model key = not configured")
+        let savedService = BalanceCredentialStore.service
+        BalanceCredentialStore.service = "com.harnessstudio.app.balance.selftest.\(UUID().uuidString)"
+        let pid = UUID()
+        if BalanceCredentialStore.save("  fake-secret ", profileID: pid, field: .accessKeySecret) {
+            check(BalanceCredentialStore.load(profileID: pid, field: .accessKeySecret) == "fake-secret", "Balance: Keychain round trip (trimmed)")
+            check(BalanceCredentialStore.load(profileID: pid, field: .accessKeyId) == nil, "Balance: other fields stay empty")
+            BalanceCredentialStore.deleteAll(profileID: pid)
+            check(BalanceCredentialStore.load(profileID: pid, field: .accessKeySecret) == nil, "Balance: deleteAll clears the profile's secrets")
+        } else {
+            print("SKIP Balance: Keychain unavailable in this environment")
+        }
+        BalanceCredentialStore.service = savedService
+        check(BalanceCredentialStore.service != KeychainStore.service, "Balance: secrets use a separate Keychain service")
+        check(BalanceCredentialStore.credentials(for: .xai, profile: xp2, modelKey: nil) == nil, "Balance: xAI without a stored Management Key = not configured")
+    }
+
+    static func testBalanceFetch() async {
+        StubURLProtocol.reset([(200, Data(#"{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"8.80"}]}"#.utf8))])
+        do {
+            let r = try await BalanceAPI.fetch(provider: .deepseek, credentials: ["apiKey": "fake"], session: stubSession())
+            check(r.display == "¥8.80" && StubURLProtocol.requests.count == 1 && StubURLProtocol.requests[0].value(forHTTPHeaderField: "Authorization") == "Bearer fake", "Balance fetch: DeepSeek end to end")
+        } catch { check(false, "Balance fetch: DeepSeek threw \(error)") }
+
+        StubURLProtocol.reset([
+            (200, Data(#"{"total":{"val":"-1000"}}"#.utf8)),
+            (200, Data(#"{"coreInvoice":{"prepaidCredits":{"val":"-1000"},"prepaidCreditsUsed":{"val":"-582"}}}"#.utf8)),
+        ])
+        do {
+            let r = try await BalanceAPI.fetch(provider: .xai, credentials: ["managementKey": "fake", "teamID": "team-1"], session: stubSession())
+            check(r.display == "$4.18" && StubURLProtocol.requests.count == 2 && StubURLProtocol.requests[1].url?.path.hasSuffix("/postpaid/invoice/preview") == true, "Balance fetch: xAI makes balance + preview calls")
+        } catch { check(false, "Balance fetch: xAI threw \(error)") }
+
+        StubURLProtocol.reset([(401, Data(#"{"error":"bad"}"#.utf8))])
+        do {
+            _ = try await BalanceAPI.fetch(provider: .xai, credentials: ["managementKey": "fake", "teamID": "team-1"], session: stubSession())
+            check(false, "Balance fetch: xAI 401 should throw")
+        } catch let e as BalanceError {
+            check(e.message == "密钥无效或已失效（401）", "Balance fetch: xAI 401 message")
+        } catch { check(false, "Balance fetch: xAI 401 wrong error \(error)") }
+
+        StubURLProtocol.resetSteps([.failure(URLError(.timedOut))])
+        do {
+            _ = try await BalanceAPI.fetch(provider: .minimax, credentials: ["apiKey": "fake"], session: stubSession())
+            check(false, "Balance fetch: timeout should throw")
+        } catch let e as BalanceError {
+            check(e.message == "请求超时", "Balance fetch: timeout message")
+        } catch { check(false, "Balance fetch: timeout wrong error \(error)") }
     }
 
     static func stubSession() -> URLSession {

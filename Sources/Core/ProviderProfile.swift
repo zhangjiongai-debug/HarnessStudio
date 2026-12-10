@@ -66,13 +66,15 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     /// Last successfully fetched model list for this profile (nil = never fetched).
     var cachedModels: [CatalogModel]? = nil
     var cachedModelsAt: Date? = nil
+    /// xAI Team ID used to query the account balance (not a secret; the Management Key lives in the Keychain).
+    var balanceTeamID: String? = nil
 
     /// Stored under `maxOutputTokens` so legacy profiles (which serialized an unused `maxTokens: 8192`)
     /// seamlessly migrate to `nil` (auto / server default) on upgrade.
     private enum CodingKeys: String, CodingKey {
         case id, name, kind, baseURL, model
         case maxTokens = "maxOutputTokens"
-        case temperature, stream, useMaxCompletionTokens, extraHeaders, supportsVision, reasoningEffort, cachedModels, cachedModelsAt
+        case temperature, stream, useMaxCompletionTokens, extraHeaders, supportsVision, reasoningEffort, cachedModels, cachedModelsAt, balanceTeamID
     }
 
     /// Trims the model id (and base URL) so typoed spaces don't get sent to the API.

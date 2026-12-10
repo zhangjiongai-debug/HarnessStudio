@@ -577,14 +577,16 @@ struct CoreTests {
         func listURL(_ kind: ProviderKind, _ base: String, after: String? = nil) -> String {
             ModelCatalog.modelsListURL(for: ProviderProfile(name: "", kind: kind, baseURL: base, model: "m"), afterID: after)?.absoluteString ?? ""
         }
-        check(listURL(.openAICompatible, "https://api.deepseek.com/v1") == "https://api.deepseek.com/v1/models?limit=200", "Model list URL: OpenAI-compatible")
-        check(listURL(.openAICompatible, "https://api.openai.com/v1/chat/completions") == "https://api.openai.com/v1/models?limit=200", "Model list URL: strips /chat/completions")
-        check(listURL(.openAIResponses, "https://api.openai.com/v1") == "https://api.openai.com/v1/models?limit=200", "Model list URL: OpenAI Responses /v1")
-        check(listURL(.openAIResponses, "https://api.openai.com/v1/responses") == "https://api.openai.com/v1/models?limit=200", "Model list URL: strips /responses")
-        check(listURL(.openAIResponses, "https://api.openai.com") == "https://api.openai.com/v1/models?limit=200", "Model list URL: bare api.openai.com for Responses")
+        check(listURL(.openAICompatible, "https://api.deepseek.com/v1") == "https://api.deepseek.com/v1/models", "Model list URL: OpenAI-compatible (no limit)")
+        check(listURL(.openAICompatible, "https://api.openai.com/v1/chat/completions") == "https://api.openai.com/v1/models", "Model list URL: strips /chat/completions")
+        check(listURL(.openAIResponses, "https://api.openai.com/v1") == "https://api.openai.com/v1/models", "Model list URL: OpenAI Responses /v1")
+        check(listURL(.openAIResponses, "https://api.openai.com/v1/responses") == "https://api.openai.com/v1/models", "Model list URL: strips /responses")
+        check(listURL(.openAIResponses, "https://api.openai.com") == "https://api.openai.com/v1/models", "Model list URL: bare api.openai.com for Responses")
         check(listURL(.anthropic, "https://api.anthropic.com") == "https://api.anthropic.com/v1/models?limit=200", "Model list URL: Anthropic base")
         check(listURL(.anthropic, "https://api.anthropic.com/v1") == "https://api.anthropic.com/v1/models?limit=200", "Model list URL: Anthropic /v1")
         check(listURL(.anthropic, "https://api.deepseek.com/anthropic/", after: "abc") == "https://api.deepseek.com/anthropic/v1/models?limit=200&after_id=abc", "Model list URL: after_id pagination")
+        check(listURL(.openAICompatible, "https://generativelanguage.googleapis.com/v1beta/openai") == "https://generativelanguage.googleapis.com/v1beta/openai/models", "Model list URL: Google OpenAI-compatible endpoint gets no limit")
+        check(listURL(.openAIResponses, "https://api.openai.com/v1", after: "abc") == "https://api.openai.com/v1/models", "Model list URL: OpenAI Responses gets no after_id")
 
         let anthReq = try? ModelCatalog.listRequest(profile: ProviderProfile(name: "", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "m"), apiKey: "sk-test")
         check(anthReq?.httpMethod == "GET" && anthReq?.value(forHTTPHeaderField: "x-api-key") == "sk-test" && anthReq?.value(forHTTPHeaderField: "anthropic-version") == "2023-06-01", "Model list: Anthropic uses x-api-key and anthropic-version")

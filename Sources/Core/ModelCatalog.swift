@@ -55,9 +55,13 @@ enum ModelCatalog {
         }
         guard var comps = URLComponents(string: path) else { return nil }
         var q = comps.queryItems ?? []
-        q.append(URLQueryItem(name: "limit", value: "200"))
-        if let afterID, !afterID.isEmpty { q.append(URLQueryItem(name: "after_id", value: afterID)) }
-        comps.queryItems = q
+        // `limit` (and `after_id`) are Anthropic /v1/models parameters. OpenAI-style endpoints reject
+        // unknown query names (Google's OpenAI-compatible endpoint: 400 "Unknown name limit").
+        if profile.kind == .anthropic {
+            q.append(URLQueryItem(name: "limit", value: "200"))
+            if let afterID, !afterID.isEmpty { q.append(URLQueryItem(name: "after_id", value: afterID)) }
+        }
+        comps.queryItems = q.isEmpty ? nil : q
         return comps.url
     }
 

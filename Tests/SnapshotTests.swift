@@ -119,7 +119,11 @@ struct SnapshotTests {
         let extraPresets = model.config.profiles.suffix(2).map(\.id)
         snapshot(ComposerModelPopover(onClose: {}, onOpenSettings: {}, initialHoverReasoningID: responsesProfile.id)
             .environmentObject(model).padding(.leading, ComposerModelPopover.flyoutWidth + ComposerModelPopover.gap + 28).padding(28).background(Color(white: 0.09)), size: CGSize(width: 1000, height: 520), path: "/tmp/harnessstudio-model-reasoning.png")
+        snapshot(ChatView(session: session, initialShowModelPicker: true, initialHoverReasoningID: responsesProfile.id)
+            .environmentObject(model).frame(width: 1000, height: 720), size: CGSize(width: 1000, height: 720), path: "/tmp/harnessstudio-chat-model-popover.png")
         model.config.profiles.removeAll { extraPresets.contains($0.id) }
+        snapshot(ChatView(session: session, initialShowModelPicker: true, initialHoverReasoningID: responsesProfile.id)
+            .environmentObject(model).frame(width: 1000, height: 720), size: CGSize(width: 1000, height: 720), path: "/tmp/harnessstudio-chat-model-popover-short.png")
         // Composer capsule must show the thinking badge and keep enough room for it.
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-composer-reasoning.png")
         model.selectProfile(cfg.profiles[0].id)

@@ -193,6 +193,9 @@ struct AttachmentThumb: View {
 struct ChatView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var session: SessionController
+    /// Snapshot/testing hooks for offscreen UI verification.
+    var initialShowModelPicker: Bool = false
+    var initialHoverReasoningID: UUID? = nil
     @Environment(\.openSettings) private var openSettings
     @State private var input = ""
     @State private var attachments: [ImageRef] = []
@@ -206,6 +209,8 @@ struct ChatView: View {
     @State private var showModelPicker = false
     @State private var showWorkspacePicker = false
     @State private var composerHeight: CGFloat = 120
+    @State private var chatGlobalFrame: CGRect = .zero
+    @State private var modelButtonGlobalFrame: CGRect = .zero
 
     @State private var showDetails = false
 
@@ -249,17 +254,44 @@ struct ChatView: View {
             Divider()
             composer
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear.onChange(of: geo.frame(in: .global), initial: true) { _, frame in
+                    chatGlobalFrame = frame
+                }
+            }
+        )
         .overlay(alignment: .bottomTrailing) { modelPickerLayer }
         .overlay(alignment: .bottomLeading) { workspacePickerLayer }
         .animation(.easeOut(duration: 0.12), value: showModelPicker)
         .animation(.easeOut(duration: 0.12), value: showWorkspacePicker)
+        .onAppear {
+            if initialShowModelPicker { showModelPicker = true }
+        }
         .navigationTitle(session.record.title)
         .navigationSubtitle(showDetails ? subtitle : "")
         .sheet(isPresented: $showGoalEditor) { goalEditor }
     }
 
-    /// Model picker: a custom dark card growing upward from the bottom bar. It lives at the top of
-    /// the chat view (not inside the composer) so a click anywhere else can close it.
+    private var modelPickerBottomPadding: CGFloat {
+        guard chatGlobalFrame.height > 0, modelButtonGlobalFrame.height > 0 else {
+            return 54
+        }
+        let distanceFromBottom = chatGlobalFrame.maxY - modelButtonGlobalFrame.minY
+        return max(36, distanceFromBottom + 6)
+    }
+
+    private var modelPickerTrailingPadding: CGFloat {
+        guard chatGlobalFrame.width > 0, modelButtonGlobalFrame.width > 0 else {
+            return 60
+        }
+        let distanceFromTrailing = chatGlobalFrame.maxX - modelButtonGlobalFrame.maxX
+        return max(12, distanceFromTrailing)
+    }
+
+    /// Model picker: a custom dark card anchored directly above the composer's model button. It
+    /// lives at the top of the chat view (not inside the composer) so a click anywhere else can
+    /// close it.
     @ViewBuilder
     private var modelPickerLayer: some View {
         if showModelPicker {
@@ -267,7 +299,6 @@ struct ChatView: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .onTapGesture { showModelPicker = false }
-                // composerHeight already ends at the divider above the input box, so no extra gap.
                 ComposerModelPopover(
                     onClose: { showModelPicker = false },
                     onOpenSettings: {
@@ -275,11 +306,12 @@ struct ChatView: View {
                         UserDefaults.standard.set("models", forKey: "settings.selectedTab")
                         openSettings()
                     },
+                    initialHoverReasoningID: initialHoverReasoningID,
                 )
                 .environmentObject(model)
                 .fixedSize()
-                .padding(.trailing, 20)
-                .padding(.bottom, composerHeight)
+                .padding(.trailing, modelPickerTrailingPadding)
+                .padding(.bottom, modelPickerBottomPadding)
                 .transition(.opacity)
             }
         }
@@ -676,6 +708,13 @@ struct ChatView: View {
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
+        .background(
+            GeometryReader { geo in
+                Color.clear.onChange(of: geo.frame(in: .global), initial: true) { _, frame in
+                    modelButtonGlobalFrame = frame
+                }
+            }
+        )
         .accessibilityIdentifier("composer-model-button")
         .help(profile.map { p in
             p.kind == .openAIResponses
@@ -1157,23 +1196,22 @@ struct ComposerModelPopover: View {
     /// Invalidates a pending hover-out close when the pointer moves into the flyout.
     @State private var hoverToken = 0
     @State private var listHeight: CGFloat = 0
+    @State private var measuredFlyoutHeight: CGFloat = ComposerModelPopover.flyoutHeight
 
     /// The list hugs its widest row; this floor keeps short names from looking cramped.
     static let minListWidth: CGFloat = 200
-    static let flyoutWidth: CGFloat = 180
-    static let gap: CGFloat = 8
-    private static let rowHeight: CGFloat = 44
-    /// Effort card: header 35 + 5 rows x 40 + bottom 6. The list is never shorter, so the card always fits beside it.
-    static let flyoutHeight: CGFloat = 35 + 5 * 40 + 6
+    static let flyoutWidth: CGFloat = 172
+    static let gap: CGFloat = 6
+    private static let rowHeight: CGFloat = 38
+    /// Effort card: header 34 + 5 rows x 36 + bottom 6.
+    static let flyoutHeight: CGFloat = 34 + 5 * 36 + 6
     private static let popoverSpace = "composerModelPopover"
 
-    private var hasFlyouts: Bool { model.config.profiles.contains { $0.kind == .openAIResponses } }
-
     var body: some View {
-        // The effort card always opens on the LEFT of the model list. The list keeps its trailing
-        // edge next to the model button. The flyout lives in a column of zero layout width placed
-        // before the list, so it never shifts the list and is never clipped by an overlay.
-        HStack(alignment: .top, spacing: 0) {
+        // The effort card always opens on the LEFT of the model list, aligned so its bottom edge
+        // never drops below the list's bottom edge (which hugs the model button). The flyout lives
+        // in a zero-width column before the list so it never shifts the list or gets clipped.
+        HStack(alignment: .bottom, spacing: 0) {
             flyoutColumn
             listCard
         }
@@ -1197,8 +1235,8 @@ struct ComposerModelPopover: View {
                 .font(.subheadline)
                 .foregroundStyle(Color.pickerSecondary)
                 .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 6)
+                .padding(.top, 11)
+                .padding(.bottom, 5)
 
             if model.config.profiles.isEmpty {
                 Text("还没有模型，请先在设置里添加")
@@ -1214,7 +1252,7 @@ struct ComposerModelPopover: View {
                 modelRows
             }
 
-            hairline.padding(.vertical, 6)
+            hairline.padding(.vertical, 5)
             Button(action: onOpenSettings) {
                 HStack(spacing: 10) {
                     Image(systemName: "gearshape")
@@ -1227,7 +1265,8 @@ struct ComposerModelPopover: View {
                     Spacer(minLength: 16)
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 40)
+                .frame(height: 36)
+                .hoverFill(RoundedRectangle(cornerRadius: 8, style: .continuous), opacity: 0.08)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1236,7 +1275,6 @@ struct ComposerModelPopover: View {
         }
         .frame(minWidth: Self.minListWidth, alignment: .leading)
         .fixedSize(horizontal: true, vertical: false)
-        .frame(minHeight: hasFlyouts ? Self.flyoutHeight : nil, alignment: .top)
         .background(GeometryReader { geo in
             Color.clear.onChange(of: geo.size.height, initial: true) { _, h in listHeight = h }
         })
@@ -1295,7 +1333,7 @@ struct ComposerModelPopover: View {
             .frame(height: Self.rowHeight)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(hoveredRowID == profile.id ? Color.pickerHover : Color.clear)
+                    .fill((hoveredRowID == profile.id || hoveredReasoningID == profile.id) ? Color.pickerHover : Color.clear)
             )
             .contentShape(Rectangle())
         }
@@ -1330,26 +1368,33 @@ struct ComposerModelPopover: View {
 
     // MARK: Level 2
 
-    /// Zero-width column ending `gap` before the list's leading edge; the flyout hangs to its left.
+    /// Zero-width column anchored to the list's bottom-leading edge; the flyout hangs to its left.
+    /// Anchoring to the bottom ensures the flyout never extends below the model list into the composer,
+    /// while still tracking the hovered row's top edge when the list is tall enough.
     private var flyoutColumn: some View {
         Color.clear
             .frame(width: 0)
-            .overlay(alignment: .topTrailing) {
+            .overlay(alignment: .bottomTrailing) {
                 if let profile = hoveredProfile {
                     VStack(spacing: 0) {
-                        Spacer(minLength: 0).frame(height: flyoutOffset(for: profile))
                         reasoningFlyout(for: profile)
+                        Spacer(minLength: 0).frame(height: flyoutBottomOffset(for: profile))
                     }
                     .fixedSize()
-                    .padding(.trailing, Self.gap)
                 }
             }
     }
 
-    /// Top of the flyout card sits on the hovered row.
-    private func flyoutOffset(for profile: ProviderProfile) -> CGFloat {
-        let wanted = (rowOffsets[profile.id] ?? 0) - 6
-        return max(0, min(wanted, listHeight - Self.flyoutHeight))
+    /// Distance from the bottom of the list card to the bottom of the flyout card.
+    /// Tracks the hovered row's top edge when space allows; clamps cleanly to 0 so the flyout's
+    /// bottom edge aligns flush with the list's bottom edge when hovering lower rows or short lists.
+    private func flyoutBottomOffset(for profile: ProviderProfile) -> CGFloat {
+        let effectiveFlyoutHeight = measuredFlyoutHeight > 0 ? measuredFlyoutHeight : Self.flyoutHeight
+        let maxLift = max(0, listHeight - effectiveFlyoutHeight)
+        guard maxLift > 0, let rowMinY = rowOffsets[profile.id] else { return 0 }
+        let wantedTop = max(0, rowMinY - 6)
+        let wantedBottom = listHeight - (wantedTop + effectiveFlyoutHeight)
+        return max(0, min(wantedBottom, maxLift))
     }
 
     private var hoveredProfile: ProviderProfile? {
@@ -1371,8 +1416,8 @@ struct ComposerModelPopover: View {
                     .help("对应 Responses 接口的 reasoning.effort；选“默认”则不发送该参数")
             }
             .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 6)
+            .padding(.top, 11)
+            .padding(.bottom, 5)
             reasoningEffortRow(profile: profile, effort: nil, title: "默认", detail: "跟随模型自身默认级别（不发送参数）")
             ForEach(ReasoningEffort.allCases) { effort in
                 reasoningEffortRow(profile: profile, effort: effort, title: effort.displayName, detail: effort.menuDetail)
@@ -1381,7 +1426,14 @@ struct ComposerModelPopover: View {
         }
         .frame(minWidth: Self.flyoutWidth, alignment: .leading)
         .fixedSize(horizontal: true, vertical: false)
+        .background(GeometryReader { geo in
+            Color.clear.onChange(of: geo.size.height, initial: true) { _, h in measuredFlyoutHeight = h }
+        })
         .modifier(PickerCardStyle())
+        // Include the gap inside the hover hit-target so moving horizontally between the list and
+        // flyout never triggers a hover-out flicker.
+        .padding(.trailing, Self.gap)
+        .contentShape(Rectangle())
         .onHover { inside in
             if inside { hoverToken += 1 } else { scheduleFlyoutHide() }
         }
@@ -1434,7 +1486,7 @@ private struct EffortRow: View {
                     .opacity(selected ? 1 : 0)
             }
             .padding(.horizontal, 10)
-            .frame(height: 40)
+            .frame(height: 36)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(selected ? Color.pickerSelected : (hovering ? Color.pickerHover : Color.clear))

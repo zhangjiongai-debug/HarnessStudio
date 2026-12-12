@@ -5,12 +5,17 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case openAICompatible
     case openAIResponses
     case anthropic
+    /// "Sign in with ChatGPT": Responses API billed to the user's ChatGPT plan (OAuth, no API key).
+    case chatGPT
     var id: String { rawValue }
+    /// Both OpenAI Responses and ChatGPT login speak the Responses wire format.
+    var usesResponsesAPI: Bool { self == .openAIResponses || self == .chatGPT }
     var displayName: String {
         switch self {
         case .openAICompatible: return "OpenAI 兼容（Chat Completions）"
         case .openAIResponses: return "OpenAI Responses"
         case .anthropic: return "Anthropic 原生（Messages）"
+        case .chatGPT: return "ChatGPT 登录（使用 ChatGPT 套餐）"
         }
     }
     var shortDisplayName: String {
@@ -18,6 +23,7 @@ enum ProviderKind: String, Codable, CaseIterable, Identifiable, Sendable {
         case .openAICompatible: return "OpenAI 兼容"
         case .openAIResponses: return "OpenAI Responses"
         case .anthropic: return "Anthropic"
+        case .chatGPT: return "ChatGPT 登录"
         }
     }
 }
@@ -134,7 +140,7 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
         case .openAICompatible:
             if base.hasSuffix("/chat/completions") { return URL(string: base) }
             return URL(string: base + "/chat/completions")
-        case .openAIResponses:
+        case .openAIResponses, .chatGPT:
             if base.hasSuffix("/responses") { return URL(string: base) }
             if base.hasSuffix("/chat/completions") {
                 base.removeLast("/chat/completions".count)

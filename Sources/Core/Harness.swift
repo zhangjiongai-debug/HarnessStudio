@@ -189,7 +189,7 @@ final class Harness {
 
     private func syncCompactorWithProvider() {
         let http = provider as? HTTPModelProvider
-        compactor.includeThinkingInEstimate = (http?.profile.kind != .anthropic && http?.profile.kind != .openAIResponses)
+        compactor.includeThinkingInEstimate = (http?.profile.kind != .anthropic && http?.profile.kind.usesResponsesAPI != true)
         if settings.customContextLimit {
             compactor.modelContextTokens = nil
         } else if let model = http?.profile.model, !model.isEmpty {

@@ -134,6 +134,7 @@ struct CoreTests {
         await testMalformedToolCallRollbackAndPrematureStopRecovery()
         await testSecurityCachingRetryAndToolsUpgrades()
         await testSandboxCheckpointsDiffAndGit()
+        await testChatGPTAuth()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -3091,4 +3092,233 @@ struct CoreTests {
 extension ModelResponse {
 
     var toolUseCount: Int { blocks.filter { $0.isToolUse }.count }
+}
+
+extension CoreTests {
+    static func chatGPTJWT(_ claims: [String: Any], key: SecKey?, kid: String = "k1") -> String {
+        let header: [String: Any] = ["alg": "RS256", "typ": "JWT", "kid": kid]
+        let h = ChatGPTOAuth.base64URL(try! JSONSerialization.data(withJSONObject: header))
+        let c = ChatGPTOAuth.base64URL(try! JSONSerialization.data(withJSONObject: claims))
+        let input = Data("\(h).\(c)".utf8)
+        var sig = Data("x".utf8)
+        if let key, let s = SecKeyCreateSignature(key, .rsaSignatureMessagePKCS1v15SHA256, input as CFData, nil) { sig = s as Data }
+        return "\(h).\(c).\(ChatGPTOAuth.base64URL(sig))"
+    }
+
+    /// Reads n and e out of a PKCS#1 RSAPublicKey DER (test helper).
+    static func rsaComponents(_ der: Data) -> (n: Data, e: Data)? {
+        let b = [UInt8](der)
+        var i = 0
+        func readLen() -> Int {
+            let f = Int(b[i]); i += 1
+            if f < 0x80 { return f }
+            var n = 0
+            for _ in 0..<(f & 0x7f) { n = (n << 8) | Int(b[i]); i += 1 }
+            return n
+        }
+        guard b.first == 0x30 else { return nil }
+        i = 1; _ = readLen()
+        guard b[i] == 0x02 else { return nil }
+        i += 1; let nl = readLen(); let n = Data(b[i..<(i + nl)]); i += nl
+        guard b[i] == 0x02 else { return nil }
+        i += 1; let el = readLen(); let e = Data(b[i..<(i + el)])
+        return (n, e)
+    }
+
+    static func makeRSA() -> (priv: SecKey, jwks: Data)? {
+        let attrs: [String: Any] = [kSecAttrKeyType as String: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits as String: 2048]
+        guard let priv = SecKeyCreateRandomKey(attrs as CFDictionary, nil), let pub = SecKeyCopyPublicKey(priv),
+              let der = SecKeyCopyExternalRepresentation(pub, nil) as Data?, let comps = rsaComponents(der) else { return nil }
+        let jwk: [String: Any] = ["kty": "RSA", "kid": "k1", "alg": "RS256", "use": "sig",
+                                  "n": ChatGPTOAuth.base64URL(comps.n), "e": ChatGPTOAuth.base64URL(comps.e)]
+        return (priv, try! JSONSerialization.data(withJSONObject: ["keys": [jwk]]))
+    }
+
+    static func testChatGPTAuth() async {
+        // PKCE (RFC 7636 appendix B vector)
+        check(ChatGPTOAuth.PKCE.challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+              "ChatGPT: PKCE S256 challenge matches RFC 7636")
+        let pk = ChatGPTOAuth.PKCE.generate()
+        check(pk.verifier.count >= 43 && !pk.verifier.contains("=") && pk.challenge == ChatGPTOAuth.PKCE.challenge(for: pk.verifier), "ChatGPT: generated PKCE is base64url")
+
+        // Authorization URL: first registration vs. returning sign-in
+        let first = ChatGPTOAuth.authorizeURL(.init(issuedClientID: nil, hostID: "urn:uuid:abc", redirectURI: "http://127.0.0.1:1455/auth/callback",
+                                                    state: "st", nonce: "no", pkce: pk, idTokenHint: "IDT", loginHint: "a@b.c"))
+        let q = Dictionary(uniqueKeysWithValues: (URLComponents(url: first, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        check(first.absoluteString.hasPrefix("https://auth.openai.com/api/accounts/authorize?"), "ChatGPT: authorize endpoint")
+        check(q["client_id"] == "dynamic_agent_client" && q["agent_name_hint"] == "HarnessStudio" && q["ext_agent_host_id"] == "urn:uuid:abc",
+              "ChatGPT: first sign-in uses dynamic registration + host id")
+        check(q["scope"] == "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct" && first.absoluteString.contains("scope=openid%20profile"),
+              "ChatGPT: scopes include chatgpt.tokens.use.direct, space-encoded")
+        check(q["resource"] == "https://api.openai.com/v1" && q["response_type"] == "code" && q["code_challenge_method"] == "S256"
+              && q["code_challenge"] == pk.challenge && q["state"] == "st" && q["nonce"] == "no"
+              && q["redirect_uri"] == "http://127.0.0.1:1455/auth/callback", "ChatGPT: resource / PKCE / state / nonce / redirect")
+        check(q["id_token_hint"] == nil && q["prompt"] == nil, "ChatGPT: no id_token_hint on first registration")
+        let again = ChatGPTOAuth.authorizeURL(.init(issuedClientID: "oaiapp_123", hostID: "urn:uuid:abc", redirectURI: "http://127.0.0.1:5000/auth/callback",
+                                                    state: "s", nonce: "n", pkce: pk, idTokenHint: "IDT", loginHint: "a@b.c", forceConsent: true))
+        let q2 = Dictionary(uniqueKeysWithValues: (URLComponents(url: again, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        check(q2["client_id"] == "oaiapp_123" && q2["agent_name_hint"] == nil && q2["id_token_hint"] == "IDT" && q2["login_hint"] == "a@b.c" && q2["prompt"] == "consent",
+              "ChatGPT: returning sign-in reuses issued client_id with hints")
+
+        // Callback parsing
+        let cb = ChatGPTOAuth.parseCallback(URL(string: "http://127.0.0.1:1455/auth/callback?code=C1&scope=chatgpt.tokens.use.direct+email&state=S1&client_id=oaiapp_9")!)
+        check(cb.code == "C1" && cb.state == "S1" && cb.clientID == "oaiapp_9" && cb.error == nil, "ChatGPT: callback parsed")
+        check(ChatGPTOAuth.parseCallback(URL(string: "http://127.0.0.1:1455/auth/callback?error=access_denied&state=S")!).error == "access_denied", "ChatGPT: callback error parsed")
+
+        // Token requests / responses
+        let ex = ChatGPTOAuth.codeExchangeRequest(clientID: "oaiapp_9", code: "C1", verifier: "V", redirectURI: "http://127.0.0.1:1455/auth/callback")
+        let exBody = String(decoding: ex.httpBody ?? Data(), as: UTF8.self)
+        check(ex.url?.absoluteString == "https://auth.openai.com/api/accounts/oauth/token" && exBody.contains("grant_type=authorization_code")
+              && exBody.contains("client_id=oaiapp_9") && exBody.contains("code_verifier=V") && exBody.contains("resource=https%3A%2F%2Fapi.openai.com%2Fv1")
+              && exBody.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback") && !exBody.contains("client_secret"),
+              "ChatGPT: code exchange form")
+        let rf = String(decoding: ChatGPTOAuth.refreshRequest(clientID: "oaiapp_9", refreshToken: "R").httpBody ?? Data(), as: UTF8.self)
+        check(rf.contains("grant_type=refresh_token") && rf.contains("client_id=oaiapp_9") && !rf.contains("scope="), "ChatGPT: refresh form omits scope")
+        let tr = try? ChatGPTOAuth.parseTokenResponse(data: Data(#"{"access_token":"A","refresh_token":"R","id_token":"I","expires_in":3600,"scope":"openid chatgpt.tokens.use.direct"}"#.utf8), status: 200)
+        check(tr?.accessToken == "A" && tr?.refreshToken == "R" && tr?.expiresIn == 3600 && tr?.scopes?.contains("chatgpt.tokens.use.direct") == true, "ChatGPT: token response parsed")
+        do {
+            _ = try ChatGPTOAuth.parseTokenResponse(data: Data(#"{"error":"invalid_grant","error_description":"expired"}"#.utf8), status: 400)
+            check(false, "ChatGPT: invalid_grant should throw")
+        } catch ChatGPTAuthError.tokenEndpoint(let st, let code, _) {
+            check(st == 400 && code == "invalid_grant", "ChatGPT: token error keeps OAuth code")
+        } catch { check(false, "ChatGPT: unexpected token error \(error)") }
+
+        // ID token: claims + signature
+        let now = Date()
+        let good: [String: Any] = ["iss": "https://auth.openai.com", "aud": "oaiapp_9", "sub": "user-1", "email": "x@example.com",
+                                   "nonce": "N", "exp": now.timeIntervalSince1970 + 3600, "iat": now.timeIntervalSince1970]
+        check((try? ChatGPTOAuth.validateClaims(good, clientID: "oaiapp_9", nonce: "N", now: now))?.email == "x@example.com", "ChatGPT: ID token claims accepted")
+        check((try? ChatGPTOAuth.validateClaims(good, clientID: "other", nonce: "N", now: now)) == nil, "ChatGPT: wrong audience rejected")
+        check((try? ChatGPTOAuth.validateClaims(good, clientID: "oaiapp_9", nonce: "BAD", now: now)) == nil, "ChatGPT: wrong nonce rejected")
+        var expired = good; expired["exp"] = now.timeIntervalSince1970 - 3600
+        check((try? ChatGPTOAuth.validateClaims(expired, clientID: "oaiapp_9", nonce: "N", now: now)) == nil, "ChatGPT: expired ID token rejected")
+        var badIss = good; badIss["iss"] = "https://evil.example"
+        check((try? ChatGPTOAuth.validateClaims(badIss, clientID: "oaiapp_9", nonce: "N", now: now)) == nil, "ChatGPT: wrong issuer rejected")
+        guard let rsa = makeRSA() else { check(false, "ChatGPT: could not create RSA test key"); return }
+        let signed = chatGPTJWT(good, key: rsa.priv)
+        check((try? ChatGPTOAuth.verifySignature(jwt: signed, jwks: rsa.jwks)) != nil, "ChatGPT: RS256 signature verified against JWKS")
+        let parts = signed.split(separator: ".").map(String.init)
+        var tamperedClaims = good; tamperedClaims["sub"] = "attacker"
+        let tampered = ChatGPTOAuth.base64URL(try! JSONSerialization.data(withJSONObject: tamperedClaims))
+        check((try? ChatGPTOAuth.verifySignature(jwt: "\(parts[0]).\(tampered).\(parts[2])", jwks: rsa.jwks)) == nil, "ChatGPT: tampered ID token rejected")
+
+        // Model list
+        let models = try? ChatGPTOAuth.parseModelList(Data(#"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol","visibility":"list"},{"slug":"hidden-model","visibility":"hide"},{"slug":"gpt-6.1-sol","display_name":"GPT-6.1","visibility":"list"}]}"#.utf8))
+        check(models?.map(\.id) == ["gpt-6.2-sol", "gpt-6.1-sol"] && models?.first?.displayName == "GPT-6.2 Sol", "ChatGPT: model list keeps visibility=list in server order")
+
+        // Profile / endpoints / balance
+        let p = ProviderProfile(name: "ChatGPT", kind: .chatGPT, baseURL: "https://api.openai.com/v1", model: "gpt-6.2-sol")
+        check(p.endpointURL?.absoluteString == "https://api.openai.com/v1/responses", "ChatGPT: Responses endpoint")
+        check(ModelCatalog.modelsListURL(for: p)?.absoluteString == "https://api.openai.com/v1/models", "ChatGPT: model list endpoint")
+        check(BalanceProvider.detect(profile: p) == nil, "ChatGPT: no balance lookup")
+        check(ProviderKind.chatGPT.usesResponsesAPI && ProviderKind.openAIResponses.usesResponsesAPI && !ProviderKind.anthropic.usesResponsesAPI, "ChatGPT: uses Responses wire format")
+
+        // Request body restrictions
+        var pp = p; pp.temperature = 0.5; pp.maxTokens = 999; pp.stream = false; pp.reasoningEffort = .high
+        let tool = ToolSpec(name: "read_file", description: "Read", inputSchema: Schema.object(["path": Schema.string()]))
+        let req = ModelRequest(system: "SYS", messages: [.user("hi"), ChatMessage(role: .assistant, blocks: [.toolUse(id: "c1", name: "read_file", input: .object(["path": "a"]))]),
+                                                         ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "c1", content: "x", isError: false)])],
+                               tools: [tool], maxTokens: 100, temperature: 0.3)
+        let body = OpenAIResponsesCodec.encodeRequest(req, profile: pp, stream: true)
+        check(body["max_output_tokens"] == nil && body["temperature"] == nil && body["store"]?.boolValue == false && body["stream"]?.boolValue == true
+              && body["instructions"]?.stringValue == "SYS", "ChatGPT: body omits unsupported fields, store false, stream true")
+        let ns = body["tools"]?.arrayValue?.first
+        check(ns?["type"]?.stringValue == "namespace" && ns?["name"]?.stringValue == "harness" && ns?["tools"]?.arrayValue?.first?["name"]?.stringValue == "read_file",
+              "ChatGPT: function tools grouped in a namespace")
+        let call = body["input"]?.arrayValue?.first { $0["type"]?.stringValue == "function_call" }
+        check(call?["namespace"]?.stringValue == "harness", "ChatGPT: replayed function_call carries namespace")
+        let plain = OpenAIResponsesCodec.encodeRequest(req, profile: ProviderProfile(name: "", kind: .openAIResponses, baseURL: "https://api.openai.com/v1", model: "gpt-4.1"), stream: false)
+        check(plain["tools"]?.arrayValue?.first?["type"]?.stringValue == "function" && plain["max_output_tokens"] != nil, "ChatGPT: plain Responses profile unchanged")
+
+        check(ChatGPTOAuth.planErrorHint(#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#)?.retry == false, "ChatGPT: usage limit is not retried")
+        check(ChatGPTOAuth.planErrorHint("subscription_sharing_usage_unavailable")?.retry == true, "ChatGPT: usage unavailable is retried")
+
+        // Loopback listener
+        let server = ChatGPTLoopbackServer()
+        do {
+            try await server.start(ports: [0])
+            check(server.port > 0 && server.redirectURI.hasPrefix("http://127.0.0.1:") && server.redirectURI.hasSuffix("/auth/callback"), "ChatGPT: loopback listener on 127.0.0.1")
+            async let got = server.waitForCallback(timeout: 10)
+            let (_, r404) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(server.port)/favicon.ico")!)
+            check((r404 as? HTTPURLResponse)?.statusCode == 404, "ChatGPT: listener 404s other paths")
+            let (page, r200) = try await URLSession.shared.data(from: URL(string: "\(server.redirectURI)?code=abc&state=xyz")!)
+            check((r200 as? HTTPURLResponse)?.statusCode == 200 && String(decoding: page, as: UTF8.self).contains("已完成授权"), "ChatGPT: listener answers the browser")
+            let url = try await got
+            check(ChatGPTOAuth.parseCallback(url).code == "abc" && ChatGPTOAuth.parseCallback(url).state == "xyz", "ChatGPT: listener delivers callback")
+        } catch { check(false, "ChatGPT: loopback failed \(error)") }
+        server.stop()
+
+        // Full sign-in with a simulated browser + stubbed token/JWKS endpoints
+        let mgr = ChatGPTAuthManager()
+        let store = InMemoryChatGPTStore()
+        mgr.store = store
+        mgr.session = stubSession()
+        mgr.hostID = { "urn:uuid:test-host" }
+        mgr.callbackPorts = [0]
+        mgr.callbackTimeout = 10
+        let pid = UUID()
+        var opened: URL?
+        var idClaims = good
+        do {
+            let cred = try await mgr.signIn(profileID: pid) { url in
+                opened = url
+                let q = Dictionary(uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+                idClaims["nonce"] = q["nonce"] ?? ""
+                let idt = chatGPTJWT(idClaims, key: rsa.priv)
+                StubURLProtocol.resetSteps([
+                    .response(200, Data(#"{"access_token":"AT1","refresh_token":"RT1","id_token":"\#(idt)","expires_in":3600,"scope":"openid profile email offline_access resource.invoke chatgpt.tokens.use.direct","token_type":"Bearer"}"#.utf8), [:]),
+                    .response(404, Data(), [:]),
+                    .response(200, rsa.jwks, [:]),
+                ])
+                let cbURL = URL(string: "\(q["redirect_uri"] ?? "")?code=CODE&state=\(q["state"] ?? "")&client_id=oaiapp_9")!
+                Task.detached { _ = try? await URLSession.shared.data(from: cbURL) }
+            }
+            check(opened?.absoluteString.contains("client_id=dynamic_agent_client") == true, "ChatGPT sign-in: opened browser with dynamic registration")
+            check(cred.clientID == "oaiapp_9" && cred.email == "x@example.com" && cred.planUsageEnabled && cred.accessToken == "AT1", "ChatGPT sign-in: credential saved with plan usage")
+            check(store.registrations[pid]?.clientID == "oaiapp_9" && store.registrations[pid]?.subject == "user-1", "ChatGPT sign-in: issued client registration kept")
+            let exBody = String(decoding: StubURLProtocol.requests.first?.httpBody ?? Data(), as: UTF8.self)
+            check(exBody.contains("client_id=oaiapp_9") && exBody.contains("code=CODE") && exBody.contains("code_verifier="), "ChatGPT sign-in: exchanged code with issued client + verifier")
+        } catch { check(false, "ChatGPT sign-in failed: \(error)") }
+
+        // Token refresh near expiry
+        if var c = store.credentials[pid] {
+            c.expiresAt = Date().addingTimeInterval(60)
+            store.credentials[pid] = c
+            StubURLProtocol.reset([(200, Data(#"{"access_token":"AT2","refresh_token":"RT2","expires_in":3600,"scope":"openid chatgpt.tokens.use.direct"}"#.utf8))])
+            let t = try? await mgr.accessToken(for: pid)
+            check(t == "AT2" && store.credentials[pid]?.refreshToken == "RT2", "ChatGPT: refreshes near expiry and stores rotated refresh token")
+            StubURLProtocol.reset([])
+            check((try? await mgr.accessToken(for: pid)) == "AT2" && StubURLProtocol.requests.isEmpty, "ChatGPT: fresh token reused without network")
+            c = store.credentials[pid]!
+            c.expiresAt = Date()
+            store.credentials[pid] = c
+            StubURLProtocol.reset([(400, Data(#"{"error":"invalid_grant"}"#.utf8))])
+            do { _ = try await mgr.accessToken(for: pid); check(false, "ChatGPT: invalid_grant refresh should throw") }
+            catch { check((error as? ChatGPTAuthError) == .reauthRequired && store.registrations[pid] != nil, "ChatGPT: terminal refresh error asks to sign in again, keeps registration") }
+        }
+
+        // Sign-out revokes and clears tokens
+        store.credentials[pid] = ChatGPTCredential(email: "x@example.com", subject: "user-1", clientID: "oaiapp_9", idToken: "I", accessToken: "A",
+                                                   refreshToken: "RT9", expiresAt: Date().addingTimeInterval(3600), scopes: ["chatgpt.tokens.use.direct"], savedAt: Date())
+        StubURLProtocol.resetSteps([
+            .response(200, Data(#"{"revocation_endpoint":"https://auth.openai.com/oauth/revoke"}"#.utf8), [:]),
+            .response(200, Data(), [:]),
+        ])
+        let revoked = await mgr.signOut(profileID: pid)
+        let revBody = String(decoding: StubURLProtocol.requests.last?.httpBody ?? Data(), as: UTF8.self)
+        check(revoked && revBody.contains("token=RT9") && revBody.contains("token_type_hint=refresh_token") && revBody.contains("client_id=oaiapp_9"),
+              "ChatGPT: sign-out revokes the refresh token")
+        check(store.credentials[pid] == nil && store.registrations[pid]?.clientID == "oaiapp_9", "ChatGPT: sign-out clears tokens, keeps client registration")
+
+        // Provider sends the OAuth token and forces stream
+        let prov = HTTPModelProvider(profile: pp, apiKey: "", session: stubSession())
+        prov.accessTokenProvider = { _ in "TOKEN-X" }
+        StubURLProtocol.resetSteps([.response(200, Data("data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"OK\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n".utf8), ["Content-Type": "text/event-stream"])])
+        do {
+            let r = try await prov.complete(ModelRequest(system: "s", messages: [.user("hi")], tools: [], maxTokens: 10, temperature: nil), onDelta: nil)
+            let sent = StubURLProtocol.requests.first
+            check(r.text == "OK" && sent?.value(forHTTPHeaderField: "Authorization") == "Bearer TOKEN-X" && sent?.url?.absoluteString == "https://api.openai.com/v1/responses",
+                  "ChatGPT provider: bearer access token to /v1/responses")
+        } catch { check(false, "ChatGPT provider failed: \(error)") }
+    }
 }

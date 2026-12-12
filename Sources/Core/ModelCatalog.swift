@@ -32,7 +32,7 @@ enum ModelCatalog {
                 while base.hasSuffix("/") { base.removeLast() }
             }
             path = base.hasSuffix("/models") ? base : base + "/models"
-        case .openAIResponses:
+        case .openAIResponses, .chatGPT:
             for suffix in ["/responses", "/chat/completions"] where base.hasSuffix(suffix) {
                 base.removeLast(suffix.count)
                 while base.hasSuffix("/") { base.removeLast() }
@@ -75,7 +75,7 @@ enum ModelCatalog {
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         switch profile.kind {
-        case .openAICompatible, .openAIResponses:
+        case .openAICompatible, .openAIResponses, .chatGPT:
             if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         case .anthropic:
             if !key.isEmpty { req.setValue(key, forHTTPHeaderField: "x-api-key") }
@@ -114,6 +114,8 @@ enum ModelCatalog {
             } else {
                 ids = []
             }
+        case .chatGPT:
+            ids = []
         case .anthropic:
             if host.contains("deepseek.com") {
                 ids = ["deepseek-chat", "deepseek-reasoner"]
@@ -158,6 +160,9 @@ enum ModelCatalog {
         if key.isEmpty && !local && profile.kind == .anthropic {
             throw ProviderError.notConfigured("还没有 API 密钥。请先填写并保存密钥，再获取模型列表。")
         }
+        if key.isEmpty && profile.kind == .chatGPT {
+            throw ProviderError.notConfigured("还没有登录 ChatGPT。请先点「使用 ChatGPT 登录」，再获取模型列表。")
+        }
         var all: [CatalogModel] = []
         var after: String? = nil
         for _ in 0..<maxPages {
@@ -173,7 +178,9 @@ enum ModelCatalog {
             if http.statusCode >= 400 {
                 throw ProviderError.http(status: http.statusCode, body: String(data: data, encoding: .utf8) ?? "")
             }
-            let page = try parseList(data)
+            let page = profile.kind == .chatGPT
+                ? ModelListPage(models: try ChatGPTOAuth.parseModelList(data), hasMore: false, lastID: nil)
+                : try parseList(data)
             all.append(contentsOf: page.models)
             if page.hasMore, let id = page.lastID, !id.isEmpty, id != after {
                 after = id

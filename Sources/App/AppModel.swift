@@ -234,6 +234,13 @@ final class AppModel: ObservableObject {
 
     func makeProvider(_ p: ProviderProfile?) -> ModelProvider? {
         guard let p else { return nil }
+        if p.kind == .chatGPT {
+            // ChatGPT login: no API key; the OAuth access token is fetched (and refreshed) per request.
+            let provider = HTTPModelProvider(profile: p.normalized(), apiKey: "")
+            let id = p.id
+            provider.accessTokenProvider = { force in try await ChatGPTAuthManager.shared.accessToken(for: id, forceRefresh: force) }
+            return provider
+        }
         return HTTPModelProvider(profile: p.normalized(), apiKey: KeychainStore.load(account: p.id.uuidString) ?? "")
     }
 

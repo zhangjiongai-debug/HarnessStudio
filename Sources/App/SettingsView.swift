@@ -40,6 +40,8 @@ struct ModelSettingsView: View {
                             Button(preset.name) { add(preset) }
                         }
                         Divider()
+                        Button("ChatGPT 登录（使用 ChatGPT 套餐）") { add(ProviderProfile(name: "ChatGPT", kind: .chatGPT, baseURL: "https://api.openai.com/v1", model: "")) }
+                        Divider()
                         Button("自定义 OpenAI 兼容") { add(ProviderProfile(name: "自定义", kind: .openAICompatible, baseURL: "https://", model: "")) }
                         Button("自定义 OpenAI Responses") { add(ProviderProfile(name: "自定义 Responses", kind: .openAIResponses, baseURL: "https://api.openai.com/v1", model: "")) }
                         Button("自定义 Anthropic") { add(ProviderProfile(name: "自定义 Claude", kind: .anthropic, baseURL: "https://api.anthropic.com", model: "")) }
@@ -48,6 +50,12 @@ struct ModelSettingsView: View {
                     Button {
                         guard let id = selection else { return }
                         KeychainStore.delete(account: id.uuidString)
+                        if model.config.profiles.first(where: { $0.id == id })?.kind == .chatGPT {
+                            Task { @MainActor in
+                                await ChatGPTAuthManager.shared.signOut(profileID: id)
+                                ChatGPTAuthManager.shared.forget(profileID: id)
+                            }
+                        }
                         BalanceCredentialStore.deleteAll(profileID: id)
                         model.balances.invalidate(profileID: id)
                         model.config.profiles.removeAll { $0.id == id }
@@ -112,7 +120,7 @@ struct ProfileEditor: View {
         switch profile.kind {
         case .openAICompatible:
             return "关闭时不发送 max_tokens / max_completion_tokens，交由服务端使用该模型的原生默认上限。"
-        case .openAIResponses:
+        case .openAIResponses, .chatGPT:
             return "关闭时不发送 max_output_tokens，交由服务端使用该模型的原生默认上限。"
         case .anthropic:
             return "Anthropic Messages 协议要求必传 max_tokens；关闭时按模型自动选择默认上限。"
@@ -137,8 +145,10 @@ struct ProfileEditor: View {
             Picker("接口类型", selection: $profile.kind) {
                 ForEach(ProviderKind.allCases) { Text($0.displayName).tag($0) }
             }
-            TextField("Base URL", text: $profile.baseURL).font(.callout.monospaced())
-            Text("请求地址：\(profile.endpointURL?.absoluteString ?? "无效")").font(.caption).foregroundStyle(.secondary)
+            if profile.kind != .chatGPT {
+                TextField("Base URL", text: $profile.baseURL).font(.callout.monospaced())
+                Text("请求地址：\(profile.endpointURL?.absoluteString ?? "无效")").font(.caption).foregroundStyle(.secondary)
+            }
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 TextField("模型名", text: $profile.model)
                     .font(.callout.monospaced())
@@ -169,6 +179,11 @@ struct ProfileEditor: View {
             } else {
                 Text(modelListHint).font(.caption).foregroundStyle(.secondary)
             }
+            if profile.kind == .chatGPT {
+                ChatGPTAccountSection(profileID: profile.id,
+                                      onSignedIn: { fetchModels() },
+                                      onChanged: { model.applyProvider() })
+            } else {
             HStack {
                 SecureField("API 密钥（存入钥匙串）", text: $apiKey)
                 Button(keySaved ? "已保存" : "保存密钥") {
@@ -180,12 +195,13 @@ struct ProfileEditor: View {
             }
             balanceSection
             Toggle("流式输出（SSE）", isOn: $profile.stream)
+            }
             Toggle("支持图片输入", isOn: Binding(get: { profile.acceptsImages }, set: { profile.supportsVision = $0 }))
                 .help("关闭时不能发送图片；未手动设置时默认允许，只对已知的纯文本模型关闭")
             if profile.kind == .openAICompatible {
                 Toggle("使用 max_completion_tokens（新版 OpenAI 模型）", isOn: $profile.useMaxCompletionTokens)
             }
-            if profile.kind == .openAIResponses {
+            if profile.kind.usesResponsesAPI {
                 Picker("思考级别", selection: $profile.reasoningEffort) {
                     Text("默认（不发送）").tag(ReasoningEffort?.none)
                     ForEach(ReasoningEffort.allCases) { effort in
@@ -194,6 +210,7 @@ struct ProfileEditor: View {
                 }
                 .help("随请求发送 reasoning.effort。仅推理模型（如 gpt-5 / o 系列）支持；不支持的模型请保持「默认」。")
             }
+            if profile.kind != .chatGPT {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Toggle("指定单次输出上限", isOn: $useMaxTokens)
@@ -234,6 +251,7 @@ struct ProfileEditor: View {
             VStack(alignment: .leading) {
                 Text("额外请求头（每行 Header: 值）").font(.caption)
                 TextEditor(text: $headersText).font(.caption.monospaced()).frame(height: 44)
+            }
             }
             HStack {
                 Button("保存配置") { onSave(collect()) }.keyboardShortcut("s", modifiers: .command)
@@ -346,6 +364,10 @@ struct ProfileEditor: View {
         testResult = ""
         let p = collect()
         let provider = HTTPModelProvider(profile: p, apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+        if p.kind == .chatGPT {
+            let id = p.id
+            provider.accessTokenProvider = { force in try await ChatGPTAuthManager.shared.accessToken(for: id, forceRefresh: force) }
+        }
         Task {
             do {
                 let tool = ToolSpec(name: "ping", description: "Reply tool", inputSchema: Schema.object(["ok": Schema.boolean()]))
@@ -368,8 +390,10 @@ struct ProfileEditor: View {
         let apiKeyToUse = key.isEmpty ? stored : key
         Task {
             do {
-                let models = try await ModelCatalog.fetch(profile: p, apiKey: apiKeyToUse)
+                let token = p.kind == .chatGPT ? try await ChatGPTAuthManager.shared.accessToken(for: p.id) : apiKeyToUse
+                let models = try await ModelCatalog.fetch(profile: p, apiKey: token)
                 profile.cachedModels = models
+                if p.kind == .chatGPT, profile.model.isEmpty, let first = models.first { profile.model = first.id }
                 profile.cachedModelsAt = Date()
                 profile.model = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
                 onSave(collect())

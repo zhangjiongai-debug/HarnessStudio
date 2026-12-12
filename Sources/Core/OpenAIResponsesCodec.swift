@@ -3,32 +3,45 @@ import Foundation
 /// OpenAI Responses API wire format (`POST /v1/responses`).
 enum OpenAIResponsesCodec {
     static func encodeRequest(_ r: ModelRequest, profile: ProviderProfile, stream: Bool) -> JSONValue {
+        // ChatGPT plan usage (preview) rejects max_output_tokens / temperature and wants function tools in a namespace.
+        let chatGPT = profile.kind == .chatGPT
+        let namespace: String? = chatGPT ? ChatGPTOAuth.toolNamespace : nil
         var body: [String: JSONValue] = [
             "model": .string(profile.model),
-            "input": .array(encodeInput(messages: r.messages, runtimeContext: r.runtimeContext)),
+            "input": .array(encodeInput(messages: r.messages, runtimeContext: r.runtimeContext, toolNamespace: namespace)),
             "store": false,
         ]
         if !r.system.isEmpty {
             body["instructions"] = .string(r.system)
         }
-        if let maxTokens = r.maxTokens ?? profile.maxTokens, maxTokens > 0 {
+        if !chatGPT, let maxTokens = r.maxTokens ?? profile.maxTokens, maxTokens > 0 {
             body["max_output_tokens"] = .number(Double(maxTokens))
         }
-        if let t = r.temperature ?? profile.temperature {
+        if !chatGPT, let t = r.temperature ?? profile.temperature {
             body["temperature"] = .number(t)
         }
         if let effort = profile.reasoningEffort {
             body["reasoning"] = .object(["effort": .string(effort.rawValue)])
         }
         if !r.tools.isEmpty {
-            body["tools"] = .array(r.tools.map { tool in
+            let functions: [JSONValue] = r.tools.map { tool in
                 .object([
                     "type": "function",
                     "name": .string(tool.name),
                     "description": .string(tool.description),
                     "parameters": tool.inputSchema,
                 ])
-            })
+            }
+            if let namespace {
+                body["tools"] = .array([.object([
+                    "type": "namespace",
+                    "name": .string(namespace),
+                    "description": "Local HarnessStudio agent tools (files, shell, tasks, MCP).",
+                    "tools": .array(functions),
+                ])])
+            } else {
+                body["tools"] = .array(functions)
+            }
         }
         if stream {
             body["stream"] = true
@@ -36,7 +49,7 @@ enum OpenAIResponsesCodec {
         return .object(body)
     }
 
-    static func encodeInput(messages: [ChatMessage], runtimeContext: String = "") -> [JSONValue] {
+    static func encodeInput(messages: [ChatMessage], runtimeContext: String = "", toolNamespace: String? = nil) -> [JSONValue] {
         var out: [JSONValue] = []
         for m in messages {
             switch m.role {
@@ -52,12 +65,14 @@ enum OpenAIResponsesCodec {
                     ]))
                 }
                 for use in m.toolUses {
-                    out.append(.object([
+                    var call: [String: JSONValue] = [
                         "type": "function_call",
                         "call_id": .string(use.id),
                         "name": .string(use.name),
                         "arguments": .string(use.input.isNull ? "{}" : use.input.jsonString()),
-                    ]))
+                    ]
+                    if let toolNamespace { call["namespace"] = .string(toolNamespace) }
+                    out.append(.object(call))
                 }
             case .user:
                 var texts: [String] = []
@@ -434,6 +449,8 @@ enum OpenAIResponsesCodec {
                 let msg = v["response"]?["error"]?["message"]?.stringValue
                     ?? v["error"]?["message"]?.stringValue
                     ?? "Response failed"
+                let code = v["response"]?["error"]?["code"]?.stringValue ?? v["error"]?["code"]?.stringValue
+                if let code, !code.isEmpty, !msg.contains(code) { throw ProviderError.api("\(msg) (\(code))") }
                 throw ProviderError.api(msg)
 
             case "error":

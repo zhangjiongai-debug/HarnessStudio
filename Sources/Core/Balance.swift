@@ -38,7 +38,10 @@ enum BalanceProvider: String, CaseIterable, Sendable {
         return nil
     }
 
-    static func detect(profile: ProviderProfile) -> BalanceProvider? { detect(baseURL: profile.baseURL) }
+    static func detect(profile: ProviderProfile) -> BalanceProvider? {
+        // ChatGPT login bills the user's ChatGPT plan: there is no balance to show.
+        profile.kind == .chatGPT ? nil : detect(baseURL: profile.baseURL)
+    }
 }
 
 struct BalanceAmount: Equatable, Sendable {

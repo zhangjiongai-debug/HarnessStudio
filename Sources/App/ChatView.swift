@@ -440,7 +440,12 @@ struct ChatView: View {
             }
             .font(.callout.monospaced())
             .foregroundStyle(.secondary)
-            if model.selectedProfile == nil || KeychainStore.load(account: model.selectedProfile!.id.uuidString) == nil {
+            if let p = model.selectedProfile, p.kind == .chatGPT {
+                if !ChatGPTAuthManager.shared.isSignedIn(p.id) {
+                    Label("还没有登录 ChatGPT：打开 设置 → 模型，点「使用 ChatGPT 登录」", systemImage: "person.crop.circle.badge.exclamationmark")
+                        .foregroundStyle(.orange)
+                }
+            } else if model.selectedProfile == nil || KeychainStore.load(account: model.selectedProfile!.id.uuidString) == nil {
                 Label("还没有填写 API 密钥：打开 设置 → 模型 填写（本地 Ollama 可不填）", systemImage: "key")
                     .foregroundStyle(.orange)
             }
@@ -717,7 +722,7 @@ struct ChatView: View {
         )
         .accessibilityIdentifier("composer-model-button")
         .help(profile.map { p in
-            p.kind == .openAIResponses
+            p.kind.usesResponsesAPI
                 ? "当前模型：\(p.name) · \(p.model) · 思考级别 \(reasoningLevelLabel(p.reasoningEffort))"
                 : "当前模型：\(p.name) · \(p.model)"
         } ?? "选择模型")
@@ -726,7 +731,7 @@ struct ChatView: View {
     private func composerModelLabel(_ profile: ProviderProfile?) -> (name: String, level: String?) {
         guard let profile else { return ("选择模型", nil) }
         return (modelPickerTitle(of: profile),
-                profile.kind == .openAIResponses ? reasoningLevelLabel(profile.reasoningEffort) : nil)
+                profile.kind.usesResponsesAPI ? reasoningLevelLabel(profile.reasoningEffort) : nil)
     }
 
     /// Capsule label: model name in primary colour, thinking level in gray.
@@ -1302,7 +1307,7 @@ struct ComposerModelPopover: View {
 
     private func modelRow(_ profile: ProviderProfile) -> some View {
         let selected = profile.id == model.config.selectedProfileID
-        let hasMenu = profile.kind == .openAIResponses
+        let hasMenu = profile.kind.usesResponsesAPI
         let detail = profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? profile.kind.displayName
             : "\(profile.name) · \(profile.kind.displayName)"

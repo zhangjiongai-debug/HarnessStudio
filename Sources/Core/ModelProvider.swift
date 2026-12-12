@@ -72,8 +72,11 @@ final class HTTPModelProvider: ModelProvider {
     }
 
     let profile: ProviderProfile
-    let apiKey: String
+    /// API key, or (ChatGPT login) the current OAuth access token. Never logged.
+    var apiKey: String
     let session: URLSession
+    /// ChatGPT login: returns a valid access token (true = force a refresh, used after a 401).
+    var accessTokenProvider: ((_ forceRefresh: Bool) async throws -> String)?
     var maxRetries: Int = 3
     var baseRetryDelay: TimeInterval = 1.0
     var maxRetryDelay: TimeInterval = 30.0
@@ -106,7 +109,7 @@ final class HTTPModelProvider: ModelProvider {
         case .openAICompatible:
             if !apiKey.isEmpty { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
             body = OpenAICodec.encodeRequest(request, profile: profile, stream: stream)
-        case .openAIResponses:
+        case .openAIResponses, .chatGPT:
             if !apiKey.isEmpty { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
             body = OpenAIResponsesCodec.encodeRequest(request, profile: profile, stream: stream)
         case .anthropic:
@@ -148,6 +151,7 @@ final class HTTPModelProvider: ModelProvider {
 
     private func completeWithRetry(_ request: ModelRequest, onDelta: DeltaHandler?) async throws -> ModelResponse {
         var attempt = 0
+        var forcedTokenRefresh = false
         while true {
             try Task.checkCancellation()
             do {
@@ -155,6 +159,13 @@ final class HTTPModelProvider: ModelProvider {
             } catch {
                 if error is CancellationError || (error as? URLError)?.code == .cancelled || Task.isCancelled {
                     throw error
+                }
+                if profile.kind == .chatGPT, !forcedTokenRefresh, let tokenProvider = accessTokenProvider,
+                   case ProviderError.http(let status, _) = error, status == 401 {
+                    // Access token rejected: refresh once and retry.
+                    forcedTokenRefresh = true
+                    apiKey = try await tokenProvider(true)
+                    continue
                 }
                 let normalizedError: Error
                 let retryInfo: (reason: String, retryAfter: TimeInterval?)?
@@ -164,6 +175,9 @@ final class HTTPModelProvider: ModelProvider {
                 } else {
                     normalizedError = error
                     retryInfo = Self.retryClassification(for: error)
+                }
+                if profile.kind == .chatGPT, let hint = Self.chatGPTPlanHint(normalizedError), !hint.retry {
+                    throw ProviderError.api(hint.message)
                 }
                 guard attempt < maxRetries, let info = retryInfo else {
                     throw normalizedError
@@ -237,8 +251,21 @@ final class HTTPModelProvider: ModelProvider {
         return nil
     }
 
+    private static func chatGPTPlanHint(_ error: Error) -> (message: String, retry: Bool)? {
+        switch error as? ProviderError {
+        case .http(_, let body)?: return ChatGPTOAuth.planErrorHint(body)
+        case .api(let msg)?: return ChatGPTOAuth.planErrorHint(msg)
+        default: return nil
+        }
+    }
+
     private func completeOnce(_ request: ModelRequest, onDelta: DeltaHandler?) async throws -> ModelResponse {
-        let stream = profile.stream
+        if profile.kind == .chatGPT {
+            guard let tokenProvider = accessTokenProvider else { throw ChatGPTAuthError.notSignedIn }
+            apiKey = try await tokenProvider(false)
+        }
+        // ChatGPT plan usage requires stream: true on every request.
+        let stream = profile.kind == .chatGPT ? true : profile.stream
         let urlRequest = try buildURLRequest(request, stream: stream, anthropicCacheControl: useAnthropicCacheControl)
         if !stream {
             let (data, response) = try await session.data(for: urlRequest)
@@ -268,7 +295,7 @@ final class HTTPModelProvider: ModelProvider {
             case .openAICompatible:
                 deltas = try openAI.consume(ev.data)
                 streamDone = openAI.done
-            case .openAIResponses:
+            case .openAIResponses, .chatGPT:
                 deltas = try openAIResponses.consume(event: ev.event, data: ev.data)
                 streamDone = openAIResponses.done
             case .anthropic:
@@ -284,7 +311,7 @@ final class HTTPModelProvider: ModelProvider {
         }
         switch profile.kind {
         case .openAICompatible: return openAI.finishResponse()
-        case .openAIResponses: return openAIResponses.finishResponse()
+        case .openAIResponses, .chatGPT: return openAIResponses.finishResponse()
         case .anthropic: return anthropic.finishResponse()
         }
     }
@@ -292,7 +319,7 @@ final class HTTPModelProvider: ModelProvider {
     private func decodeWhole(_ data: Data) throws -> ModelResponse {
         switch profile.kind {
         case .openAICompatible: return try OpenAICodec.decodeResponse(data)
-        case .openAIResponses: return try OpenAIResponsesCodec.decodeResponse(data)
+        case .openAIResponses, .chatGPT: return try OpenAIResponsesCodec.decodeResponse(data)
         case .anthropic: return try AnthropicCodec.decodeResponse(data)
         }
     }

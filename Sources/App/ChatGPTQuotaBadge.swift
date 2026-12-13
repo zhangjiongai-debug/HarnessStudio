@@ -12,8 +12,6 @@ private extension ChatGPTQuota {
 
     var remainingPercent: String { (100 - used).formatted(.number.precision(.fractionLength(0...1))) + "%" }
 
-    var percent: String { used.formatted(.number.precision(.fractionLength(0...1))) + "%" }
-
     func countdown(_ now: Date) -> String {
         guard let reset else { return "未提供重置时间" }
         let minutes = max(1, Int(ceil(reset.timeIntervalSince(now) / 60)))
@@ -76,7 +74,7 @@ struct ChatGPTQuotaBadge: View {
             .accessibilityValue(summary(context.date))
         }
         .onChange(of: showing) { _, open in
-            if open { Task { await store.refresh(id) } }
+            if open { Task { await store.refresh(id, manual: true) } }
         }
         .popover(isPresented: $showing, arrowEdge: .top) {
             TimelineView(.periodic(from: .now, by: 10)) { context in
@@ -93,19 +91,8 @@ struct ChatGPTQuotaBadge: View {
 
     private func details(_ now: Date) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Codex 额度").font(.headline)
-                Spacer()
-                if store.loading.contains(id) {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Button { Task { await store.refresh(id, manual: true) } } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }.buttonStyle(.plain).help("尝试刷新额度")
-                }
-            }
-            row("5 小时 · 上弧", value(300, at: now), now)
-            row("每周 · 下弧", value(10080, at: now), now)
+            row("5 小时", value(300, at: now), now)
+            row("每周", value(10080, at: now), now)
             Divider()
             if !ChatGPTAuthManager.shared.isSignedIn(id) {
                 Text("请先在模型设置中登录 ChatGPT。")
@@ -130,7 +117,7 @@ struct ChatGPTQuotaBadge: View {
                 Circle().fill(item?.warningColor ?? .gray.opacity(0.3)).frame(width: 8, height: 8)
                 Text(title).fontWeight(.medium)
                 Spacer()
-                Text(item.map { "剩余 \($0.remainingPercent) · 已用 \($0.percent)" } ?? "暂无数据").monospacedDigit()
+                Text(item.map { "剩余 \($0.remainingPercent)" } ?? "暂无数据").monospacedDigit()
             }
             if let item {
                 ProgressView(value: 100 - item.used, total: 100).tint(item.warningColor)

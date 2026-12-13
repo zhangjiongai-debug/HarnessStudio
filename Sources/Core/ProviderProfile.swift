@@ -65,8 +65,6 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     /// Newer OpenAI models want `max_completion_tokens` instead of `max_tokens`.
     var useMaxCompletionTokens: Bool = false
     var extraHeaders: [String: String] = [:]
-    /// Whether the model takes image input. nil = guess from the model name (see `acceptsImages`).
-    var supportsVision: Bool? = nil
     /// Thinking depth sent as `reasoning.effort` (Responses API only). nil = model default.
     var reasoningEffort: ReasoningEffort? = nil
     /// Last successfully fetched model list for this profile (nil = never fetched).
@@ -80,7 +78,7 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, name, kind, baseURL, model
         case maxTokens = "maxOutputTokens"
-        case temperature, stream, useMaxCompletionTokens, extraHeaders, supportsVision, reasoningEffort, cachedModels, cachedModelsAt, balanceTeamID
+        case temperature, stream, useMaxCompletionTokens, extraHeaders, reasoningEffort, cachedModels, cachedModelsAt, balanceTeamID
     }
 
     /// Trims the model id (and base URL) so typoed spaces don't get sent to the API.
@@ -124,7 +122,7 @@ struct ProviderProfile: Codable, Identifiable, Equatable, Hashable, Sendable {
         return 128_000
     }
 
-    var acceptsImages: Bool { supportsVision ?? Self.guessVision(model: model) }
+    var acceptsImages: Bool { Self.guessVision(model: model) }
 
     /// Models are assumed to take images unless the name matches a known text-only family.
     static func guessVision(model: String) -> Bool {

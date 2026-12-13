@@ -1011,7 +1011,7 @@ final class SessionController: ObservableObject, Identifiable {
         guard !t.isEmpty || !images.isEmpty else { return false }
         if images.isEmpty && t.hasPrefix("/") && handleCommand(t) { return true }
         if !images.isEmpty, let profile = app.selectedProfile, !profile.acceptsImages {
-            record.notices.append(ChatNotice(text: "当前模型 \(profile.model) 不支持图片输入：请换一个支持图片的模型，或在 设置 → 模型 里打开「支持图片输入」"))
+            record.notices.append(ChatNotice(text: "当前模型 \(profile.model) 不支持图片输入：请切换到支持图片的模型"))
             return false
         }
         let input = UserInput(text: t, images: images)

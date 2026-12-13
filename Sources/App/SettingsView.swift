@@ -198,8 +198,6 @@ struct ProfileEditor: View {
             balanceSection
             Toggle("流式输出（SSE）", isOn: $profile.stream)
             }
-            Toggle("支持图片输入", isOn: Binding(get: { profile.acceptsImages }, set: { profile.supportsVision = $0 }))
-                .help("关闭时不能发送图片；未手动设置时默认允许，只对已知的纯文本模型关闭")
             if profile.kind == .openAICompatible {
                 Toggle("使用 max_completion_tokens（新版 OpenAI 模型）", isOn: $profile.useMaxCompletionTokens)
             }

@@ -249,7 +249,7 @@ struct CoreTests {
         let gone = ImageRef(path: dir.appendingPathComponent("missing.png").path, mediaType: "image/png", width: 1, height: 1)
         check(OpenAICodec.encodeMessages(system: "", messages: [ChatMessage(role: .user, blocks: [.image(gone)])])[0]["content"]?.stringValue == gone.placeholder, "OpenAI: missing file becomes a placeholder")
 
-        var deepseek = ProviderProfile(name: "d", kind: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat")
+        let deepseek = ProviderProfile(name: "d", kind: .openAICompatible, baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat")
         let gpt = ProviderProfile(name: "g", kind: .openAICompatible, baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini")
         check(!deepseek.acceptsImages && gpt.acceptsImages, "Vision: guessed from model name")
         check(ProviderProfile.guessVision(model: "grok-4.7") && ProviderProfile.guessVision(model: "some-new-model"), "Vision: unknown models are allowed by default")
@@ -257,8 +257,14 @@ struct CoreTests {
         let request = ModelRequest(system: "", messages: [msg], tools: [], maxTokens: 10, temperature: nil)
         let body = (try? HTTPModelProvider(profile: deepseek, apiKey: "k").buildURLRequest(request, stream: false))?.httpBody.flatMap { JSONValue.parse(data: $0) }
         check(body?["messages"]?[0]?["content"]?.stringValue == "what is this\n\(ref.placeholder)", "Vision: non-vision model gets a placeholder")
-        deepseek.supportsVision = true
-        check(deepseek.acceptsImages, "Vision: explicit setting overrides the guess")
+        func legacyProfile(_ profile: ProviderProfile, enabled: Bool) throws -> ProviderProfile {
+            let data = try JSONEncoder().encode(profile)
+            var object = try JSONDecoder().decode([String: JSONValue].self, from: data)
+            object["supportsVision"] = .bool(enabled)
+            return try JSONDecoder().decode(ProviderProfile.self, from: JSONEncoder().encode(object))
+        }
+        check((try? legacyProfile(gpt, enabled: false))?.acceptsImages == true, "Vision: ignore legacy opt-out")
+        check((try? legacyProfile(deepseek, enabled: true))?.acceptsImages == false, "Vision: ignore legacy text-only override")
 
         let c = ContextCompactor(transcriptDir: ws.appendingPathComponent(".transcripts"), toolResultsDir: ws.appendingPathComponent(".task_outputs/tool-results"))
         let older = ChatMessage(role: .user, blocks: [.text("first"), .image(ref)])

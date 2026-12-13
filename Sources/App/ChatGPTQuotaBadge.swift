@@ -42,7 +42,7 @@ struct ChatGPTQuotaBadge: View {
     }
 
     private func segment(_ item: ChatGPTQuota?, start: CGFloat, length: CGFloat) -> some View {
-        let style = StrokeStyle(lineWidth: 2.5, lineCap: .round)
+        let style = StrokeStyle(lineWidth: 2, lineCap: .round)
         return ZStack {
             Circle().trim(from: start, to: start + length)
                 .stroke(Color.gray.opacity(item == nil ? 0.3 : 1), style: style)
@@ -63,7 +63,7 @@ struct ChatGPTQuotaBadge: View {
                     segment(value(300, at: context.date), start: 0.035, length: 2.0 / 3 - 0.07)
                     segment(value(10080, at: context.date), start: 2.0 / 3 + 0.035, length: 1.0 / 3 - 0.07)
                 }
-                .frame(width: 19, height: 19)
+                .frame(width: 17, height: 17)
                 .rotationEffect(.degrees(150))
                 .frame(width: 32, height: 32)
                 .background(Color.primary.opacity(hovered ? 0.08 : 0), in: Circle())

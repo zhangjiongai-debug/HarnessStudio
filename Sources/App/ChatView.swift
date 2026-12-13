@@ -1658,10 +1658,12 @@ fileprivate func balanceHelp(_ state: BalanceState) -> String {
 }
 
 fileprivate func modelPickerTitle(of profile: ProviderProfile) -> String {
-    let raw = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !raw.isEmpty { return raw }
-    let name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
-    return name.isEmpty ? "未命名模型" : name
+    for value in [profile.model, profile.name] {
+        let title = value.prefix { $0 != "(" && $0 != "（" }
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { return title }
+    }
+    return "未命名模型"
 }
 
 /// Thinking level shown next to the model name, e.g. "中" (no "思考" prefix).

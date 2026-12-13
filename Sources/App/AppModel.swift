@@ -590,12 +590,6 @@ final class AppModel: ObservableObject {
 
     func bump() { stateVersion &+= 1 }
 
-    func toggleInspectorTab(_ tab: InspectorTab) {
-        let next = InspectorRailLayout.toggled(isPresented: showInspector, current: inspectorTab, clicked: tab)
-        inspectorTab = next.tab
-        showInspector = next.isPresented
-    }
-
     func openInspectorTab(_ tab: InspectorTab) {
         inspectorTab = tab
         showInspector = true

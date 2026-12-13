@@ -89,13 +89,16 @@ struct SnapshotTests {
         if tasks.count == 2 { _ = try? model.harness.tasks.addDependencies(tasks[1].id, [tasks[0].id]) }
 
         let size = CGSize(width: 1440, height: 900)
-        // Default state: inspector collapsed, narrow icon-only rail pinned on the right edge.
-        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-rail-collapsed.png")
-        // Pointer hovering on the right rail: floating drawer with labels slides out to the left.
-        snapshot(ContentView(forceRailExpanded: true).environmentObject(model), size: size, path: "/tmp/harnessstudio-rail-hover.png")
+        model.showInspector = false
+        snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-inspector-collapsed.png")
         model.openInspectorTab(.changes)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-main.png")
-        snapshot(ContentView(forceRailExpanded: true).environmentObject(model), size: size, path: "/tmp/harnessstudio-main-rail-hover.png")
+        model.showInspector = false
+        model.showInspector = true
+        precondition(model.inspectorTab == .changes)
+        model.openInspectorTab(.tasks)
+        model.openInspectorTab(.tasks)
+        precondition(model.showInspector && model.inspectorTab == .tasks)
         UserDefaults.standard.set(ChangesSubtab.session.rawValue, forKey: "inspector.changes.subtab")
         model.openInspectorTab(.changes)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-changes-diff.png")

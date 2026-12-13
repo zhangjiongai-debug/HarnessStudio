@@ -1712,16 +1712,7 @@ struct CoreTests {
         check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
 
-        check(InspectorTab.allCases.count == 11 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector rail: all 11 tabs have icon and title")
-        check(InspectorRailLayout.collapsedWidth < 56 && InspectorRailLayout.expandedWidth > InspectorRailLayout.collapsedWidth + 50, "Inspector rail: collapsed strip is icon-narrow and hover drawer is wider")
-        check(InspectorRailLayout.displayWidth(isHovered: false) == InspectorRailLayout.collapsedWidth, "Inspector rail: unhovered width stays narrow")
-        check(InspectorRailLayout.displayWidth(isHovered: true) == InspectorRailLayout.expandedWidth, "Inspector rail: hovered width expands leftward with labels")
-        let s1 = InspectorRailLayout.toggled(isPresented: false, current: .changes, clicked: .skills)
-        check(s1.isPresented && s1.tab == .skills, "Inspector rail: clicking while collapsed expands that tab")
-        let s2 = InspectorRailLayout.toggled(isPresented: s1.isPresented, current: s1.tab, clicked: .mcp)
-        check(s2.isPresented && s2.tab == .mcp, "Inspector rail: clicking another tab switches content while staying expanded")
-        let s3 = InspectorRailLayout.toggled(isPresented: s2.isPresented, current: s2.tab, clicked: .mcp)
-        check(!s3.isPresented && s3.tab == .mcp, "Inspector rail: clicking the active tab again collapses the panel")
+        check(InspectorTab.allCases.count == 11 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: all 11 tabs have icon and title")
     }
 
     static func testWorkspaceRegistry() {

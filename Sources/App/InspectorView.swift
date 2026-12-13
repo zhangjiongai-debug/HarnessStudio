@@ -25,200 +25,57 @@ struct InspectorView: View {
     }
 }
 
-/// Narrow icon-only activity rail pinned to the right edge of the window.
-/// Hovering slides a floating drawer out to the left with full labels; clicking an item toggles its panel.
-struct InspectorRailView: View {
-    static let collapsedWidth: CGFloat = InspectorRailLayout.collapsedWidth
-    static let expandedWidth: CGFloat = InspectorRailLayout.expandedWidth
-
-    var forceExpanded: Bool = false
+struct InspectorControls: View {
     @EnvironmentObject var model: AppModel
-    @State private var hovering = false
-
-    private var isExpanded: Bool {
-        hovering || forceExpanded
-    }
-
-    private func badgeCount(_ tab: InspectorTab) -> Int {
-        let plans = model.pendingPlanCount
-        switch tab {
-        case .approvals: return model.pendingApprovals.count + plans
-        case .team: return plans
-        default: return 0
-        }
-    }
 
     var body: some View {
         let _ = model.stateVersion
-        let currentWidth = InspectorRailLayout.displayWidth(isHovered: hovering, forceExpanded: forceExpanded)
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 3) {
+        let plans = model.pendingPlanCount
+        let toggleTitle = model.showInspector ? "收起右栏" : "展开右栏"
+        HStack(spacing: 6) {
+            Menu {
                 ForEach(InspectorTab.allCases) { tab in
-                    railButton(tab, isExpanded: isExpanded)
+                    let count = tab == .approvals ? model.pendingApprovals.count + plans : (tab == .team ? plans : 0)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) { model.openInspectorTab(tab) }
+                    } label: {
+                        Label(count > 0 ? "\(tab.title) (\(count))" : tab.title, systemImage: tab.icon)
+                    }
+                    .accessibilityIdentifier("harnessstudio.inspector-tab.\(tab.rawValue)")
                 }
-            }
-            .padding(.vertical, 8)
-            .padding(.horizontal, 6)
-        }
-        .frame(width: currentWidth)
-        .frame(maxHeight: .infinity, alignment: .top)
-        .clipped()
-        .background {
-            ZStack {
-                Color(nsColor: .windowBackgroundColor)
-                    .opacity(isExpanded ? 0.88 : 1.0)
-                if isExpanded {
-                    Rectangle().fill(.regularMaterial)
-                } else {
-                    Color.primary.opacity(0.025)
-                }
-            }
-        }
-        .background(
-            RailHoverTracker { next in
-                guard hovering != next else { return }
-                withAnimation(.easeOut(duration: 0.16)) {
-                    hovering = next
-                }
-            }
-        )
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(Color(nsColor: .separatorColor))
-                .frame(width: 1)
-        }
-        .shadow(color: .black.opacity(isExpanded ? 0.16 : 0), radius: 12, x: -4, y: 0)
-        .accessibilityIdentifier(InspectorRailLayout.railAccessibilityID)
-    }
-
-    @ViewBuilder
-    private func railButton(_ tab: InspectorTab, isExpanded: Bool) -> some View {
-        let isActive = model.showInspector && model.inspectorTab == tab
-        let count = badgeCount(tab)
-        let rowWidth = (isExpanded ? Self.expandedWidth : Self.collapsedWidth) - 12
-        Button {
-            withAnimation(.easeInOut(duration: 0.16)) {
-                model.toggleInspectorTab(tab)
-            }
-        } label: {
-            HStack(spacing: 8) {
-                ZStack(alignment: .topTrailing) {
-                    Image(systemName: tab.icon)
-                        .font(.system(size: tab == .team ? 11.5 : 13.5, weight: isActive ? .semibold : .regular))
-                        .frame(width: 20, height: 20, alignment: .center)
-                    if count > 0 && !isExpanded {
-                        Circle()
-                            .fill(Color.orange)
-                            .frame(width: 6.5, height: 6.5)
-                            .offset(x: 2.5, y: -1.5)
+            } label: {
+                VStack(spacing: 3) {
+                    ForEach(0..<2) { _ in
+                        HStack(spacing: 3) {
+                            Circle().strokeBorder(lineWidth: 1.25).frame(width: 6, height: 6)
+                            Capsule().frame(width: 9, height: 1.3)
+                        }
                     }
                 }
-                Text(tab.title)
-                    .font(.system(size: 12.5, weight: isActive ? .semibold : .regular))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .opacity(isExpanded ? 1 : 0)
-                Spacer(minLength: 0)
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4.5)
-                        .padding(.vertical, 1)
-                        .background(Capsule().fill(Color.orange))
-                        .opacity(isExpanded ? 1 : 0)
-                }
+                .frame(width: 32, height: 30)
+                .contentShape(Rectangle())
+                .hoverFill(Circle())
             }
-            .foregroundStyle(isActive ? Color.accentColor : Color.primary.opacity(0.78))
-            .padding(.horizontal, 6)
-            .frame(width: rowWidth, height: 32, alignment: .leading)
-            .clipped()
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isActive ? Color.accentColor.opacity(0.14) : Color.clear)
-            )
-            .overlay(alignment: .leading) {
-                if isActive {
-                    Capsule()
-                        .fill(Color.accentColor)
-                        .frame(width: 2.5, height: 15)
-                }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("右栏功能")
+            .accessibilityLabel("右栏功能")
+            .accessibilityIdentifier("harnessstudio.inspector-menu")
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) { model.showInspector.toggle() }
+            } label: {
+                ToolbarHoverIcon(title: toggleTitle, systemImage: "sidebar.right")
+                    .font(.system(size: 16))
             }
-            .hoverFill(RoundedRectangle(cornerRadius: 7, style: .continuous), opacity: isActive ? 0.04 : 0.08)
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(tab.title)
-        .accessibilityIdentifier(InspectorRailLayout.itemAccessibilityID(tab))
-    }
-}
-
-/// AppKit tracking region for the floating right rail: expands immediately on pointer entry and
-/// verifies pointer exit after a brief debounce so layout animations never cause hover flicker.
-private struct RailHoverTracker: NSViewRepresentable {
-    var onChange: (Bool) -> Void
-
-    func makeNSView(context: Context) -> RailTrackerView {
-        let view = RailTrackerView()
-        view.onChange = onChange
-        return view
-    }
-
-    func updateNSView(_ view: RailTrackerView, context: Context) {
-        view.onChange = onChange
-    }
-
-    final class RailTrackerView: NSView {
-        var onChange: (Bool) -> Void = { _ in }
-        private var exitWorkItem: DispatchWorkItem?
-
-        override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-        override func updateTrackingAreas() {
-            super.updateTrackingAreas()
-            trackingAreas.forEach(removeTrackingArea)
-            addTrackingArea(NSTrackingArea(
-                rect: bounds,
-                options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
-                owner: self,
-                userInfo: nil
-            ))
-        }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            DispatchQueue.main.async { [weak self] in self?.syncInitial() }
-        }
-
-        override func mouseEntered(with event: NSEvent) {
-            exitWorkItem?.cancel()
-            exitWorkItem = nil
-            onChange(true)
-        }
-
-        override func mouseExited(with event: NSEvent) {
-            exitWorkItem?.cancel()
-            let item = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                if let window = self.window, window.isVisible {
-                    let local = self.convert(window.mouseLocationOutsideOfEventStream, from: nil)
-                    if self.bounds.contains(local) { return }
-                }
-                self.onChange(false)
-            }
-            exitWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: item)
-        }
-
-        private func syncInitial() {
-            guard let window, window.isVisible else { return }
-            let inside = bounds.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
-            if inside { onChange(true) }
+            .buttonStyle(.plain)
+            .help(toggleTitle)
+            .accessibilityIdentifier("harnessstudio.inspector-toggle")
         }
     }
 }
 
-/// Draggable vertical divider on the left edge of the expanded inspector panel.
 struct InspectorResizeDivider: View {
     @Binding var width: Double
     var maxAllowed: CGFloat

@@ -2,14 +2,13 @@ import AppKit
 import SwiftUI
 
 struct ContentView: View {
-    var forceRailExpanded: Bool = false
     @EnvironmentObject var model: AppModel
     @State private var columnVisibility = NavigationSplitViewVisibility.automatic
     @AppStorage("inspector.width") private var inspectorWidth: Double = 380
     @State private var detailWidth: CGFloat = 1180
 
     private var effectiveInspectorWidth: CGFloat {
-        let maxAllowed = max(300, detailWidth - InspectorRailView.collapsedWidth - 280)
+        let maxAllowed = max(300, detailWidth - 280)
         return min(max(CGFloat(inspectorWidth), 300), min(620, maxAllowed))
     }
 
@@ -34,23 +33,18 @@ struct ContentView: View {
                 if model.showInspector {
                     InspectorResizeDivider(
                         width: $inspectorWidth,
-                        maxAllowed: min(620, max(300, detailWidth - InspectorRailView.collapsedWidth - 280))
+                        maxAllowed: min(620, max(300, detailWidth - 280))
                     )
                     InspectorView()
                         .frame(width: effectiveInspectorWidth)
                         .frame(maxHeight: .infinity)
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
-
-                // Reserve only the narrow icon strip in layout; on hover, InspectorRailView
-                // floats leftward over the content without shifting ChatView or InspectorView.
-                Color.clear
-                    .frame(width: InspectorRailView.collapsedWidth)
-                    .frame(maxHeight: .infinity)
             }
-            .overlay(alignment: .trailing) {
-                InspectorRailView(forceExpanded: forceRailExpanded)
-                    .zIndex(10)
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    InspectorControls()
+                }
             }
             .background(
                 GeometryReader { geo in

@@ -5,7 +5,7 @@ extension Harness {
         let r = registry
 
         // s01/s02 core tools
-        r.register("bash", "Run a shell command (zsh). Runs inside the macOS Seatbelt sandbox by default (workspace + /tmp write only, no network). Set bypass_sandbox=true ONLY for commands that genuinely require network access, port binding, or writing outside the workspace. For builds, tests, or releases whose result you need before continuing, run in foreground with an adequate timeout (e.g. 300-600s). Only set run_in_background=true for long-running servers/watchers or work you do not need to wait on immediately.",
+        r.register("bash", "Run a shell command (zsh). Runs inside the macOS Seatbelt sandbox by default (writable: workspace, configured allowed write paths, and /tmp). Keep commands inside writable roots (or read-only host inspections) sandboxed (bypass_sandbox=false); if a command must write, compile, or build artifacts inside a directory outside those writable roots (or requires network when disabled), set bypass_sandbox=true directly rather than failing inside Seatbelt first. For builds, tests, or releases whose result you need before continuing, run in foreground with an adequate timeout (e.g. 300-600s). Only set run_in_background=true for long-running servers/watchers or work you do not need to wait on immediately.",
                    schema: Schema.object([
                        "command": Schema.string(),
                        "bypass_sandbox": Schema.boolean("Set true ONLY when network access, port binding, or host paths outside workspace are required (requests approval in ask mode). Default false."),
@@ -244,7 +244,7 @@ extension Harness {
 
         // s05 planning
         let todoItem = Schema.object(["content": Schema.string(), "status": Schema.enumString(["pending", "in_progress", "completed"])], required: ["content", "status"])
-        r.register("todo_write", "Replace the session todo list. Keep exactly one item in_progress while working.",
+        r.register("todo_write", "Replace the session todo list. Always batch todo_write in the same turn alongside your other tool calls rather than calling it alone; keep at most one item in_progress while working.",
                    schema: Schema.object(["todos": Schema.array(of: todoItem)], required: ["todos"]), category: .planning) { [weak self] input, ctx in
             guard let runner = self?.runner(for: ctx) else { return "Error: no session" }
             return try runner.todo.update(input["todos"] ?? .array([]))

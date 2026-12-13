@@ -17,7 +17,9 @@ final class ContextCompactor {
     /// instead of letting input tokens grow unbounded. Set nil or <= 0 to disable.
     var softCapTokens: Int? = 80_000
     var toolResultBatchCharLimit = 200_000
-    var largeResultCharLimit = 18_000
+    var largeResultCharLimit = 8_000
+    /// Batch-ages older consumed tool results (beyond `keepRecentResults`) once their combined raw size exceeds this budget.
+    var agedToolResultCharBudget = 36_000
     var summaryInputCharLimit = 80_000
     var keepRecentResults = 3
     var snipTrigger = 60
@@ -85,6 +87,8 @@ final class ContextCompactor {
                     if includeThinking { return a + t.count }
                     // AnthropicCodec replays at most a ~320-char condensed note when tool_use has no text.
                     return (m.role == .assistant && m.hasToolUse && !hasVisibleText && !t.isEmpty) ? a + min(t.count + 20, 340) : a
+                case .reasoning:
+                    return a
                 case .toolUse(_, let n, let i): return a + n.count + i.jsonString().count + 20
                 case .toolResult(_, let c, _): return a + c.count + 20
                 case .image(let ref): return a + ref.estimatedChars
@@ -132,16 +136,29 @@ final class ContextCompactor {
         return c
     }
 
+    static func headTailPreview(_ raw: String, maxChars: Int) -> String {
+        let budget = max(64, maxChars)
+        guard raw.count > budget else { return raw }
+        let headCount = budget / 2
+        let tailCount = budget - headCount
+        let omitted = raw.count - headCount - tailCount
+        guard omitted > 0 else { return raw }
+        let head = String(raw.prefix(headCount))
+        let tail = String(raw.suffix(tailCount))
+        return "\(head)\n... [\(omitted) of \(raw.count) chars omitted] ...\n\(tail)"
+    }
+
     func persistedPreview(_ id: String, _ output: String, previewChars: Int = 2000) -> String {
         let path: String
-        let preview: String
+        let raw: String
         if let saved = persistedPath(output) {
             path = saved
-            preview = String(((try? String(contentsOfFile: saved, encoding: .utf8)) ?? output).prefix(previewChars))
+            raw = (try? String(contentsOfFile: saved, encoding: .utf8)) ?? output
         } else {
             path = saveOutput(id, output).path
-            preview = String(output.prefix(previewChars))
+            raw = output
         }
+        let preview = Self.headTailPreview(raw, maxChars: previewChars)
         return "<persisted-output>\nFull output: \(path)\nPreview:\n\(preview)\n</persisted-output>"
     }
 
@@ -492,7 +509,8 @@ final class ContextCompactor {
         let digestSection = renderDigestLines(digest)
         let header = digestSection.isEmpty ? "" : "Structured activity ledger:\n\(digestSection.joined(separator: "\n"))\n\n"
         let enc = JSONEncoder()
-        let conversation = messages.compactMap { try? enc.encode($0) }.map { String(decoding: $0, as: UTF8.self) }.joined(separator: "\n")
+        let stripped = messages.map { $0.strippingEncryptedReasoning() }
+        let conversation = stripped.compactMap { try? enc.encode($0) }.map { String(decoding: $0, as: UTF8.self) }.joined(separator: "\n")
         let remainingLimit = max(4_000, summaryInputCharLimit - header.count)
         if conversation.count <= remainingLimit { return header + conversation }
         let head = remainingLimit / 4
@@ -534,10 +552,27 @@ final class ContextCompactor {
         return [compacted]
     }
 
+    func agedConsumedToolResultChars(_ messages: [ChatMessage]) -> Int {
+        let unseen = Self.unseenPositions(messages)
+        var sizes: [Int] = []
+        for (mi, m) in messages.enumerated() where m.role == .user && !unseen.contains(mi) {
+            for b in m.blocks {
+                if case .toolResult(_, let content, _) = b {
+                    sizes.append(content.hasPrefix("[Earlier tool result saved at ") ? 0 : content.count)
+                }
+            }
+        }
+        guard sizes.count > keepRecentResults else { return 0 }
+        return sizes.dropLast(keepRecentResults).reduce(0, +)
+    }
+
     /// Runs before every model call.
     func prepare(_ messages: [ChatMessage], activeRequest: String, usageSnapshot: UsageSnapshot? = nil) async -> [ChatMessage] {
         var m = toolResultBudget(messages)
         m = snipCompact(m)
+        if agedToolResultCharBudget > 0 && agedConsumedToolResultChars(m) > agedToolResultCharBudget {
+            m = microCompact(m, targetChars: nil)
+        }
         if !exceedsBudget(m, usageSnapshot: usageSnapshot) { return m }
         m = dropOldImages(m)
         if !exceedsBudget(m, usageSnapshot: usageSnapshot) { return m }

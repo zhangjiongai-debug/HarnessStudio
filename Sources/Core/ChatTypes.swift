@@ -6,17 +6,25 @@ enum ChatRole: String, Codable, Sendable { case user, assistant }
 enum ContentBlock: Codable, Equatable, Sendable {
     case text(String)
     case thinking(String)
+    /// Responses API stateless (`store: false`) reasoning state for lossless multi-turn replay and KV-cache prefix continuity.
+    case reasoning(id: String?, summary: [String], encryptedContent: String)
     case toolUse(id: String, name: String, input: JSONValue)
     case toolResult(toolUseId: String, content: String, isError: Bool)
     case image(ImageRef)
 
-    private enum CodingKeys: String, CodingKey { case type, text, id, name, input, toolUseId, content, isError, image }
+    private enum CodingKeys: String, CodingKey { case type, text, id, summary, encryptedContent, name, input, toolUseId, content, isError, image }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         switch try c.decode(String.self, forKey: .type) {
         case "text": self = .text(try c.decode(String.self, forKey: .text))
         case "thinking": self = .thinking(try c.decode(String.self, forKey: .text))
+        case "reasoning":
+            self = .reasoning(
+                id: try c.decodeIfPresent(String.self, forKey: .id),
+                summary: (try? c.decode([String].self, forKey: .summary)) ?? [],
+                encryptedContent: try c.decode(String.self, forKey: .encryptedContent)
+            )
         case "tool_use":
             self = .toolUse(id: try c.decode(String.self, forKey: .id), name: try c.decode(String.self, forKey: .name),
                             input: try c.decode(JSONValue.self, forKey: .input))
@@ -33,6 +41,11 @@ enum ContentBlock: Codable, Equatable, Sendable {
         switch self {
         case .text(let t): try c.encode("text", forKey: .type); try c.encode(t, forKey: .text)
         case .thinking(let t): try c.encode("thinking", forKey: .type); try c.encode(t, forKey: .text)
+        case .reasoning(let id, let summary, let encryptedContent):
+            try c.encode("reasoning", forKey: .type)
+            try c.encodeIfPresent(id, forKey: .id)
+            if !summary.isEmpty { try c.encode(summary, forKey: .summary) }
+            try c.encode(encryptedContent, forKey: .encryptedContent)
         case .toolUse(let id, let name, let input):
             try c.encode("tool_use", forKey: .type); try c.encode(id, forKey: .id)
             try c.encode(name, forKey: .name); try c.encode(input, forKey: .input)
@@ -44,6 +57,7 @@ enum ContentBlock: Codable, Equatable, Sendable {
     }
 
     var textValue: String? { if case .text(let t) = self { return t }; return nil }
+    var isReasoning: Bool { if case .reasoning = self { return true }; return false }
     var isToolResult: Bool { if case .toolResult = self { return true }; return false }
     var isToolUse: Bool { if case .toolUse = self { return true }; return false }
     var imageValue: ImageRef? { if case .image(let r) = self { return r }; return nil }
@@ -89,6 +103,13 @@ struct ChatMessage: Codable, Equatable, Identifiable, Sendable {
             if case .image(let r) = b, !keeping.contains(r) { return .text(r.placeholder) }
             return b
         }
+        return m
+    }
+    /// Drops opaque `encryptedContent` blobs before serializing history for human/LLM summarization.
+    func strippingEncryptedReasoning() -> ChatMessage {
+        guard blocks.contains(where: { $0.isReasoning }) else { return self }
+        var m = self
+        m.blocks = blocks.filter { !$0.isReasoning }
         return m
     }
     var isToolResultMessage: Bool { role == .user && blocks.contains { $0.isToolResult } }

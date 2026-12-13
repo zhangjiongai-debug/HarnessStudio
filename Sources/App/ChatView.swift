@@ -1805,16 +1805,18 @@ struct MessageView: View {
                 ForEach(Array(message.blocks.enumerated()), id: \.offset) { _, b in
                     switch b {
                     case .thinking(let t):
-                        DisclosureGroup("思考过程") {
-                            Text(t).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
-                        }.font(.callout)
+                        if !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            DisclosureGroup("思考过程") {
+                                Text(t).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+                            }.font(.callout)
+                        }
                     case .text(let t):
                         if !t.isEmpty { MarkdownText(text: t) }
                     case .toolUse(let id, let name, let input):
                         let r = results[id]
                         ToolCallCard(name: name, input: input.jsonString(pretty: true), output: r?.0, isError: r?.1 ?? false,
                                      running: r == nil && session.isRunning)
-                    case .toolResult, .image:
+                    case .toolResult, .image, .reasoning:
                         EmptyView()
                     }
                 }

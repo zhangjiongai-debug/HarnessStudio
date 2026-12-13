@@ -66,8 +66,8 @@ enum AnthropicCodec {
         switch b {
         case .text(let t):
             return t.isEmpty ? nil : .object(["type": "text", "text": .string(t)])
-        case .thinking:
-            return nil // unsigned reasoning from other providers cannot be replayed
+        case .thinking, .reasoning:
+            return nil // unsigned / opaque reasoning from other providers cannot be replayed
         case .toolUse(let id, let name, let input):
             let obj: JSONValue = input.objectValue != nil ? input : .object([:])
             return .object(["type": "tool_use", "id": .string(id), "name": .string(name), "input": obj])

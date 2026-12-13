@@ -430,6 +430,7 @@ struct GeneralSettingsView: View {
                 ForEach(model.config.workspaces, id: \.self) { ws in
                     let active = ws == model.config.workspacePath
                     let isDefault = model.isDefaultWorkspace(ws)
+                    let isManaged = model.isManagedWorkspace(ws)
                     let busy = model.isWorkspaceRunning(ws)
                     HStack(spacing: 8) {
                         Image(systemName: active ? "folder.fill" : "folder")
@@ -437,8 +438,13 @@ struct GeneralSettingsView: View {
                         Text(URL(fileURLWithPath: ws).lastPathComponent)
                             .fontWeight(active ? .semibold : .regular)
                             .lineLimit(1)
+                            .help((ws as NSString).abbreviatingWithTildeInPath)
                         if isDefault {
                             Text("默认").font(.caption2).foregroundStyle(.secondary)
+                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                        } else if !isManaged {
+                            Text("本地目录").font(.caption2).foregroundStyle(.secondary)
                                 .padding(.horizontal, 5).padding(.vertical, 1)
                                 .background(Capsule().fill(Color.secondary.opacity(0.12)))
                         }
@@ -451,17 +457,18 @@ struct GeneralSettingsView: View {
                         }
                         Button("打开") { model.revealWorkspace(ws) }
                         if !isDefault {
-                            Button("移到废纸篓…", role: .destructive) { trashingWorkspace = ws }
+                            Button(isManaged ? "移到废纸篓…" : "从列表移除…", role: .destructive) { trashingWorkspace = ws }
                                 .disabled(busy)
                         }
                     }
                 }
                 HStack {
                     Button("新建工作区…") { showNewWorkspaceSheet = true }
+                    Button("打开本地目录…") { _ = model.chooseExternalWorkspace() }
                     Button("刷新列表") { model.refreshWorkspaces() }
                     Spacer()
                 }
-                Text("所有工作区统一托管在 ~/HarnessStudio/workspaces/<名称> 下（默认工作区为 default，旧版 ~/HarnessStudio/workspace 首次启动时自动迁移到 default）。切换工作区不会停止其他工作区的会话、后台任务或定时任务。")
+                Text("托管工作区位于 ~/HarnessStudio/workspaces/<名称> 下（默认工作区为 default），也可通过「打开本地目录…」直接绑定已有 Git 仓库目录作为工作区，避免跨目录沙箱阻塞。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("权限") {
@@ -555,9 +562,11 @@ struct GeneralSettingsView: View {
             NewWorkspaceSheet()
                 .environmentObject(model)
         }
-        .alert("将工作区移到废纸篓？", isPresented: Binding(get: { trashingWorkspace != nil }, set: { if !$0 { trashingWorkspace = nil } })) {
+        .alert(trashingWorkspace.map { model.isManagedWorkspace($0) ? "将工作区移到废纸篓？" : "从列表移除工作区？" } ?? "移除工作区",
+               isPresented: Binding(get: { trashingWorkspace != nil }, set: { if !$0 { trashingWorkspace = nil } })) {
             Button("取消", role: .cancel) { trashingWorkspace = nil }
-            Button("移到废纸篓", role: .destructive) {
+            let managed = trashingWorkspace.map { model.isManagedWorkspace($0) } ?? true
+            Button(managed ? "移到废纸篓" : "从列表移除", role: .destructive) {
                 if let ws = trashingWorkspace {
                     trashingWorkspace = nil
                     model.removeWorkspace(ws)
@@ -565,7 +574,12 @@ struct GeneralSettingsView: View {
             }
         } message: {
             let name = trashingWorkspace.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
-            Text("工作区「\(name)」目录将被移入废纸篓（可随时从废纸篓找回），历史会话记录仍会保留。")
+            let managed = trashingWorkspace.map { model.isManagedWorkspace($0) } ?? true
+            if managed {
+                Text("工作区「\(name)」目录将被移入废纸篓（可随时从废纸篓找回），历史会话记录仍会保留。")
+            } else {
+                Text("仅从 HarnessStudio 工作区列表解除绑定，本地目录「\(name)」中的代码与文件不会被删除。")
+            }
         }
     }
 }

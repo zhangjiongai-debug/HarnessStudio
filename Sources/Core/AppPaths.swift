@@ -212,6 +212,34 @@ enum WorkspaceRegistry {
         return (remaining, nextActive)
     }
 
+    static func isManaged(_ path: String, in workspacesRoot: URL) -> Bool {
+        let norm = normalize(path)
+        let stdRoot = normalize(workspacesRoot.path)
+        return PathTools.isInside(URL(fileURLWithPath: norm), root: URL(fileURLWithPath: stdRoot)) && norm != stdRoot
+    }
+
+    /// Combines discovered managed workspaces under `workspacesRoot` (`default` first, then alphabetical)
+    /// with any registered external repository directories that still exist on disk.
+    static func mergeManagedAndExternal(managed: [String], configured: [String], workspacesRoot: URL) -> [String] {
+        var seen: Set<String> = []
+        var result: [String] = []
+        for m in managed {
+            let norm = normalize(m)
+            if seen.insert(norm).inserted { result.append(norm) }
+        }
+        let fm = FileManager.default
+        for raw in configured {
+            let norm = normalize(raw)
+            guard !seen.contains(norm), !isManaged(norm, in: workspacesRoot), norm != normalize(workspacesRoot.path) else { continue }
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: norm, isDirectory: &isDir), isDir.boolValue {
+                seen.insert(norm)
+                result.append(norm)
+            }
+        }
+        return result
+    }
+
     static func hasDurableCrons(at workspacePath: String) -> Bool {
         let url = URL(fileURLWithPath: normalize(workspacePath)).appendingPathComponent(".scheduled_tasks.json")
         guard let data = try? Data(contentsOf: url) else { return false }

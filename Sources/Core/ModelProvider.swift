@@ -64,6 +64,19 @@ enum ProviderError: Error, LocalizedError, Equatable {
         let t = text.lowercased()
         return t.contains("stream_options") || t.contains("include_usage")
     }
+
+    /// True when a third-party Responses gateway rejects `include: ["reasoning.encrypted_content"]`.
+    var isUnsupportedResponsesInclude: Bool {
+        let text: String
+        switch self {
+        case .http(let status, let b) where status == 400 || status == 422: text = b
+        case .api(let s): text = s
+        default: return false
+        }
+        let t = text.lowercased()
+        if t.contains("encrypted_content") { return true }
+        return t.contains("include") && (t.contains("unknown") || t.contains("unsupported") || t.contains("invalid") || t.contains("unrecognized") || t.contains("not supported") || t.contains("not allowed"))
+    }
 }
 
 typealias DeltaHandler = @MainActor (StreamDelta) -> Void
@@ -99,6 +112,7 @@ final class HTTPModelProvider: ModelProvider {
     }
     private var useAnthropicCacheControl: Bool = true
     private var useOpenAIStreamUsage: Bool = true
+    private var useResponsesEncryptedReasoning: Bool = true
 
     init(profile: ProviderProfile, apiKey: String, session: URLSession = .shared) {
         self.profile = profile
@@ -108,7 +122,7 @@ final class HTTPModelProvider: ModelProvider {
 
     var label: String { "\(profile.name) · \(profile.model)" }
 
-    func buildURLRequest(_ request: ModelRequest, stream: Bool, anthropicCacheControl: Bool = true, openAIStreamUsage: Bool = true) throws -> URLRequest {
+    func buildURLRequest(_ request: ModelRequest, stream: Bool, anthropicCacheControl: Bool = true, openAIStreamUsage: Bool = true, responsesEncryptedReasoning: Bool = true) throws -> URLRequest {
         guard let url = profile.endpointURL else { throw ProviderError.notConfigured("地址无效：\(profile.baseURL)") }
         guard !profile.model.isEmpty else { throw ProviderError.notConfigured("没有填写模型名") }
         var req = URLRequest(url: url)
@@ -124,7 +138,7 @@ final class HTTPModelProvider: ModelProvider {
             body = OpenAICodec.encodeRequest(request, profile: profile, stream: stream, includeStreamUsage: openAIStreamUsage)
         case .openAIResponses, .chatGPT:
             if !apiKey.isEmpty { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
-            body = OpenAIResponsesCodec.encodeRequest(request, profile: profile, stream: stream)
+            body = OpenAIResponsesCodec.encodeRequest(request, profile: profile, stream: stream, includeEncryptedReasoning: responsesEncryptedReasoning)
         case .anthropic:
             if !apiKey.isEmpty { req.setValue(apiKey, forHTTPHeaderField: "x-api-key") }
             req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
@@ -161,6 +175,9 @@ final class HTTPModelProvider: ModelProvider {
             return try await completeWithRetry(request, onDelta: onDelta)
         } catch let err as ProviderError where profile.kind == .openAICompatible && useOpenAIStreamUsage && err.isUnsupportedStreamOptions {
             useOpenAIStreamUsage = false
+            return try await completeWithRetry(request, onDelta: onDelta)
+        } catch let err as ProviderError where profile.kind.usesResponsesAPI && useResponsesEncryptedReasoning && err.isUnsupportedResponsesInclude {
+            useResponsesEncryptedReasoning = false
             return try await completeWithRetry(request, onDelta: onDelta)
         }
     }
@@ -282,7 +299,8 @@ final class HTTPModelProvider: ModelProvider {
         }
         // ChatGPT plan usage requires stream: true on every request.
         let stream = profile.kind == .chatGPT ? true : profile.stream
-        let urlRequest = try buildURLRequest(request, stream: stream, anthropicCacheControl: useAnthropicCacheControl, openAIStreamUsage: useOpenAIStreamUsage)
+        let urlRequest = try buildURLRequest(request, stream: stream, anthropicCacheControl: useAnthropicCacheControl,
+                                             openAIStreamUsage: useOpenAIStreamUsage, responsesEncryptedReasoning: useResponsesEncryptedReasoning)
         if !stream {
             let (data, response) = try await session.data(for: urlRequest)
             try Self.check(response, body: data)

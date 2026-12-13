@@ -126,6 +126,8 @@ struct HarnessStudioApp: App {
                 Divider()
                 Button("新建工作区…") { model.showNewWorkspaceSheet = true }
                     .keyboardShortcut("n", modifiers: [.command, .shift])
+                Button("打开本地目录…") { _ = model.chooseExternalWorkspace() }
+                    .keyboardShortcut("o", modifiers: .command)
             }
             CommandMenu("智能体") {
                 Button("停止当前会话") { model.selectedSession?.stop() }.keyboardShortcut(".", modifiers: .command)

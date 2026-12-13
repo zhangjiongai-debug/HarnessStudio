@@ -173,6 +173,7 @@ struct PermissionPolicy {
     var alwaysAllowed: Set<String> = []
     var allowedCommandPrefixes: [String] = []
     var deniedCommandPrefixes: [String] = []
+    var allowedWritePaths: [String] = []
 
     static let denyList = ["rm -rf /", "rm -rf ~", "sudo ", "shutdown", "reboot", "mkfs", "dd if=", "> /dev/sda", ":(){ :|:& };:"]
     static let destructiveFragments = [
@@ -240,7 +241,13 @@ struct PermissionPolicy {
         var reason: String?
         if Self.pathTools.contains(tool), let raw = input["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
             let url = PathTools.resolve(raw, cwd: cwd)
-            if !PathTools.isInside(url, root: workspace) && !PathTools.isInside(url, root: cwd) {
+            let inExtraRoots = allowedWritePaths.contains { rawRoot in
+                let trimmed = rawRoot.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return false }
+                let rootURL = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath).standardizedFileURL
+                return PathTools.isInside(url, root: rootURL)
+            }
+            if !PathTools.isInside(url, root: workspace) && !PathTools.isInside(url, root: cwd) && !inExtraRoots {
                 reason = (tool == "read_file" || tool == "read_image" || tool == "grep") ? "读取工作区之外的文件" : "写入工作区之外的文件"
             }
         }
@@ -403,6 +410,14 @@ final class TodoManager {
         let done = items.filter { $0.status == "completed" }.count
         lines.append("\n(\(done)/\(items.count) completed)")
         return lines.joined(separator: "\n")
+    }
+
+    func completeAllOpen() {
+        guard hasOpenItems else { return }
+        for i in items.indices where items[i].status != "completed" {
+            items[i].status = "completed"
+        }
+        onChange?(items)
     }
 
     var hasOpenItems: Bool { items.contains { $0.status != "completed" } }

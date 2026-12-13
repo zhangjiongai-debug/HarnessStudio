@@ -399,20 +399,20 @@ final class AppModel: ObservableObject {
     }
 
     func isManagedWorkspace(_ path: String) -> Bool {
-        let norm = WorkspaceRegistry.normalize(path)
-        return PathTools.isInside(URL(fileURLWithPath: norm), root: workspacesRoot)
-            && norm != WorkspaceRegistry.normalize(workspacesRoot.path)
+        WorkspaceRegistry.isManaged(path, in: workspacesRoot)
     }
 
-    /// Syncs `config.workspaces` with subdirectories inside `workspacesRoot` (`default` first, then alphabetical).
+    /// Syncs `config.workspaces` with subdirectories inside `workspacesRoot` (`default` first, then alphabetical)
+    /// while preserving any registered external local project directories that still exist on disk.
     func refreshWorkspaces(save: Bool = true) {
         let discovered = WorkspaceRegistry.discover(in: workspacesRoot, ensureDefault: true)
+        let merged = WorkspaceRegistry.mergeManagedAndExternal(managed: discovered, configured: config.workspaces, workspacesRoot: workspacesRoot)
         let activeNorm = WorkspaceRegistry.normalize(AppPaths.remapLegacyWorkspace(config.workspacePath, workspacesRoot: workspacesRoot))
-        let nextActive = discovered.contains(activeNorm) ? activeNorm : defaultWorkspacePath
-        let discoveredSet = Set(discovered)
+        let nextActive = merged.contains(activeNorm) ? activeNorm : defaultWorkspacePath
+        let mergedSet = Set(merged)
 
         if hasLoadedSessions {
-            for stale in Array(harnesses.keys) where !discoveredSet.contains(stale) && !isWorkspaceRunning(stale) {
+            for stale in Array(harnesses.keys) where !mergedSet.contains(stale) && !isWorkspaceRunning(stale) {
                 for s in sessions(in: stale) { s.persist() }
                 sessions.removeAll { $0.workspacePath == stale }
                 denyApprovals(inWorkspace: stale)
@@ -421,12 +421,12 @@ final class AppModel: ObservableObject {
             }
         }
 
-        let listChanged = config.workspaces != discovered
+        let listChanged = config.workspaces != merged
         let activeChanged = config.workspacePath != nextActive
-        config.workspaces = discovered
+        config.workspaces = merged
 
         if hasLoadedSessions {
-            for ws in discovered {
+            for ws in merged {
                 restoreArchivedSessionsIfNeeded(for: ws)
                 if ws != nextActive && harnesses[ws] == nil && WorkspaceRegistry.hasDurableCrons(at: ws) {
                     _ = harness(for: ws)
@@ -442,6 +442,54 @@ final class AppModel: ObservableObject {
 
         if (listChanged || activeChanged) && save { saveConfig() }
         if listChanged || activeChanged { bump() }
+    }
+
+    @discardableResult
+    func addExternalWorkspace(_ url: URL, select: Bool = true) throws -> URL {
+        let norm = WorkspaceRegistry.normalize(url.path)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: norm, isDirectory: &isDir), isDir.boolValue else {
+            throw ToolError("所选路径不是有效目录：\(norm)")
+        }
+        if norm == "/" || norm == WorkspaceRegistry.normalize(workspacesRoot.path)
+            || PathTools.isInside(URL(fileURLWithPath: norm), root: supportDir) {
+            throw ToolError("不能将该系统或配置目录直接设为工作区")
+        }
+        if !config.workspaces.contains(norm) {
+            config.workspaces.append(norm)
+        }
+        refreshWorkspaces(save: !select)
+        _ = harness(for: norm)
+        if select {
+            selectWorkspace(norm)
+        } else {
+            saveConfig()
+            bump()
+        }
+        return URL(fileURLWithPath: norm, isDirectory: true)
+    }
+
+    @discardableResult
+    func chooseExternalWorkspace() -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = "打开本地项目目录作为工作区"
+        panel.prompt = "添加工作区"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let picked = panel.url else { return nil }
+        do {
+            let pendingAssignment = pendingWorkspaceSessionID != nil
+            let added = try addExternalWorkspace(picked, select: !pendingAssignment)
+            if pendingAssignment {
+                assignPendingWorkspace(added.path)
+            }
+            return added
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
     }
 
     @discardableResult
@@ -497,6 +545,7 @@ final class AppModel: ObservableObject {
         }
         for s in sessions(in: norm) { s.persist() }
         sessions.removeAll { $0.workspacePath == norm }
+        config.workspaces.removeAll { $0 == norm }
         denyApprovals(inWorkspace: norm)
         harnesses[norm]?.shutdown()
         harnesses.removeValue(forKey: norm)

@@ -2,15 +2,19 @@ import Foundation
 
 /// OpenAI Responses API wire format (`POST /v1/responses`).
 enum OpenAIResponsesCodec {
-    static func encodeRequest(_ r: ModelRequest, profile: ProviderProfile, stream: Bool) -> JSONValue {
+    static func encodeRequest(_ r: ModelRequest, profile: ProviderProfile, stream: Bool, includeEncryptedReasoning: Bool = true) -> JSONValue {
         // ChatGPT plan usage (preview) rejects max_output_tokens / temperature and wants function tools in a namespace.
         let chatGPT = profile.kind == .chatGPT
         let namespace: String? = chatGPT ? ChatGPTOAuth.toolNamespace : nil
         var body: [String: JSONValue] = [
             "model": .string(profile.model),
-            "input": .array(encodeInput(messages: r.messages, runtimeContext: r.runtimeContext, toolNamespace: namespace)),
+            "input": .array(encodeInput(messages: r.messages, runtimeContext: r.runtimeContext,
+                                        toolNamespace: namespace, includeEncryptedReasoning: includeEncryptedReasoning)),
             "store": false,
         ]
+        if includeEncryptedReasoning {
+            body["include"] = .array([.string("reasoning.encrypted_content")])
+        }
         if !r.system.isEmpty {
             body["instructions"] = .string(r.system)
         }
@@ -52,13 +56,17 @@ enum OpenAIResponsesCodec {
         return .object(body)
     }
 
-    static func encodeInput(messages: [ChatMessage], runtimeContext: String = "", toolNamespace: String? = nil) -> [JSONValue] {
+    static func encodeInput(messages: [ChatMessage], runtimeContext: String = "", toolNamespace: String? = nil, includeEncryptedReasoning: Bool = true) -> [JSONValue] {
         var out: [JSONValue] = []
         for m in messages {
             switch m.role {
             case .assistant:
-                let text = m.blocks.compactMap { $0.textValue }.filter { !$0.isEmpty }.joined(separator: "\n")
-                if !text.isEmpty {
+                var pendingText: [String] = []
+                func flushText() {
+                    guard !pendingText.isEmpty else { return }
+                    let text = pendingText.joined(separator: "\n")
+                    pendingText.removeAll()
+                    guard !text.isEmpty else { return }
                     out.append(.object([
                         "type": "message",
                         "role": "assistant",
@@ -67,16 +75,35 @@ enum OpenAIResponsesCodec {
                         ]),
                     ]))
                 }
-                for use in m.toolUses {
-                    var call: [String: JSONValue] = [
-                        "type": "function_call",
-                        "call_id": .string(use.id),
-                        "name": .string(use.name),
-                        "arguments": .string(use.input.isNull ? "{}" : use.input.jsonString()),
-                    ]
-                    if let toolNamespace { call["namespace"] = .string(toolNamespace) }
-                    out.append(.object(call))
+                for b in m.blocks {
+                    switch b {
+                    case .text(let t):
+                        if !t.isEmpty { pendingText.append(t) }
+                    case .reasoning(let id, let summary, let encrypted):
+                        guard includeEncryptedReasoning, !encrypted.isEmpty else { continue }
+                        flushText()
+                        var item: [String: JSONValue] = [
+                            "type": "reasoning",
+                            "summary": .array(summary.map { .object(["type": "summary_text", "text": .string($0)]) }),
+                            "encrypted_content": .string(encrypted),
+                        ]
+                        if let id, !id.isEmpty { item["id"] = .string(id) }
+                        out.append(.object(item))
+                    case .toolUse(let id, let name, let input):
+                        flushText()
+                        var call: [String: JSONValue] = [
+                            "type": "function_call",
+                            "call_id": .string(id),
+                            "name": .string(name),
+                            "arguments": .string(input.isNull ? "{}" : input.jsonString()),
+                        ]
+                        if let toolNamespace { call["namespace"] = .string(toolNamespace) }
+                        out.append(.object(call))
+                    default:
+                        break
+                    }
                 }
+                flushText()
             case .user:
                 var texts: [String] = []
                 var images: [JSONValue] = []
@@ -160,6 +187,19 @@ enum OpenAIResponsesCodec {
         return TokenUsage(input: input, output: output, cacheRead: cacheRead, cacheWrite: cacheWrite)
     }
 
+    static func extractReasoningSummaryParts(_ item: JSONValue?) -> [String] {
+        guard let item else { return [] }
+        let summaryParts = (item["summary"]?.arrayValue ?? []).compactMap { part -> String? in
+            let t = part["text"]?.stringValue ?? ""
+            return t.isEmpty ? nil : t
+        }
+        if !summaryParts.isEmpty { return summaryParts }
+        return (item["content"]?.arrayValue ?? []).compactMap { part -> String? in
+            let t = part["text"]?.stringValue ?? ""
+            return t.isEmpty ? nil : t
+        }
+    }
+
     static func extractReasoningText(_ item: JSONValue) -> String {
         let contentParts = (item["content"]?.arrayValue ?? []).compactMap { part -> String? in
             let t = part["text"]?.stringValue ?? ""
@@ -193,24 +233,34 @@ enum OpenAIResponsesCodec {
         return pieces.joined()
     }
 
-    static func decodeOutputItem(_ item: JSONValue, fallbackIndex: Int) -> ContentBlock? {
+    static func decodeOutputItems(_ item: JSONValue, fallbackIndex: Int) -> [ContentBlock] {
         switch item["type"]?.stringValue {
         case "reasoning":
             let r = extractReasoningText(item)
-            return r.isEmpty ? nil : .thinking(r)
+            let summaryParts = extractReasoningSummaryParts(item)
+            let itemID = nonEmpty(item["id"]?.stringValue)
+            let encrypted = nonEmpty(item["encrypted_content"]?.stringValue)
+            var items: [ContentBlock] = []
+            if !r.isEmpty { items.append(.thinking(r)) }
+            if let encrypted { items.append(.reasoning(id: itemID, summary: summaryParts, encryptedContent: encrypted)) }
+            return items
         case "message":
             let t = extractMessageText(item)
-            return t.isEmpty ? nil : .text(t)
+            return t.isEmpty ? [] : [.text(t)]
         case "function_call":
             let callID = nonEmpty(item["call_id"]?.stringValue)
                 ?? nonEmpty(item["id"]?.stringValue)
                 ?? "call_\(fallbackIndex)_\(UUID().uuidString.prefix(8))"
             let name = item["name"]?.stringValue ?? ""
             let input = OpenAICodec.parseArguments(item["arguments"])
-            return .toolUse(id: callID, name: name, input: input)
+            return [.toolUse(id: callID, name: name, input: input)]
         default:
-            return nil
+            return []
         }
+    }
+
+    static func decodeOutputItem(_ item: JSONValue, fallbackIndex: Int) -> ContentBlock? {
+        decodeOutputItems(item, fallbackIndex: fallbackIndex).first
     }
 
     static func decodeResponse(_ data: Data) throws -> ModelResponse {
@@ -229,9 +279,7 @@ enum OpenAIResponsesCodec {
         }
         var blocks: [ContentBlock] = []
         for (i, item) in (resp["output"]?.arrayValue ?? []).enumerated() {
-            if let b = decodeOutputItem(item, fallbackIndex: i) {
-                blocks.append(b)
-            }
+            blocks.append(contentsOf: decodeOutputItems(item, fallbackIndex: i))
         }
         if blocks.isEmpty, let fallbackText = resp["output_text"]?.stringValue, !fallbackText.isEmpty {
             blocks.append(.text(fallbackText))
@@ -253,7 +301,7 @@ enum OpenAIResponsesCodec {
     final class StreamAccumulator {
         private enum Slot {
             case text(text: String, sawDelta: Bool)
-            case thinking(text: String, sawDelta: Bool, lastSummaryIndex: Int)
+            case thinking(id: String?, text: String, summaryParts: [String], encryptedContent: String?, sawDelta: Bool, lastSummaryIndex: Int)
             case tool(callID: String, name: String, args: String, sawDelta: Bool, emittedStart: Bool)
         }
 
@@ -312,7 +360,10 @@ enum OpenAIResponsesCodec {
                         deltas.append(.toolInput(id: callID, partialJSON: initArgs))
                     }
                 case "reasoning":
-                    slots[idx] = .thinking(text: "", sawDelta: false, lastSummaryIndex: 0)
+                    let itemID = OpenAIResponsesCodec.nonEmpty(item?["id"]?.stringValue)
+                    let enc = OpenAIResponsesCodec.nonEmpty(item?["encrypted_content"]?.stringValue)
+                    let initParts = OpenAIResponsesCodec.extractReasoningSummaryParts(item)
+                    slots[idx] = .thinking(id: itemID, text: "", summaryParts: initParts, encryptedContent: enc, sawDelta: false, lastSummaryIndex: 0)
                 case "message":
                     slots[idx] = .text(text: "", sawDelta: false)
                 default:
@@ -322,9 +373,9 @@ enum OpenAIResponsesCodec {
             case "response.reasoning_summary_part.added":
                 let idx = resolveIndex(v)
                 let sIdx = v["summary_index"]?.intValue ?? 0
-                if case .thinking(let cur, let saw, let lastIdx)? = slots[idx],
+                if case .thinking(let id, let cur, let parts, let enc, let saw, let lastIdx)? = slots[idx],
                    sIdx > lastIdx, !cur.isEmpty, !cur.hasSuffix("\n") {
-                    slots[idx] = .thinking(text: cur + "\n\n", sawDelta: saw, lastSummaryIndex: sIdx)
+                    slots[idx] = .thinking(id: id, text: cur + "\n\n", summaryParts: parts, encryptedContent: enc, sawDelta: saw, lastSummaryIndex: sIdx)
                     deltas.append(.thinking("\n\n"))
                 }
 
@@ -333,14 +384,15 @@ enum OpenAIResponsesCodec {
                 guard !piece.isEmpty else { break }
                 let idx = resolveIndex(v)
                 let sIdx = v["summary_index"]?.intValue ?? v["content_index"]?.intValue ?? 0
-                if case .thinking(var cur, _, let lastIdx)? = slots[idx] {
+                let itemID = OpenAIResponsesCodec.nonEmpty(v["item_id"]?.stringValue)
+                if case .thinking(let id, var cur, let parts, let enc, _, let lastIdx)? = slots[idx] {
                     if sIdx > lastIdx && !cur.isEmpty && !cur.hasSuffix("\n") {
                         cur += "\n\n"
                         deltas.append(.thinking("\n\n"))
                     }
-                    slots[idx] = .thinking(text: cur + piece, sawDelta: true, lastSummaryIndex: max(lastIdx, sIdx))
+                    slots[idx] = .thinking(id: id ?? itemID, text: cur + piece, summaryParts: parts, encryptedContent: enc, sawDelta: true, lastSummaryIndex: max(lastIdx, sIdx))
                 } else {
-                    slots[idx] = .thinking(text: piece, sawDelta: true, lastSummaryIndex: sIdx)
+                    slots[idx] = .thinking(id: itemID, text: piece, summaryParts: [], encryptedContent: nil, sawDelta: true, lastSummaryIndex: sIdx)
                 }
                 deltas.append(.thinking(piece))
 
@@ -348,13 +400,17 @@ enum OpenAIResponsesCodec {
                 let full = v["text"]?.stringValue ?? ""
                 guard !full.isEmpty else { break }
                 let idx = resolveIndex(v)
-                if case .thinking(_, let sawDelta, let lastIdx)? = slots[idx] {
+                let itemID = OpenAIResponsesCodec.nonEmpty(v["item_id"]?.stringValue)
+                if case .thinking(let id, let cur, var parts, let enc, let sawDelta, let lastIdx)? = slots[idx] {
+                    if !parts.contains(full) { parts.append(full) }
                     if !sawDelta {
-                        slots[idx] = .thinking(text: full, sawDelta: true, lastSummaryIndex: lastIdx)
+                        slots[idx] = .thinking(id: id ?? itemID, text: full, summaryParts: parts, encryptedContent: enc, sawDelta: true, lastSummaryIndex: lastIdx)
                         deltas.append(.thinking(full))
+                    } else {
+                        slots[idx] = .thinking(id: id ?? itemID, text: cur, summaryParts: parts, encryptedContent: enc, sawDelta: sawDelta, lastSummaryIndex: lastIdx)
                     }
                 } else {
-                    slots[idx] = .thinking(text: full, sawDelta: true, lastSummaryIndex: 0)
+                    slots[idx] = .thinking(id: itemID, text: full, summaryParts: [full], encryptedContent: nil, sawDelta: true, lastSummaryIndex: 0)
                     deltas.append(.thinking(full))
                 }
 
@@ -439,10 +495,11 @@ enum OpenAIResponsesCodec {
                     }
                     if let s = resp["status"]?.stringValue { status = s }
                     if let r = resp["incomplete_details"]?["reason"]?.stringValue { incompleteReason = r }
-                    if slots.isEmpty {
-                        for (i, item) in (resp["output"]?.arrayValue ?? []).enumerated() {
-                            backfillSlot(index: i, item: item, deltas: &deltas)
-                        }
+                    for (i, item) in (resp["output"]?.arrayValue ?? []).enumerated() {
+                        let itemID = OpenAIResponsesCodec.nonEmpty(item["id"]?.stringValue)
+                        let idx = itemID.flatMap { itemIndexByID[$0] } ?? i
+                        if let itemID { itemIndexByID[itemID] = idx }
+                        backfillSlot(index: idx, item: item, deltas: &deltas)
                     }
                 }
                 if type == "response.incomplete" && status == nil { status = "incomplete" }
@@ -474,15 +531,22 @@ enum OpenAIResponsesCodec {
             switch item["type"]?.stringValue {
             case "reasoning":
                 let r = OpenAIResponsesCodec.extractReasoningText(item)
-                guard !r.isEmpty else { return }
-                if case .thinking(let cur, let sawDelta, let lastIdx)? = slots[idx] {
-                    if !sawDelta && cur.isEmpty {
-                        slots[idx] = .thinking(text: r, sawDelta: true, lastSummaryIndex: lastIdx)
+                let itemID = OpenAIResponsesCodec.nonEmpty(item["id"]?.stringValue)
+                let enc = OpenAIResponsesCodec.nonEmpty(item["encrypted_content"]?.stringValue)
+                let parts = OpenAIResponsesCodec.extractReasoningSummaryParts(item)
+                if case .thinking(let curID, let cur, let curParts, let curEnc, let sawDelta, let lastIdx)? = slots[idx] {
+                    let finalID = itemID ?? curID
+                    let finalEnc = enc ?? curEnc
+                    let finalParts = !parts.isEmpty ? parts : curParts
+                    if !sawDelta && cur.isEmpty && !r.isEmpty {
+                        slots[idx] = .thinking(id: finalID, text: r, summaryParts: finalParts, encryptedContent: finalEnc, sawDelta: true, lastSummaryIndex: lastIdx)
                         deltas.append(.thinking(r))
+                    } else {
+                        slots[idx] = .thinking(id: finalID, text: cur, summaryParts: finalParts, encryptedContent: finalEnc, sawDelta: sawDelta, lastSummaryIndex: lastIdx)
                     }
-                } else {
-                    slots[idx] = .thinking(text: r, sawDelta: true, lastSummaryIndex: 0)
-                    deltas.append(.thinking(r))
+                } else if !r.isEmpty || enc != nil {
+                    slots[idx] = .thinking(id: itemID, text: r, summaryParts: parts, encryptedContent: enc, sawDelta: !r.isEmpty, lastSummaryIndex: 0)
+                    if !r.isEmpty { deltas.append(.thinking(r)) }
                 }
             case "message":
                 let t = OpenAIResponsesCodec.extractMessageText(item)
@@ -529,8 +593,12 @@ enum OpenAIResponsesCodec {
             var blocks: [ContentBlock] = []
             for key in slots.keys.sorted() {
                 switch slots[key]! {
-                case .thinking(let t, _, _):
+                case .thinking(let id, let t, let parts, let enc, _, _):
                     if !t.isEmpty { blocks.append(.thinking(t)) }
+                    if let enc, !enc.isEmpty {
+                        let finalSummary = !parts.isEmpty ? parts : (t.isEmpty ? [] : t.components(separatedBy: "\n\n"))
+                        blocks.append(.reasoning(id: id, summary: finalSummary, encryptedContent: enc))
+                    }
                 case .text(let t, _):
                     if !t.isEmpty { blocks.append(.text(t)) }
                 case .tool(let callID, let name, let args, _, _):

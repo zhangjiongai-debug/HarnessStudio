@@ -22,7 +22,7 @@ enum GoalText {
         m.blocks.compactMap { b -> String? in
             switch b {
             case .text(let t): return t
-            case .thinking: return nil
+            case .thinking, .reasoning: return nil
             case .toolUse(_, let n, let i): return "[tool_use \(n) \(i.jsonString())]"
             case .toolResult(_, let c, let e): return "[tool_result\(e ? " error" : "") \(c)]"
             case .image(let ref): return ref.placeholder

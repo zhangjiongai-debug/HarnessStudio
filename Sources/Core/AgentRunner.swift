@@ -22,6 +22,7 @@ struct RunnerConfig {
     var maxTokensContinuationCap: Int = 3
     var malformedToolCallRetryCap: Int = 2
     var prematureStopRetryCap: Int = 1
+    var todoReminderInterval: Int = 6
     /// False for headless/unattended runs (e.g. isolated cron) that should auto-pause instead of waiting on UI prompts.
     var interactive: Bool = true
     var excludedTools: Set<String> = []
@@ -118,8 +119,11 @@ enum ToolCallMarkupDetector {
     static func isPrematureTodoStop(response: ModelResponse, hasInProgressTodo: Bool) -> (shouldContinue: Bool, isBlankTurn: Bool) {
         let trimmed = response.text.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasThinking = response.blocks.contains {
-            if case .thinking(let t) = $0 { return !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            return false
+            switch $0 {
+            case .thinking(let t): return !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .reasoning(_, _, let enc): return !enc.isEmpty
+            default: return false
+            }
         }
         if trimmed.isEmpty && hasThinking {
             return (true, true)
@@ -693,7 +697,7 @@ final class AgentRunner {
                             append(ChatMessage.user("[Incomplete turn] Your previous response ended after reasoning without emitting any tool call or visible reply. Proceed immediately with the intended tool call or concise response.", synthetic: true))
                         } else {
                             emit(.notice("待办事项仍在进行中，自动继续（\(prematureStopRetries)/\(config.prematureStopRetryCap)）"))
-                            append(ChatMessage.user("[Incomplete todos] You stopped without calling a tool while todo items are still in progress:\n\(todo.render())\nProceed immediately with the next concrete tool call. If all work is already complete, update todo_write to mark items completed and give a concise summary; if you need user confirmation or input, state your question clearly.", synthetic: true))
+                            append(ChatMessage.user("[Incomplete todos] You stopped without calling a tool while todo items are still in progress:\n\(todo.render())\nProceed immediately with the next concrete tool call (batching any todo_write update in the same turn). If all work is already complete, give a concise final summary directly without an extra todo_write call; if you need user confirmation or input, state your question clearly.", synthetic: true))
                         }
                         advanceTurn = false
                         continue
@@ -715,6 +719,12 @@ final class AgentRunner {
                         reactiveRetries = 0
                     }
                     continue
+                }
+                if config.role == .main && !planMode && todo.hasOpenItems {
+                    let trimmedFinal = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedFinal.isEmpty && !trimmedFinal.hasSuffix("?") && !trimmedFinal.hasSuffix("？") {
+                        todo.completeAllOpen()
+                    }
                 }
                 break
             }
@@ -760,11 +770,11 @@ final class AgentRunner {
             }
             results += toolImages.map { ContentBlock.image($0) }
             roundsSinceTodo = usedTodo ? 0 : roundsSinceTodo + 1
-            if todo.hasOpenItems && roundsSinceTodo >= 3 {
-                results.append(.text("<reminder>Update your todos.</reminder>"))
+            if todo.hasOpenItems && config.todoReminderInterval > 0 && roundsSinceTodo >= config.todoReminderInterval {
+                results.append(.text("<reminder>Update your todos alongside your next tool call (do not spend a turn on todo_write alone).</reminder>"))
                 roundsSinceTodo = 0
-            } else if config.role == .main && !planMode && todo.items.isEmpty && turns >= 4 && !sentInitialTodoReminder {
-                results.append(.text("<reminder>Multi-step work in progress without a plan. Call todo_write to record concrete steps (investigation, implementation, verification) and mark the active step in_progress.</reminder>"))
+            } else if config.role == .main && !planMode && todo.items.isEmpty && turns >= 6 && !sentInitialTodoReminder {
+                results.append(.text("<reminder>Multi-step work in progress without a plan. Batch todo_write alongside your next tool call to record concrete steps and mark the active step in_progress.</reminder>"))
                 sentInitialTodoReminder = true
             }
             let completedTodos = todo.items.filter { $0.status == "completed" }.count

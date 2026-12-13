@@ -1164,17 +1164,20 @@ struct CoreTests {
         let r3 = AgentRunner(harness: h2, config: RunnerConfig(), messages: [.user("a"), ChatMessage(role: .assistant, blocks: [.toolUse(id: "z", name: "bash", input: [:])])])
         r3.repairDanglingToolUses()
         check(r3.messages.count == 3 && r3.messages[2].isToolResultMessage, "Loop: dangling tool_use repaired")
-        // todo nag
+        // todo nag (default interval = 6 rounds; also auto-completes open todos on clean final summary)
         let mock4 = MockProvider(responses: [
             MockProvider.tool("todo_write", ["todos": [["content": "a", "status": "in_progress"]]], id: "t0"),
             MockProvider.tool("glob", ["pattern": "*"], id: "g1"), MockProvider.tool("glob", ["pattern": "*"], id: "g2"),
-            MockProvider.tool("glob", ["pattern": "*"], id: "g3"), MockProvider.text("end"),
+            MockProvider.tool("glob", ["pattern": "*"], id: "g3"), MockProvider.tool("glob", ["pattern": "*"], id: "g4"),
+            MockProvider.tool("glob", ["pattern": "*"], id: "g5"), MockProvider.tool("glob", ["pattern": "*"], id: "g6"),
+            MockProvider.text("end"),
         ])
         let h4 = makeHarness("nag", provider: mock4)
         let r4 = AgentRunner(harness: h4, config: RunnerConfig())
         _ = try? await r4.run("plan")
-        check(r4.messages.contains { $0.blocks.contains(.text("<reminder>Update your todos.</reminder>")) }, "Loop: todo reminder after 3 rounds")
-        check(r4.todo.items.count == 1, "Loop: todo_write updates session todos")
+        check(r4.messages.contains { $0.blocks.contains { if case .text(let t) = $0 { return t.contains("<reminder>Update your todos") }; return false } },
+              "Loop: todo reminder after 6 rounds")
+        check(r4.todo.items.count == 1 && !r4.todo.hasOpenItems, "Loop: todo_write updates session todos and auto-completes on clean finish")
     }
 
     static func testPermissionInLoop() async {
@@ -3451,8 +3454,8 @@ extension CoreTests {
         let ccWS = tempWorkspace("p1-softcap")
         let cc = ContextCompactor(transcriptDir: ccWS.appendingPathComponent("t"), toolResultsDir: ccWS.appendingPathComponent("r"))
         cc.modelContextTokens = 400_000
-        check(cc.effectiveTokenLimit == 80_000 && cc.largeResultCharLimit == 18_000,
-              "P1-6 ContextCompactor: caps effectiveTokenLimit at 80k soft cap and sets largeResultCharLimit=18k")
+        check(cc.effectiveTokenLimit == 80_000 && cc.largeResultCharLimit == 8_000,
+              "P1-6 ContextCompactor: caps effectiveTokenLimit at 80k soft cap and sets largeResultCharLimit=8k")
 
         // P1-7: Freeze systemPrompt & tools during run(), and inject relevantMemories into user turn instead of systemPrompt.
         let memRunWS = tempWorkspace("p1-freeze")
@@ -3519,5 +3522,128 @@ extension CoreTests {
         check(enabledNames.contains("spawn_teammate") && enabledNames.contains("create_task")
               && enabledNames.contains("schedule_cron") && enabledNames.contains("Workflow"),
               "P2-12 Tool pruning: exposes optional tools when enabled in settings")
+
+        // Token-efficiency regression suite:
+        // (A) persistedPreview keeps both head and tail so trailing test/build summaries are never cut off.
+        let bigTestOut = "HEAD_MARKER_START\n" + String(repeating: "compiling line...\n", count: 900) + "TAIL_MARKER_ALL_TESTS_PASSED"
+        let previewed = cc.persistLargeOutput("test_head_tail", bigTestOut)
+        check(previewed.hasPrefix("<persisted-output>")
+              && previewed.contains("HEAD_MARKER_START")
+              && previewed.contains("TAIL_MARKER_ALL_TESTS_PASSED")
+              && previewed.contains("chars omitted"),
+              "Token fix A1: persistedPreview preserves both head and tail of oversized tool output")
+        check(cc.persistedPath(previewed) != nil, "Token fix A2: persistedPath still resolves disk path from head+tail preview")
+
+        // (B) Proactive batch aging of older consumed tool results before hitting the 80k token cap.
+        cc.keepRecentResults = 2
+        cc.agedToolResultCharBudget = 4_000
+        var agedConv: [ChatMessage] = [.user("run tasks")]
+        for i in 0..<5 { agedConv += toolRound(i, size: 2_500) }
+        agedConv.append(.assistant("continuing"))
+        let agedPrepared = await cc.prepare(agedConv, activeRequest: "run tasks")
+        let agedCompactedCount = agedPrepared.reduce(0) { acc, m in
+            acc + m.blocks.filter {
+                if case .toolResult(_, let c, _) = $0 { return c.hasPrefix("[Earlier tool result saved at ") }
+                return false
+            }.count
+        }
+        check(agedCompactedCount == 3 && agedPrepared.count == agedConv.count,
+              "Token fix B: prepare() batch-ages older consumed tool results once agedToolResultCharBudget is exceeded")
+
+        // (C) Responses API encrypted reasoning request, stream/non-stream decode, exact-order replay, and summary stripping.
+        let encRespBody = OpenAIResponsesCodec.encodeRequest(reqWithCache, profile: respProfile, stream: true)
+        check(encRespBody["include"]?[0]?.stringValue == "reasoning.encrypted_content",
+              "Token fix C1: Responses API requests include=[reasoning.encrypted_content]")
+        let encJSON = #"""
+        {
+          "id": "resp_enc",
+          "object": "response",
+          "status": "completed",
+          "output": [
+            {"type": "reasoning", "id": "rs_99", "summary": [{"type": "summary_text", "text": "Inspect files"}], "encrypted_content": "ENC_BLOB_99"},
+            {"type": "function_call", "id": "fc_99", "call_id": "call_99", "name": "glob", "arguments": "{\"pattern\":\"*.swift\"}"}
+          ],
+          "usage": {"input_tokens": 1000, "output_tokens": 50, "input_tokens_details": {"cached_tokens": 900}}
+        }
+        """#
+        if let decodedEnc = try? OpenAIResponsesCodec.decodeResponse(Data(encJSON.utf8)) {
+            check(decodedEnc.blocks.contains(.thinking("Inspect files"))
+                  && decodedEnc.blocks.contains(.reasoning(id: "rs_99", summary: ["Inspect files"], encryptedContent: "ENC_BLOB_99")),
+                  "Token fix C2: Responses decode preserves both UI thinking text and encrypted reasoning block")
+            let replayMsgs: [ChatMessage] = [
+                .user("check"),
+                ChatMessage(role: .assistant, blocks: decodedEnc.blocks),
+                ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "call_99", content: "a.swift", isError: false)]),
+            ]
+            let replayedInput = OpenAIResponsesCodec.encodeInput(messages: replayMsgs)
+            check(replayedInput.count == 4
+                  && replayedInput[1]["type"]?.stringValue == "reasoning"
+                  && replayedInput[1]["id"]?.stringValue == "rs_99"
+                  && replayedInput[1]["encrypted_content"]?.stringValue == "ENC_BLOB_99"
+                  && replayedInput[1]["summary"]?[0]?["text"]?.stringValue == "Inspect files"
+                  && replayedInput[2]["type"]?.stringValue == "function_call",
+                  "Token fix C3: Responses encodeInput replays reasoning item in exact order before function_call")
+            let sumIn = cc.summaryInput(replayMsgs)
+            check(!sumIn.contains("ENC_BLOB_99"), "Token fix C4: summaryInput strips encrypted reasoning blobs")
+        } else {
+            check(false, "Token fix C2: failed to decode encrypted reasoning response")
+        }
+
+        let streamEncAcc = OpenAIResponsesCodec.StreamAccumulator()
+        _ = try? streamEncAcc.consume(event: "response.output_item.added", data: #"{"type":"response.output_item.added","output_index":0,"item":{"id":"rs_empty","type":"reasoning","summary":[]}}"#)
+        _ = try? streamEncAcc.consume(event: "response.output_item.done", data: #"{"type":"response.output_item.done","output_index":0,"item":{"id":"rs_empty","type":"reasoning","summary":[],"encrypted_content":"ENC_EMPTY_SUMMARY"}}"#)
+        _ = try? streamEncAcc.consume(event: "response.output_item.added", data: #"{"type":"response.output_item.added","output_index":1,"item":{"id":"msg_e","type":"message","role":"assistant","content":[]}}"#)
+        _ = try? streamEncAcc.consume(event: "response.output_text.delta", data: #"{"type":"response.output_text.delta","item_id":"msg_e","output_index":1,"delta":"Done"}"#)
+        _ = try? streamEncAcc.consume(event: "response.completed", data: #"{"type":"response.completed","response":{"id":"r_e","status":"completed"}}"#)
+        let finishedEnc = streamEncAcc.finishResponse()
+        check(!finishedEnc.blocks.contains { if case .thinking = $0 { return true }; return false }
+              && finishedEnc.blocks.first == .reasoning(id: "rs_empty", summary: [], encryptedContent: "ENC_EMPTY_SUMMARY"),
+              "Token fix C5: Responses stream captures encrypted_content even when summary is empty without emitting blank thinking block")
+        check(ProviderError.http(status: 400, body: "Invalid value for 'include': reasoning.encrypted_content is not supported").isUnsupportedResponsesInclude,
+              "Token fix C6: detects unsupported Responses include parameter for automatic fallback")
+
+        // (D) Memory frontmatter deduplication, session-level recall deduplication, external workspace merge, and allowedWritePaths.
+        let dupMemWS = tempWorkspace("mem-dedup")
+        let dupStore = MemoryStore(directory: dupMemWS)
+        _ = try? dupStore.write(
+            name: "dup-fm",
+            type: "project",
+            description: "long description that need not repeat in full",
+            body: "---\nname: dup-fm\ndescription: duplicated inner header\ntype: project\n---\n\nClean durable fact."
+        )
+        let rawSavedMem = (try? String(contentsOf: dupMemWS.appendingPathComponent("dup-fm.md"), encoding: .utf8)) ?? ""
+        check(dupStore.list().first?.body == "Clean durable fact." && !rawSavedMem.contains("duplicated inner header"),
+              "Token fix D1: MemoryStore strips duplicated leading YAML frontmatter")
+        let firstRecall = await dupStore.loadRelevant([.user("tell me durable fact")])
+        let msgsAfterRecall: [ChatMessage] = [
+            .user("tell me durable fact"),
+            ChatMessage.user("<relevant-memories>\n\(firstRecall)\n</relevant-memories>", synthetic: true),
+            .assistant("Noted."),
+            .user("tell me durable fact again"),
+        ]
+        let secondRecall = await dupStore.loadRelevant(msgsAfterRecall)
+        check(firstRecall.contains("Clean durable fact.") && secondRecall.isEmpty,
+              "Token fix D2: MemoryStore skips re-injecting memory files already recalled in the same session")
+
+        let extRepoDir = tempWorkspace("ext-repo-ws")
+        let managedWSRoot = tempWorkspace("managed-ws-root")
+        let managedDiscovered = WorkspaceRegistry.discover(in: managedWSRoot, ensureDefault: true)
+        let mergedWS = WorkspaceRegistry.mergeManagedAndExternal(
+            managed: managedDiscovered,
+            configured: managedDiscovered + [extRepoDir.path, "/nonexistent/missing-repo-xyz"],
+            workspacesRoot: managedWSRoot
+        )
+        check(mergedWS.contains(WorkspaceRegistry.normalize(extRepoDir.path)) && mergedWS.count == managedDiscovered.count + 1,
+              "Token fix D3: WorkspaceRegistry preserves existing external repo directories and drops missing ones")
+
+        let extFile = extRepoDir.appendingPathComponent("Sources/App.swift")
+        let policyWithAllowedRoot = PermissionPolicy(
+            workspace: managedWSRoot,
+            mode: .ask,
+            sandboxEnabled: true,
+            allowedWritePaths: [extRepoDir.path]
+        )
+        check(policyWithAllowedRoot.evaluate(tool: "edit_file", input: ["path": .string(extFile.path)], cwd: managedWSRoot, mutating: true) == .allow,
+              "Token fix D4: PermissionPolicy allows file tools inside configured sandboxAllowedWritePaths")
     }
 }

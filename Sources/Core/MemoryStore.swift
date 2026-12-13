@@ -22,7 +22,7 @@ final class MemoryStore {
     }
 
     let directory: URL
-    var recallCharLimit = 20_000
+    var recallCharLimit = 6_000
     var consolidateThreshold = 10
     var consolidateInputCharLimit = 20_000
     var consolidateCooldown: TimeInterval = 24 * 60 * 60
@@ -71,6 +71,16 @@ final class MemoryStore {
         s.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 
+    static func stripLeadingFrontmatter(_ text: String) -> String {
+        var current = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for _ in 0..<3 {
+            let (meta, inner) = Frontmatter.parse(current)
+            if meta.isEmpty { break }
+            current = inner
+        }
+        return current
+    }
+
     func list() -> [MemoryRecord] {
         guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return [] }
         return files.filter { $0.pathExtension == "md" && $0.lastPathComponent != "MEMORY.md" }
@@ -78,8 +88,9 @@ final class MemoryStore {
             .compactMap { url in
                 guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
                 let (meta, body) = Frontmatter.parse(text)
+                let cleanBody = Self.stripLeadingFrontmatter(body)
                 return MemoryRecord(filename: url.lastPathComponent, name: meta["name"] ?? url.deletingPathExtension().lastPathComponent,
-                                    type: meta["type"] ?? "project", description: meta["description"] ?? "", body: body)
+                                    type: meta["type"] ?? "project", description: meta["description"] ?? "", body: cleanBody)
             }
     }
 
@@ -108,12 +119,13 @@ final class MemoryStore {
         let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !n.isEmpty else { throw ToolError("Memory name cannot be empty") }
         guard Self.types.contains(type) else { throw ToolError("Unknown memory type: \(type)") }
-        guard !description.trimmingCharacters(in: .whitespaces).isEmpty, !body.trimmingCharacters(in: .whitespaces).isEmpty else {
+        let cleanBody = Self.stripLeadingFrontmatter(body)
+        guard !description.trimmingCharacters(in: .whitespaces).isEmpty, !cleanBody.trimmingCharacters(in: .whitespaces).isEmpty else {
             throw ToolError("Memory description and body are required")
         }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent("\(Self.slug(n)).md")
-        try Frontmatter.render([("name", n), ("description", description), ("type", type)], body: body).write(to: url, atomically: true, encoding: .utf8)
+        try Frontmatter.render([("name", n), ("description", description), ("type", type)], body: cleanBody).write(to: url, atomically: true, encoding: .utf8)
         if markDirty {
             var state = loadConsolidationState()
             state.writesSinceLastConsolidation += 1
@@ -139,6 +151,25 @@ final class MemoryStore {
     }
 
     func readIndex() -> String { (try? String(contentsOf: indexURL, encoding: .utf8)) ?? "" }
+
+    /// Slim catalog of memory filenames for the static system prompt so long descriptions are not duplicated
+    /// alongside `<relevant-memories>` on every round.
+    func readCompactCatalog(maxChars: Int = 1200) -> String {
+        let records = list()
+        guard !records.isEmpty else { return "" }
+        var lines: [String] = []
+        var used = 0
+        for r in records {
+            let line = "- \(r.name) (.memory/\(r.filename))"
+            if used + line.count + 1 > maxChars {
+                lines.append("- …(\(records.count - lines.count) more in .memory/)")
+                break
+            }
+            lines.append(line)
+            used += line.count + 1
+        }
+        return lines.joined(separator: "\n")
+    }
 
     static func extractJSONArray(_ text: String) -> [JSONValue] {
         if let v = JSONValue.parse(text.trimmingCharacters(in: .whitespacesAndNewlines))?.arrayValue { return v }
@@ -189,16 +220,34 @@ final class MemoryStore {
         }
     }
 
-    func loadRelevant(_ messages: [ChatMessage]) async -> String {
-        var remaining = recallCharLimit
-        var loaded: [JSONValue] = []
-        for f in await selectRelevant(messages) {
-            guard remaining > 0, let content = try? String(contentsOf: directory.appendingPathComponent(f), encoding: .utf8) else { continue }
-            let recalled = String(content.prefix(remaining))
-            loaded.append(.object(["source": .string(f), "content": .string(recalled)]))
-            remaining -= recalled.count
+    static func alreadyRecalledFiles(in messages: [ChatMessage], candidates: [MemoryRecord]) -> Set<String> {
+        let recalledTexts = messages.filter { $0.role == .user && $0.synthetic && $0.text.hasPrefix("<relevant-memories>") }.map(\.text)
+        guard !recalledTexts.isEmpty else { return [] }
+        var seen: Set<String> = []
+        for r in candidates {
+            if recalledTexts.contains(where: { $0.contains("(.memory/\(r.filename))") || $0.contains("\"source\": \"\(r.filename)\"") }) {
+                seen.insert(r.filename)
+            }
         }
-        return loaded.isEmpty ? "" : JSONValue.array(loaded).jsonString(pretty: true)
+        return seen
+    }
+
+    func loadRelevant(_ messages: [ChatMessage]) async -> String {
+        let allRecords = list()
+        guard !allRecords.isEmpty else { return "" }
+        let byFile = Dictionary(uniqueKeysWithValues: allRecords.map { ($0.filename, $0) })
+        let alreadyRecalled = Self.alreadyRecalledFiles(in: messages, candidates: allRecords)
+        var remaining = recallCharLimit
+        var sections: [String] = []
+        for f in await selectRelevant(messages) where !alreadyRecalled.contains(f) {
+            guard remaining > 0, let record = byFile[f] else { continue }
+            let cleanBody = record.body.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanBody.isEmpty else { continue }
+            let bodySlice = String(cleanBody.prefix(remaining))
+            sections.append("- [\(record.name)] (.memory/\(record.filename)):\n\(bodySlice)")
+            remaining -= bodySlice.count
+        }
+        return sections.joined(separator: "\n\n")
     }
 
     static func dialogueText(_ messages: [ChatMessage], max: Int = 12) -> String {

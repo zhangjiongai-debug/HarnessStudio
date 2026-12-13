@@ -537,9 +537,11 @@ struct SidebarView: View {
                 }
             }.padding(20)
         }
-        .alert("将工作区移到废纸篓？", isPresented: Binding(get: { trashingWorkspace != nil }, set: { if !$0 { trashingWorkspace = nil } })) {
+        .alert(trashingWorkspace.map { model.isManagedWorkspace($0) ? "将工作区移到废纸篓？" : "从列表移除工作区？" } ?? "移除工作区",
+               isPresented: Binding(get: { trashingWorkspace != nil }, set: { if !$0 { trashingWorkspace = nil } })) {
             Button("取消", role: .cancel) { trashingWorkspace = nil }
-            Button("移到废纸篓", role: .destructive) {
+            let managed = trashingWorkspace.map { model.isManagedWorkspace($0) } ?? true
+            Button(managed ? "移到废纸篓" : "从列表移除", role: .destructive) {
                 if let ws = trashingWorkspace {
                     trashingWorkspace = nil
                     model.removeWorkspace(ws)
@@ -547,7 +549,12 @@ struct SidebarView: View {
             }
         } message: {
             let name = trashingWorkspace.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
-            Text("工作区「\(name)」目录将被移入废纸篓（可随时从废纸篓找回），历史会话记录仍会保留。")
+            let managed = trashingWorkspace.map { model.isManagedWorkspace($0) } ?? true
+            if managed {
+                Text("工作区「\(name)」目录将被移入废纸篓（可随时从废纸篓找回），历史会话记录仍会保留。")
+            } else {
+                Text("仅从 HarnessStudio 工作区列表解除绑定，本地目录「\(name)」中的代码与文件不会被删除。")
+            }
         }
     }
 
@@ -617,7 +624,8 @@ struct SidebarView: View {
             Button("在 Finder 中显示") { model.revealWorkspace(ws) }
             if !isDefault {
                 Divider()
-                Button("移到废纸篓…", role: .destructive) { trashingWorkspace = ws }
+                let managed = model.isManagedWorkspace(ws)
+                Button(managed ? "移到废纸篓…" : "从列表移除…", role: .destructive) { trashingWorkspace = ws }
                     .disabled(busy)
             }
         }
@@ -739,6 +747,11 @@ struct NewWorkspaceSheet: View {
                 }
             }
             HStack {
+                Button("打开本地目录…") {
+                    if model.chooseExternalWorkspace() != nil {
+                        dismiss()
+                    }
+                }
                 Spacer()
                 Button("取消") { dismiss() }
                     .keyboardShortcut(.cancelAction)

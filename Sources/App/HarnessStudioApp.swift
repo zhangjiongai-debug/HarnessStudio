@@ -107,7 +107,7 @@ struct HarnessStudioApp: App {
         Window("HarnessStudio", id: "main") {
             ContentView()
                 .environmentObject(model)
-                .frame(minWidth: 1000, minHeight: 640)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
                 .background(MainWindowOpenHook())
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     for s in model.sessions { s.persist() }

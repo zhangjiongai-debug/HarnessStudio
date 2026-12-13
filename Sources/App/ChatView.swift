@@ -575,14 +575,12 @@ struct ChatView: View {
 
                 permissionButton
                 planModeButton
-                Spacer(minLength: 8)
                 goalButton
-                HStack(spacing: 2) {
-                    modelButton
-                    if let profile = model.selectedProfile, profile.kind == .chatGPT {
-                        ChatGPTQuotaBadge(id: profile.id).id(profile.id)
-                    }
+                Spacer(minLength: 8)
+                if let profile = model.selectedProfile, profile.kind == .chatGPT {
+                    ChatGPTQuotaBadge(id: profile.id).id(profile.id)
                 }
+                modelButton
                 sendButton
             }
             .padding(.horizontal, 8)
@@ -781,14 +779,19 @@ struct ChatView: View {
 
     private var goalButton: some View {
         Button { showGoalEditor = true } label: {
-            Image(systemName: "target")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(session.record.goal == nil ? Color.secondary : Color.orange)
-                .frame(width: 28, height: 28)
-                .contentShape(Circle())
+            HStack(spacing: 4) {
+                Image(systemName: "target")
+                    .font(.system(size: 12, weight: .medium))
+                Text("目标").font(.callout).lineLimit(1)
+            }
+            .foregroundStyle(session.record.goal == nil ? Color.secondary : Color.orange)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .fixedSize(horizontal: true, vertical: false)
+            .hoverFill(Capsule(), opacity: 0.08)
         }
         .buttonStyle(.plain)
-        .help("设定目标（/goal）")
+        .help("目标（/goal）")
     }
 
     private var modelButton: some View {

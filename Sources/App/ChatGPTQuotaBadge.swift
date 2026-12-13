@@ -35,14 +35,14 @@ struct ChatGPTQuotaBadge: View {
 
     private func summary(_ date: Date) -> String {
         [300, 10080].map { minutes in
-            let title = minutes == 300 ? "上弧 · 5 小时" : "下弧 · 每周"
+            let title = minutes == 300 ? "5 小时" : "每周"
             guard let item = value(minutes, at: date) else { return title + "：暂无数据" }
-            return title + "：剩余 \(item.remainingPercent)，\(item.countdown(date))"
+            return title + "：剩余 \(item.remainingPercent)"
         }.joined(separator: "\n")
     }
 
     private func segment(_ item: ChatGPTQuota?, start: CGFloat, length: CGFloat) -> some View {
-        let style = StrokeStyle(lineWidth: 3, lineCap: .round)
+        let style = StrokeStyle(lineWidth: 2.5, lineCap: .round)
         return ZStack {
             Circle().trim(from: start, to: start + length)
                 .stroke(Color.gray.opacity(item == nil ? 0.3 : 1), style: style)
@@ -63,7 +63,7 @@ struct ChatGPTQuotaBadge: View {
                     segment(value(300, at: context.date), start: 0.035, length: 2.0 / 3 - 0.07)
                     segment(value(10080, at: context.date), start: 2.0 / 3 + 0.035, length: 1.0 / 3 - 0.07)
                 }
-                .frame(width: 23, height: 23)
+                .frame(width: 19, height: 19)
                 .rotationEffect(.degrees(150))
                 .frame(width: 32, height: 32)
                 .background(Color.primary.opacity(hovered ? 0.08 : 0), in: Circle())
@@ -116,7 +116,10 @@ struct ChatGPTQuotaBadge: View {
             } else if value(300, at: now) == nil && value(10080, at: now) == nil {
                 Text("正在读取本机 Codex 额度…")
             }
-            Link("在 ChatGPT 中管理用量 ↗", destination: ChatGPTOAuth.usageSettingsURL)
+            if let updated = [300, 10080].compactMap({ value($0, at: now)?.received }).max() {
+                Text("更新于 \(updated.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption2).foregroundStyle(.secondary)
+            }
         }
         .font(.callout).padding(16).frame(width: 310)
     }
@@ -138,8 +141,6 @@ struct ChatGPTQuotaBadge: View {
                         Text(reset, format: .dateTime.month().day().hour().minute())
                     }
                 }.font(.caption).foregroundStyle(.secondary)
-                Text("更新于 \(item.received.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.caption2).foregroundStyle(.secondary)
             }
         }
     }

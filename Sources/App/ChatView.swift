@@ -828,8 +828,8 @@ struct ChatView: View {
         .accessibilityIdentifier("composer-model-button")
         .help(profile.map { p in
             p.kind.usesResponsesAPI
-                ? "当前模型：\(p.name) · \(p.model) · 思考级别 \(reasoningLevelLabel(p.reasoningEffort))"
-                : "当前模型：\(p.name) · \(p.model)"
+                ? "当前模型：\(p.name) · \(modelPickerTitle(of: p)) · 思考级别 \(reasoningLevelLabel(p.reasoningEffort))"
+                : "当前模型：\(p.name) · \(modelPickerTitle(of: p))"
         } ?? "选择模型")
     }
 
@@ -1658,7 +1658,9 @@ fileprivate func balanceHelp(_ state: BalanceState) -> String {
 }
 
 fileprivate func modelPickerTitle(of profile: ProviderProfile) -> String {
-    for value in [profile.model, profile.name] {
+    let id = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
+    let displayName = profile.cachedModels?.first { $0.id == id }?.displayName
+    for value in [displayName ?? "", id, profile.name] {
         let title = value.prefix { $0 != "(" && $0 != "（" }
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !title.isEmpty { return title }

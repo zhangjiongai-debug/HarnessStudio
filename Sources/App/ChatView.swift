@@ -253,7 +253,6 @@ struct ChatView: View {
             } else { progressView }
             if !model.pendingApprovals.isEmpty { ApprovalStack() }
             if session.canApprovePlan { planApprovalBar }
-            Divider()
             composer
         }
         .background(

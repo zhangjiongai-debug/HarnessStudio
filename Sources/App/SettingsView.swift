@@ -60,6 +60,8 @@ struct ModelSettingsView: View {
                         model.balances.invalidate(profileID: id)
                         model.config.profiles.removeAll { $0.id == id }
                         if model.config.selectedProfileID == id { model.config.selectedProfileID = model.config.profiles.first?.id }
+                        if model.config.evaluatorProfileID == id { model.config.evaluatorProfileID = nil }
+                        if model.config.lightweightProfileID == id { model.config.lightweightProfileID = nil }
                         model.saveConfig(); model.applyProvider()
                         selection = model.config.profiles.first?.id
                     } label: { Image(systemName: "minus") }
@@ -495,11 +497,24 @@ struct GeneralSettingsView: View {
                                 .fixedSize()
                         } else {
                             let autoTokens = model.selectedProfile.map { ProviderProfile.estimatedContextWindow(model: $0.model) } ?? 128_000
-                            Text("自动（当前模型窗口 \(autoTokens / 1000)k tokens 的 80%）")
+                            let rawLimit = Int(Double(autoTokens) * 0.80)
+                            let cap = model.config.settings.contextSoftCapTokens
+                            let effective = cap > 0 ? min(rawLimit, cap) : rawLimit
+                            Text("自动（当前触发上限 \(effective / 1000)k tokens）")
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Text("关闭时优先按 API 返回的真实输入 token 与模型窗口自动触发压缩。")
+                    if !model.config.settings.customContextLimit {
+                        HStack {
+                            Text("上下文软上限（0 表示不限）")
+                            Spacer()
+                            Stepper(model.config.settings.contextSoftCapTokens > 0 ? "\(model.config.settings.contextSoftCapTokens / 1000)k tokens" : "不限",
+                                    value: binding(\.contextSoftCapTokens), in: 0...400_000, step: 16_000)
+                                .monospacedDigit()
+                                .fixedSize()
+                        }
+                    }
+                    Text("关闭自定义字符阈值时，按 min(模型窗口 × 80%, 软上限) 与真实 API 输入 token 触发批量压缩，避免超大窗口模型长期不清理旧工具输出。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -507,9 +522,23 @@ struct GeneralSettingsView: View {
                 Text("单次输出 token 上限跟随每个模型独立配置（设置 → 模型，默认自动）。")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            Section("记忆") {
+            Section("记忆与辅助模型") {
                 Toggle("启用记忆", isOn: binding(\.memoryEnabled))
                 Toggle("每轮结束后自动提取记忆（会多一次模型调用）", isOn: binding(\.autoExtractMemory))
+                Picker("辅助模型（记忆与压缩）", selection: Binding(get: { model.config.lightweightProfileID }, set: { model.config.lightweightProfileID = $0; model.saveConfig(); model.applyProvider() })) {
+                    Text("与当前模型相同").tag(UUID?.none)
+                    ForEach(model.config.profiles) { Text($0.name).tag(UUID?.some($0.id)) }
+                }
+                Text("记忆筛选/提取/整合与上下文摘要会优先使用此低价小模型；未指定时回退主模型。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("高级工具集") {
+                Toggle("启用团队协作工具（spawn_teammate / worktree 等）", isOn: binding(\.enableTeamTools))
+                Toggle("启用持久化任务图工具（create_task / claim_task 等）", isOn: binding(\.enableTaskGraphTools))
+                Toggle("启用定时任务工具（schedule_cron 等）", isOn: binding(\.enableScheduleTools))
+                Toggle("启用工作流工具（Workflow）", isOn: binding(\.enableWorkflowTools))
+                Text("普通单人编码会话默认隐藏上述高级工具以减少每轮工具定义开销；若工作区已有对应资源则自动启用。单次运行内工具列表保持冻结以保护 Prompt Cache。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("目标评估") {
                 Picker("评估器模型", selection: Binding(get: { model.config.evaluatorProfileID }, set: { model.config.evaluatorProfileID = $0; model.saveConfig(); model.applyProvider() })) {

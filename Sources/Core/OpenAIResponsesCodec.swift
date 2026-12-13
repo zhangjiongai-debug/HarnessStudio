@@ -14,6 +14,9 @@ enum OpenAIResponsesCodec {
         if !r.system.isEmpty {
             body["instructions"] = .string(r.system)
         }
+        if let cacheKey = r.promptCacheKey, !cacheKey.isEmpty {
+            body["prompt_cache_key"] = .string(cacheKey)
+        }
         if !chatGPT, let maxTokens = r.maxTokens ?? profile.maxTokens, maxTokens > 0 {
             body["max_output_tokens"] = .number(Double(maxTokens))
         }

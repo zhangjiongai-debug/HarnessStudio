@@ -156,6 +156,21 @@ struct TokenUsage: Codable, Equatable, Sendable {
     }
 }
 
+enum UsageCategory: String, Codable, Equatable, Sendable {
+    case main
+    case memory
+    case compaction
+}
+
+struct UsageEntry: Codable, Equatable, Identifiable, Sendable {
+    var id: UUID = UUID()
+    var date: Date = Date()
+    var category: UsageCategory
+    var providerName: String
+    var model: String
+    var usage: TokenUsage
+}
+
 enum StopReason: String, Codable, Sendable { case endTurn = "end_turn", toolUse = "tool_use", maxTokens = "max_tokens", other }
 
 struct ModelResponse: Sendable {
@@ -180,4 +195,5 @@ struct ModelRequest: Sendable {
     var maxTokens: Int? = nil
     var temperature: Double? = nil
     var runtimeContext: String = ""
+    var promptCacheKey: String? = nil
 }

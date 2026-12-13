@@ -425,9 +425,11 @@ struct ChatView: View {
 
     private var subtitle: String {
         let u = session.record.usage
+        let aux = session.record.auxiliaryUsage
         let profile = model.selectedProfile.map { "\($0.name) · \($0.model)" } ?? "未配置模型"
         let cacheText = u.cacheRead > 0 ? "（缓存命中 \(u.cacheRead)）" : ""
-        return "\(profile)　输入 \(u.input)\(cacheText) / 输出 \(u.output) tokens"
+        let auxText = aux.total > 0 ? "　辅助 \(aux.input)/\(aux.output)" : ""
+        return "\(profile)　输入 \(u.input)\(cacheText) / 输出 \(u.output)\(auxText) tokens"
     }
 
     private var emptyState: some View {
@@ -658,13 +660,28 @@ struct ChatView: View {
             String(format: "%.1fk", (Double(count) / 100).rounded() / 10)
         }
         let u = session.record.usage
+        let aux = session.record.auxiliaryUsage
         let cachePart = u.cacheRead > 0 ? "（缓存 \(u.cacheRead)）" : ""
-        return Text("输入 \(tokenText(u.input))\(cachePart) · 输出 \(tokenText(u.output)) tokens · \(session.record.messages.count) 条消息")
+        let auxPart = aux.total > 0 ? " · 辅助 \(tokenText(aux.total))" : ""
+        var helpLines = [
+            "主对话：输入 \(u.input) / 输出 \(u.output)（缓存读 \(u.cacheRead)，缓存写 \(u.cacheWrite)）",
+        ]
+        if aux.total > 0 {
+            let mem = session.record.usageHistory.filter { $0.category == .memory }.reduce(TokenUsage()) { $0 + $1.usage }
+            let cmp = session.record.usageHistory.filter { $0.category == .compaction }.reduce(TokenUsage()) { $0 + $1.usage }
+            helpLines.append("辅助调用：记忆 \(mem.input)/\(mem.output) · 压缩 \(cmp.input)/\(cmp.output)")
+        }
+        if let m = session.record.lastModel, !m.isEmpty {
+            let p = session.record.lastProvider.map { "\($0) · " } ?? ""
+            helpLines.append("最近模型：\(p)\(m)")
+        }
+        return Text("输入 \(tokenText(u.input))\(cachePart) · 输出 \(tokenText(u.output))\(auxPart) tokens · \(session.record.messages.count) 条消息")
             .font(.caption)
             .foregroundStyle(.secondary)
             .monospacedDigit()
             .lineLimit(1)
             .truncationMode(.head)
+            .help(helpLines.joined(separator: "\n"))
             .accessibilityIdentifier("composer-usage-summary")
     }
 
@@ -1808,6 +1825,7 @@ struct MessageView: View {
     private var injectedTitle: String {
         let t = message.text
         if t.hasPrefix("<background-results>") { return "后台任务结果" }
+        if t.hasPrefix("<relevant-memories>") { return "相关记忆" }
         if t.hasPrefix("<team-events>") { return "团队消息" }
         if t.hasPrefix("[Goal evaluator]") { return "目标评估" }
         if t.hasPrefix("[Max tokens reached]") { return "输出截断续跑" }

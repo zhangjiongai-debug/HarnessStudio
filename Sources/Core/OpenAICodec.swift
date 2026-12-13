@@ -2,7 +2,7 @@ import Foundation
 
 /// OpenAI-compatible Chat Completions wire format (DeepSeek, Qwen, Kimi, GLM, Ollama, OpenAI…).
 enum OpenAICodec {
-    static func encodeRequest(_ r: ModelRequest, profile: ProviderProfile, stream: Bool) -> JSONValue {
+    static func encodeRequest(_ r: ModelRequest, profile: ProviderProfile, stream: Bool, includeStreamUsage: Bool = true) -> JSONValue {
         var body: [String: JSONValue] = [
             "model": .string(profile.model),
             "messages": .array(encodeMessages(system: r.system, messages: r.messages, runtimeContext: r.runtimeContext)),
@@ -20,18 +20,27 @@ enum OpenAICodec {
                 ])])
             })
         }
-        if stream { body["stream"] = true }
+        if stream {
+            body["stream"] = true
+            if includeStreamUsage {
+                body["stream_options"] = .object(["include_usage": true])
+            }
+        }
         return .object(body)
     }
 
     static func encodeMessages(system: String, messages: [ChatMessage], runtimeContext: String = "") -> [JSONValue] {
         var out: [JSONValue] = []
         if !system.isEmpty { out.append(.object(["role": "system", "content": .string(system)])) }
-        for m in messages {
+        let lastAnchorIndex = messages.lastIndex { $0.isTaskAnchor } ?? -1
+        for (idx, m) in messages.enumerated() {
             switch m.role {
             case .assistant:
                 let text = m.blocks.compactMap { $0.textValue }.joined(separator: "\n")
-                let reasoning = m.blocks.compactMap { b -> String? in if case .thinking(let t) = b { return t }; return nil }.joined()
+                let keepReasoning = idx > lastAnchorIndex
+                let reasoning = keepReasoning
+                    ? m.blocks.compactMap { b -> String? in if case .thinking(let t) = b { return t }; return nil }.joined()
+                    : ""
                 let calls: [JSONValue] = m.toolUses.map { use in
                     .object(["id": .string(use.id), "type": "function", "function": .object([
                         "name": .string(use.name),
@@ -146,8 +155,15 @@ enum OpenAICodec {
     final class StreamAccumulator {
         private var text = ""
         private var reasoning = ""
-        private struct PartialCall { var id: String; var name: String; var args: String }
-        private var calls: [Int: PartialCall] = [:]
+        private struct PartialCall {
+            var id: String
+            var hasGeneratedID: Bool
+            var name: String
+            var args: String
+        }
+        private var slots: [PartialCall] = []
+        private var slotByID: [String: Int] = [:]
+        private var activeSlotByIndex: [Int: Int] = [:]
         private var finish: String?
         private var usage = TokenUsage()
         private(set) var done = false
@@ -170,18 +186,56 @@ enum OpenAICodec {
             }
             if let t = delta?["content"]?.stringValue, !t.isEmpty { text += t; deltas.append(.text(t)) }
             for (pos, tc) in (delta?["tool_calls"]?.arrayValue ?? []).enumerated() {
-                let index = tc["index"]?.intValue ?? pos
-                var partial = calls[index] ?? PartialCall(id: "", name: "", args: "")
-                if let id = tc["id"]?.stringValue, !id.isEmpty { partial.id = id }
-                let isNew = calls[index] == nil
-                if let n = tc["function"]?["name"]?.stringValue, !n.isEmpty { partial.name += partial.name == n ? "" : n }
-                if partial.id.isEmpty { partial.id = "call_\(index)_\(UUID().uuidString.prefix(8))" }
+                let rawIndex = tc["index"]?.intValue ?? pos
+                let incomingID = tc["id"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+                let slotIdx: Int
+                let isNew: Bool
+                if let id = incomingID {
+                    if let existing = slotByID[id] {
+                        slotIdx = existing
+                        activeSlotByIndex[rawIndex] = existing
+                        isNew = false
+                    } else if let existing = activeSlotByIndex[rawIndex], slots[existing].hasGeneratedID {
+                        slots[existing].id = id
+                        slots[existing].hasGeneratedID = false
+                        slotByID[id] = existing
+                        slotIdx = existing
+                        isNew = false
+                    } else {
+                        slotIdx = slots.count
+                        slots.append(PartialCall(id: id, hasGeneratedID: false, name: "", args: ""))
+                        slotByID[id] = slotIdx
+                        activeSlotByIndex[rawIndex] = slotIdx
+                        isNew = true
+                    }
+                } else if let existing = activeSlotByIndex[rawIndex] {
+                    slotIdx = existing
+                    isNew = false
+                } else {
+                    slotIdx = slots.count
+                    let genID = "call_\(rawIndex)_\(UUID().uuidString.prefix(8))"
+                    slots.append(PartialCall(id: genID, hasGeneratedID: true, name: "", args: ""))
+                    activeSlotByIndex[rawIndex] = slotIdx
+                    isNew = true
+                }
+                if let n = tc["function"]?["name"]?.stringValue, !n.isEmpty {
+                    let current = slots[slotIdx].name
+                    if current.isEmpty {
+                        slots[slotIdx].name = n
+                    } else if current == n || current.hasSuffix(n) {
+                        // Provider repeated the full tool name on a subsequent chunk; ignore.
+                    } else if n.hasPrefix(current) {
+                        slots[slotIdx].name = n
+                    } else {
+                        slots[slotIdx].name += n
+                    }
+                }
                 var argPiece = ""
                 if let a = tc["function"]?["arguments"] {
                     if case .string(let s) = a { argPiece = s } else if !a.isNull { argPiece = a.jsonString() }
                 }
-                partial.args += argPiece
-                calls[index] = partial
+                slots[slotIdx].args += argPiece
+                let partial = slots[slotIdx]
                 if isNew { deltas.append(.toolStart(id: partial.id, name: partial.name)) }
                 if !argPiece.isEmpty { deltas.append(.toolInput(id: partial.id, partialJSON: argPiece)) }
             }
@@ -193,11 +247,10 @@ enum OpenAICodec {
             var blocks: [ContentBlock] = []
             if !reasoning.isEmpty { blocks.append(.thinking(reasoning)) }
             if !text.isEmpty { blocks.append(.text(text)) }
-            for key in calls.keys.sorted() {
-                let c = calls[key]!
+            for c in slots {
                 blocks.append(.toolUse(id: c.id, name: c.name, input: OpenAICodec.parseArguments(.string(c.args))))
             }
-            let hasTools = !calls.isEmpty
+            let hasTools = !slots.isEmpty
             return ModelResponse(blocks: blocks, stopReason: OpenAICodec.mapFinish(finish, hasTools: hasTools), usage: usage)
         }
     }

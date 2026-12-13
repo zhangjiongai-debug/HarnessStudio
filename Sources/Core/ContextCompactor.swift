@@ -13,8 +13,11 @@ final class ContextCompactor {
     /// of this token window using real API `usage.input` tokens when available.
     var modelContextTokens: Int? = nil
     var contextUsageRatio: Double = 0.80
+    /// Soft token cap so huge-window models (400k+) still compact old tool outputs in batches
+    /// instead of letting input tokens grow unbounded. Set nil or <= 0 to disable.
+    var softCapTokens: Int? = 80_000
     var toolResultBatchCharLimit = 200_000
-    var largeResultCharLimit = 30_000
+    var largeResultCharLimit = 18_000
     var summaryInputCharLimit = 80_000
     var keepRecentResults = 3
     var snipTrigger = 60
@@ -24,7 +27,11 @@ final class ContextCompactor {
 
     var effectiveTokenLimit: Int? {
         guard let window = modelContextTokens, window > 0 else { return nil }
-        return max(4_096, Int(Double(window) * contextUsageRatio))
+        let ratioLimit = max(4_096, Int(Double(window) * contextUsageRatio))
+        if let cap = softCapTokens, cap > 0 {
+            return min(ratioLimit, max(4_096, cap))
+        }
+        return ratioLimit
     }
 
     var effectiveCharLimit: Int {
@@ -535,7 +542,9 @@ final class ContextCompactor {
         m = dropOldImages(m)
         if !exceedsBudget(m, usageSnapshot: usageSnapshot) { return m }
         let targetChars = targetCharBudget(usageSnapshot: usageSnapshot)
-        m = microCompact(m, targetChars: targetChars)
+        // Batch-clear all older consumed tool results (beyond keepRecentResults) in one pass
+        // to reclaim ample headroom and avoid busting prompt cache on every subsequent turn.
+        m = microCompact(m, targetChars: nil)
         m = fitToolResults(m, targetChars: targetChars)
         if !exceedsBudget(m, usageSnapshot: usageSnapshot) { return m }
         return await compactHistory(m, activeRequest: activeRequest)

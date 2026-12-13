@@ -136,6 +136,7 @@ struct CoreTests {
         await testSecurityCachingRetryAndToolsUpgrades()
         await testSandboxCheckpointsDiffAndGit()
         await testChatGPTAuth()
+        await testEfficiencyAndReliabilityFixes()
         print("\n\(passed) passed, \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }
@@ -3371,5 +3372,146 @@ extension CoreTests {
             check(r.text == "OK" && sent?.value(forHTTPHeaderField: "Authorization") == "Bearer TOKEN-X" && sent?.url?.absoluteString == "https://api.openai.com/v1/responses",
                   "ChatGPT provider: bearer access token to /v1/responses")
         } catch { check(false, "ChatGPT provider failed: \(error)") }
+    }
+
+    static func testEfficiencyAndReliabilityFixes() async {
+        // P0-1: OpenAICodec parallel tool call streaming with colliding index=0 and distinct IDs + repeated full names.
+        let acc = OpenAICodec.StreamAccumulator()
+        _ = try? acc.consume(#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_a","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#)
+        _ = try? acc.consume(#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"read_file","arguments":"\"a.txt\"}"}}]}}]}"#)
+        _ = try? acc.consume(#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"name":"grep","arguments":"{\"pattern\":\"foo\"}"}}]}}]}"#)
+        _ = try? acc.consume(#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#)
+        let streamResp = acc.finishResponse()
+        let toolUses = streamResp.blocks.compactMap { b -> (String, String, JSONValue)? in
+            if case .toolUse(let id, let n, let inp) = b { return (id, n, inp) }
+            return nil
+        }
+        check(toolUses.count == 2
+              && toolUses[0].0 == "call_a" && toolUses[0].1 == "read_file" && toolUses[0].2["path"]?.stringValue == "a.txt"
+              && toolUses[1].0 == "call_b" && toolUses[1].1 == "grep" && toolUses[1].2["pattern"]?.stringValue == "foo",
+              "P0-1 OpenAI stream: distinct tool IDs on same index=0 stay isolated without name duplication")
+
+        // P0-2: Responses API prompt_cache_key encoding.
+        let respProfile = ProviderProfile(name: "OpenAI", kind: .openAIResponses, baseURL: "https://api.openai.com/v1", model: "gpt-5")
+        let reqWithCache = ModelRequest(system: "SYS", messages: [.user("hi")], tools: [], promptCacheKey: "hs-session-123")
+        let encodedResp = OpenAIResponsesCodec.encodeRequest(reqWithCache, profile: respProfile, stream: true)
+        check(encodedResp["prompt_cache_key"]?.stringValue == "hs-session-123", "P0-2 Responses API: encodes prompt_cache_key")
+
+        // P0-3: bash background return text warns against polling check_background.
+        let bgH = makeHarness("p0-bg-msg", provider: nil)
+        let (bgOut, bgErr) = await bgH.registry.dispatch("bash", input: ["command": "echo hi", "run_in_background": true], context: ToolContext(cwd: bgH.workspace, agentName: "lead"))
+        check(!bgErr && bgOut.contains("<background-results>") && !bgOut.contains("use check_background to poll"),
+              "P0-3 bash background: return text discourages check_background polling")
+        bgH.shutdown()
+
+        // P0-4: MemoryStore.consolidate() skips when not dirty or before cooldown/minNewWrites.
+        let memWS = tempWorkspace("p0-mem-consolidate")
+        let memStore = MemoryStore(directory: memWS)
+        memStore.consolidateThreshold = 3
+        memStore.consolidateMinNewWrites = 3
+        memStore.consolidateCooldown = 3600
+        var consolidateCalls = 0
+        memStore.asker = { _, _ in
+            consolidateCalls += 1
+            return #"[{"name":"m1","type":"project","description":"d1","body":"b1"},{"name":"m2","type":"project","description":"d2","body":"b2"},{"name":"m3","type":"project","description":"d3","body":"b3"}]"#
+        }
+        _ = try? memStore.write(name: "m1", type: "project", description: "d1", body: "b1")
+        _ = try? memStore.write(name: "m2", type: "project", description: "d2", body: "b2")
+        _ = try? memStore.write(name: "m3", type: "project", description: "d3", body: "b3")
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        _ = await memStore.consolidate(force: false, now: t0)
+        check(consolidateCalls == 1, "P0-4 memory consolidate: runs when dirty and threshold met")
+        _ = await memStore.consolidate(force: false, now: t0.addingTimeInterval(60))
+        check(consolidateCalls == 1, "P0-4 memory consolidate: skips when no new writes occurred")
+        _ = try? memStore.write(name: "m4", type: "project", description: "d4", body: "b4")
+        _ = await memStore.consolidate(force: false, now: t0.addingTimeInterval(60))
+        check(consolidateCalls == 1, "P0-4 memory consolidate: skips during cooldown with fewer than minNewWrites")
+        _ = await memStore.consolidate(force: false, now: t0.addingTimeInterval(4000))
+        check(consolidateCalls == 2, "P0-4 memory consolidate: runs once cooldown elapsed and dirty")
+
+        // P0-5: OpenAICodec strips reasoning_content from earlier user turns, keeps current turn's reasoning_content.
+        let multiTurn: [ChatMessage] = [
+            .user("turn 1"),
+            ChatMessage(role: .assistant, blocks: [.thinking("old-reason"), .text("ans 1")]),
+            .user("turn 2"),
+            ChatMessage(role: .assistant, blocks: [.thinking("curr-reason"), .toolUse(id: "c1", name: "read_file", input: ["path": "a"])]),
+            ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "c1", content: "ok", isError: false)]),
+        ]
+        let encodedMulti = OpenAICodec.encodeMessages(system: "", messages: multiTurn)
+        check(encodedMulti[1]["reasoning_content"] == nil && encodedMulti[3]["reasoning_content"]?.stringValue == "curr-reason",
+              "P0-5 OpenAICodec: strips historical reasoning_content and preserves current turn reasoning_content")
+
+        // P1-6: ContextCompactor softCapTokens & lower largeResultCharLimit.
+        let ccWS = tempWorkspace("p1-softcap")
+        let cc = ContextCompactor(transcriptDir: ccWS.appendingPathComponent("t"), toolResultsDir: ccWS.appendingPathComponent("r"))
+        cc.modelContextTokens = 400_000
+        check(cc.effectiveTokenLimit == 80_000 && cc.largeResultCharLimit == 18_000,
+              "P1-6 ContextCompactor: caps effectiveTokenLimit at 80k soft cap and sets largeResultCharLimit=18k")
+
+        // P1-7: Freeze systemPrompt & tools during run(), and inject relevantMemories into user turn instead of systemPrompt.
+        let memRunWS = tempWorkspace("p1-freeze")
+        var memSettings = HarnessSettings()
+        memSettings.permissionMode = .autoApprove
+        memSettings.memoryEnabled = true
+        memSettings.autoExtractMemory = false
+        let memH = Harness(workspace: memRunWS, settings: memSettings)
+        _ = try? memH.memory.write(name: "repo-rule", type: "project", description: "build rule", body: "always run run_tests.sh")
+        let mockMain = MockProvider(responses: [
+            MockProvider.tool("save_memory", ["name": "new-fact", "type": "project", "description": "mid-run", "body": "mid-run body"], id: "sm1"),
+            MockProvider.text("done"),
+        ])
+        let mockLight = MockProvider(responses: [MockProvider.text("[0]")])
+        var auxEvents: [UsageEntry] = []
+        memH.provider = mockMain
+        memH.lightweightProvider = mockLight
+        memH.onAuxiliaryUsage = { auxEvents.append($0) }
+        let memRunner = AgentRunner(harness: memH, config: RunnerConfig())
+        _ = try? await memRunner.run("how to run build rule?")
+        check(mockMain.requests.count == 2
+              && mockMain.requests[0].system == mockMain.requests[1].system
+              && !mockMain.requests[0].system.contains("<relevant-memories>")
+              && mockMain.requests[0].promptCacheKey == "hs-\(memRunner.id.uuidString)"
+              && mockMain.requests[0].messages.contains { $0.synthetic && $0.text.contains("<relevant-memories>") && $0.text.contains("run_tests.sh") },
+              "P1-7 Cache freeze: systemPrompt frozen across save_memory and relevantMemories injected in turn message")
+        check(mockLight.requests.count == 1 && auxEvents.count == 1 && auxEvents[0].category == .memory,
+              "P2-10/P2-11 Auxiliary model: lightweightProvider used for memory selection and reports auxiliary usage")
+
+        // P1-8: read_file protects against unbounded large files when limit is omitted.
+        let bigFile = bgH.workspace.appendingPathComponent("big.txt")
+        let bigLines = (1...500).map { "line \($0)" }.joined(separator: "\n")
+        try? bigLines.write(to: bigFile, atomically: true, encoding: .utf8)
+        let (bigOut, bigErr) = await bgH.registry.dispatch("read_file", input: ["path": "big.txt"], context: ToolContext(cwd: bgH.workspace, agentName: "lead"))
+        check(!bigErr && bigOut.contains("line 300") && !bigOut.contains("line 301") && bigOut.contains("total 500 lines"),
+              "P1-8 read_file: caps unbounded >400 line file to 300 lines with guidance")
+        let (expOut, expErr) = await bgH.registry.dispatch("read_file", input: ["path": "big.txt", "offset": 301, "limit": 200], context: ToolContext(cwd: bgH.workspace, agentName: "lead"))
+        check(!expErr && expOut.contains("line 301") && expOut.contains("line 500"),
+              "P1-8 read_file: explicit offset/limit still reads full requested range")
+
+        // P2-10: OpenAICodec stream_options include_usage + unsupported detection.
+        let oaiProfile = ProviderProfile(name: "DeepSeek", kind: .openAICompatible, baseURL: "https://api.deepseek.com", model: "deepseek-chat")
+        let oaiStreamBody = OpenAICodec.encodeRequest(ModelRequest(system: "", messages: [.user("hi")], tools: []), profile: oaiProfile, stream: true)
+        check(oaiStreamBody["stream_options"]?["include_usage"]?.boolValue == true, "P2-10 OpenAICodec: streaming includes stream_options.include_usage")
+        let oaiFallbackBody = OpenAICodec.encodeRequest(ModelRequest(system: "", messages: [.user("hi")], tools: []), profile: oaiProfile, stream: true, includeStreamUsage: false)
+        check(oaiFallbackBody["stream_options"] == nil, "P2-10 OpenAICodec: can omit stream_options on fallback")
+        check(ProviderError.http(status: 400, body: "Unknown parameter: stream_options").isUnsupportedStreamOptions,
+              "P2-10 ProviderError: detects unsupported stream_options")
+
+        // P2-12: Static pruning of optional advanced tools by default, opt-in via HarnessSettings.
+        let pruneH = makeHarness("p2-prune", provider: nil)
+        let pruneRunner = AgentRunner(harness: pruneH, config: RunnerConfig())
+        let defaultNames = Set(pruneH.toolSpecs(for: pruneRunner).map(\.name))
+        check(!defaultNames.contains("spawn_teammate") && !defaultNames.contains("create_task")
+              && !defaultNames.contains("schedule_cron") && !defaultNames.contains("Workflow")
+              && defaultNames.contains("read_file") && defaultNames.contains("bash"),
+              "P2-12 Tool pruning: hides team/task/schedule/workflow tools by default in normal coding sessions")
+        var optSettings = pruneH.settings
+        optSettings.enableTeamTools = true
+        optSettings.enableScheduleTools = true
+        optSettings.enableWorkflowTools = true
+        pruneH.settings = optSettings
+        let enabledNames = Set(pruneH.toolSpecs(for: pruneRunner).map(\.name))
+        check(enabledNames.contains("spawn_teammate") && enabledNames.contains("create_task")
+              && enabledNames.contains("schedule_cron") && enabledNames.contains("Workflow"),
+              "P2-12 Tool pruning: exposes optional tools when enabled in settings")
     }
 }

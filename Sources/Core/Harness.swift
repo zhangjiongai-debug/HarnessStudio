@@ -13,9 +13,16 @@ struct HarnessSettings: Codable, Equatable {
     var checkpointsEnabled = true
     var memoryEnabled = true
     var autoExtractMemory = true
-    /// False by default: automatically scales compaction threshold to 80% of the active model's token window.
+    /// False by default: automatically scales compaction threshold to min(80% of model window, contextSoftCapTokens).
     var customContextLimit = false
     var contextCharLimit = 100_000
+    /// Soft token cap for auto compaction (0 disables the soft cap). Prevents 400k+ models from delaying cleanup indefinitely.
+    var contextSoftCapTokens = 80_000
+    /// Optional advanced tool groups (hidden by default in normal single-agent coding sessions to save prompt tokens & keep cache stable).
+    var enableTeamTools = false
+    var enableTaskGraphTools = false
+    var enableScheduleTools = false
+    var enableWorkflowTools = false
     /// False by default: interactive main sessions run without a fixed turn ceiling and rely on loop/stall guards.
     var limitTurns = false
     var maxTurns = 120
@@ -47,6 +54,11 @@ struct HarnessSettings: Codable, Equatable {
         autoExtractMemory = try c.decodeIfPresent(Bool.self, forKey: .autoExtractMemory) ?? d.autoExtractMemory
         customContextLimit = try c.decodeIfPresent(Bool.self, forKey: .customContextLimit) ?? d.customContextLimit
         contextCharLimit = try c.decodeIfPresent(Int.self, forKey: .contextCharLimit) ?? d.contextCharLimit
+        contextSoftCapTokens = try c.decodeIfPresent(Int.self, forKey: .contextSoftCapTokens) ?? d.contextSoftCapTokens
+        enableTeamTools = try c.decodeIfPresent(Bool.self, forKey: .enableTeamTools) ?? d.enableTeamTools
+        enableTaskGraphTools = try c.decodeIfPresent(Bool.self, forKey: .enableTaskGraphTools) ?? d.enableTaskGraphTools
+        enableScheduleTools = try c.decodeIfPresent(Bool.self, forKey: .enableScheduleTools) ?? d.enableScheduleTools
+        enableWorkflowTools = try c.decodeIfPresent(Bool.self, forKey: .enableWorkflowTools) ?? d.enableWorkflowTools
         limitTurns = try c.decodeIfPresent(Bool.self, forKey: .limitTurns) ?? d.limitTurns
         maxTurns = try c.decodeIfPresent(Int.self, forKey: .maxTurns) ?? d.maxTurns
         backgroundMaxTurns = try c.decodeIfPresent(Int.self, forKey: .backgroundMaxTurns) ?? d.backgroundMaxTurns
@@ -82,6 +94,10 @@ final class Harness {
     }
     /// Optional separate model for the goal evaluator; falls back to `provider`.
     var evaluatorProvider: ModelProvider?
+    /// Optional cheaper/faster auxiliary model for memory & compaction; falls back to `provider`.
+    var lightweightProvider: ModelProvider?
+    /// Fired when an auxiliary call (memory or compaction) finishes with non-zero usage.
+    var onAuxiliaryUsage: ((UsageEntry) -> Void)?
 
     let registry = ToolRegistry()
     let hooks = HookBus()
@@ -142,13 +158,21 @@ final class Harness {
         mcp.registry = registry
 
         compactor.summarizer = { [weak self] system, prompt in
-            guard let p = self?.provider else { throw ProviderError.notConfigured("no model") }
-            return try await p.ask(system: system, prompt: prompt, maxTokens: 2000)
+            guard let self, let p = self.lightweightProvider ?? self.provider else { throw ProviderError.notConfigured("no model") }
+            let (text, usage) = try await p.askWithUsage(system: system, prompt: prompt, maxTokens: 2000)
+            if usage.total > 0 {
+                self.onAuxiliaryUsage?(UsageEntry(category: .compaction, providerName: p.providerDisplayName, model: p.modelIdentifier, usage: usage))
+            }
+            return text
         }
         compactor.onEvent = { [weak self] t in self?.log("压缩", t) }
         memory.asker = { [weak self] prompt, maxTokens in
-            guard let p = self?.provider else { throw ProviderError.notConfigured("no model") }
-            return try await p.ask(system: "", prompt: prompt, maxTokens: maxTokens)
+            guard let self, let p = self.lightweightProvider ?? self.provider else { throw ProviderError.notConfigured("no model") }
+            let (text, usage) = try await p.askWithUsage(system: "", prompt: prompt, maxTokens: maxTokens)
+            if usage.total > 0 {
+                self.onAuxiliaryUsage?(UsageEntry(category: .memory, providerName: p.providerDisplayName, model: p.modelIdentifier, usage: usage))
+            }
+            return text
         }
         memory.onEvent = { [weak self] t in self?.log("记忆", t) }
         workflows.agent = { [weak self] prompt in
@@ -190,6 +214,7 @@ final class Harness {
     private func syncCompactorWithProvider() {
         let http = provider as? HTTPModelProvider
         compactor.includeThinkingInEstimate = (http?.profile.kind != .anthropic && http?.profile.kind.usesResponsesAPI != true)
+        compactor.softCapTokens = settings.contextSoftCapTokens > 0 ? settings.contextSoftCapTokens : nil
         if settings.customContextLimit {
             compactor.modelContextTokens = nil
         } else if let model = http?.profile.model, !model.isEmpty {
@@ -448,13 +473,37 @@ final class Harness {
         return runners.first { $0.value?.id == sessionID }?.value?.planMode == true
     }
 
+    func enabledOptionalCategories(for runner: AgentRunner) -> Set<ToolCategory> {
+        let role = runner.config.role
+        var enabled: Set<ToolCategory> = []
+        if role == .teammate || settings.enableTeamTools || !team.all.isEmpty {
+            enabled.insert(.team)
+        }
+        if role == .teammate || settings.enableTaskGraphTools || settings.enableTeamTools || !tasks.list().isEmpty {
+            enabled.insert(.tasks)
+        }
+        if settings.enableScheduleTools || !cron.jobs.isEmpty {
+            enabled.insert(.schedule)
+        }
+        if settings.enableWorkflowTools {
+            enabled.insert(.workflow)
+        }
+        return enabled
+    }
+
     func toolSpecs(for runner: AgentRunner) -> [ToolSpec] {
         let cfg = runner.config
         let readOnly = settings.permissionMode == .readOnly || runner.planMode
+        let optionalEnabled = enabledOptionalCategories(for: runner)
+        let optionalCategories: Set<ToolCategory> = [.team, .tasks, .schedule, .workflow]
         return registry.order.compactMap { name -> ToolSpec? in
             guard let tool = registry.tools[name], !cfg.excludedTools.contains(name) else { return nil }
             if name == "submit_plan" && cfg.role != .teammate { return nil }
-            if let only = cfg.onlyTools, !only.contains(name) && tool.category != .mcp { return nil }
+            if let only = cfg.onlyTools {
+                if !only.contains(name) && tool.category != .mcp { return nil }
+            } else if optionalCategories.contains(tool.category) && !optionalEnabled.contains(tool.category) {
+                return nil
+            }
             if readOnly && tool.mutating && !PermissionPolicy.readOnlyTools.contains(name) && name != "bash" { return nil }
             return tool.spec
         }
@@ -508,22 +557,30 @@ final class Harness {
 
     func systemPrompt(for runner: AgentRunner, relevantMemories: String = "") -> String {
         let cfg = runner.config
+        let optionalEnabled = enabledOptionalCategories(for: runner)
         var parts: [String] = []
         switch cfg.role {
         case .main:
             parts.append("You are HarnessStudio, a coding agent at \(workspace.path). Environment: \(Self.environmentLine). Use tools to solve tasks. Act, don't just explain. Reply in the user's language.")
-            parts.append("""
-            Planning: for multi-step work, publish the steps with todo_write before investigating. Use the user's language. Mark each finished step completed and the next one in_progress as you advance.
-            Investigation: before calling tools, briefly state in text what you already confirmed and what specific gap the next call resolves. Do not re-read the same file range or re-run searches already confirmed; once you have enough facts to implement the change, edit the code and verify.
-            Efficiency: batch independent read-only lookups (grep, glob, read_file, web_fetch) in the same turn rather than one tool call per turn. Prefer the native `grep` tool over shell grep/rg, read complete relevant sections (200-400 lines) instead of tiny slices, and pass unique `old_text` (or `edits=[...]`) to `edit_file`.
-            \(sandboxGuidanceLine)
-            Subagents: use `task` to delegate an isolated subtask or broad multi-file search; it runs with fresh context and returns only its summary.
-            Task graph: durable or dependency-ordered work goes in create_task/update_task/claim_task/complete_task (stored in .tasks/).
-            Background: for slow commands call bash with run_in_background=true; results arrive later in <background-results>.
-            Scheduling: schedule_cron runs a prompt on a 5-field cron schedule (default mode='isolated' runs each trigger in a clean headless context; mode='session' posts into the current session).
-            Teams: spawn_teammate creates persistent teammates that claim tasks (require_plan makes them submit a plan first; approve or reject with review_plan, or ask for one with request_plan); bind a task to an isolated directory with create_worktree before teammates claim it. Team results arrive in <team-events>.
-            Context: call `compact` when the conversation gets long.
-            """)
+            var guidance: [String] = [
+                "Planning: for multi-step work, publish the steps with todo_write before investigating. Use the user's language. Mark each finished step completed and the next one in_progress as you advance.",
+                "Investigation: before calling tools, briefly state in text what you already confirmed and what specific gap the next call resolves. Do not re-read the same file range or re-run searches already confirmed; once you have enough facts to implement the change, edit the code and verify.",
+                "Efficiency: batch independent read-only lookups (grep, glob, read_file, web_fetch) in the same turn rather than one tool call per turn. Prefer the native `grep` tool over shell grep/rg, read complete relevant sections (200-400 lines) instead of tiny slices, and pass unique `old_text` (or `edits=[...]`) to `edit_file`.",
+                sandboxGuidanceLine,
+                "Subagents: use `task` to delegate an isolated subtask or broad multi-file search; it runs with fresh context and returns only its summary.",
+                "Shell & background: for builds, tests, or releases whose result you need before continuing, run `bash` in the foreground with an appropriate `timeout` (e.g. 300-600s). Only use `run_in_background=true` for long-running services/watchers or work you can overlap with other tasks; do NOT poll `check_background` in a loop — finished results arrive automatically in <background-results>.",
+            ]
+            if optionalEnabled.contains(.tasks) {
+                guidance.append("Task graph: durable or dependency-ordered work goes in create_task/update_task/claim_task/complete_task (stored in .tasks/).")
+            }
+            if optionalEnabled.contains(.schedule) {
+                guidance.append("Scheduling: schedule_cron runs a prompt on a 5-field cron schedule (default mode='isolated' runs each trigger in a clean headless context; mode='session' posts into the current session).")
+            }
+            if optionalEnabled.contains(.team) {
+                guidance.append("Teams: spawn_teammate creates persistent teammates that claim tasks (require_plan makes them submit a plan first; approve or reject with review_plan, or ask for one with request_plan); bind a task to an isolated directory with create_worktree before teammates claim it. Team results arrive in <team-events>.")
+            }
+            guidance.append("Context: call `compact` when the conversation gets long.")
+            parts.append(guidance.joined(separator: "\n"))
         case .subagent:
             parts.append("You are a subagent at \(workspace.path). Environment: \(Self.environmentLine). \(sandboxGuidanceLine) Complete the given task with tools (batching independent grep/glob/read_file/web_fetch calls in the same turn when possible), then reply with a concise summary of what you found or did. Do not ask questions.")
         case .teammate:
@@ -539,8 +596,10 @@ final class Harness {
         if cfg.role == .main {
             let unconnected = mcp.configs.filter { mcp.clients[$0.name] == nil }.map { $0.name }
             if !unconnected.isEmpty { parts.append("MCP servers configured but not connected: \(unconnected.joined(separator: ", ")). Call connect_mcp before using one.") }
-            let wf = workflows.definitions
-            if !wf.isEmpty { parts.append("Saved workflows (run with the Workflow tool):\n" + wf.map { "- \($0.name): \($0.description)" }.joined(separator: "\n")) }
+            if optionalEnabled.contains(.workflow) {
+                let wf = workflows.definitions
+                if !wf.isEmpty { parts.append("Saved workflows (run with the Workflow tool):\n" + wf.map { "- \($0.name): \($0.description)" }.joined(separator: "\n")) }
+            }
             if settings.memoryEnabled {
                 let index = memory.readIndex().trimmingCharacters(in: .whitespacesAndNewlines)
                 if !index.isEmpty { parts.append("Memory index (.memory/):\n\(index.prefix(4000))") }

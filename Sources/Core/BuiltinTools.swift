@@ -5,12 +5,12 @@ extension Harness {
         let r = registry
 
         // s01/s02 core tools
-        r.register("bash", "Run a shell command (zsh). Runs inside the macOS Seatbelt sandbox by default (workspace + /tmp write only, no network). Set bypass_sandbox=true ONLY for commands that genuinely require network access, port binding, or writing outside the workspace. Set run_in_background=true for slow commands.",
+        r.register("bash", "Run a shell command (zsh). Runs inside the macOS Seatbelt sandbox by default (workspace + /tmp write only, no network). Set bypass_sandbox=true ONLY for commands that genuinely require network access, port binding, or writing outside the workspace. For builds, tests, or releases whose result you need before continuing, run in foreground with an adequate timeout (e.g. 300-600s). Only set run_in_background=true for long-running servers/watchers or work you do not need to wait on immediately.",
                    schema: Schema.object([
                        "command": Schema.string(),
                        "bypass_sandbox": Schema.boolean("Set true ONLY when network access, port binding, or host paths outside workspace are required (requests approval in ask mode). Default false."),
-                       "run_in_background": Schema.boolean("Run without waiting"),
-                       "timeout": Schema.integer("Seconds, default 120"),
+                       "run_in_background": Schema.boolean("Run asynchronously in background (for daemons/watchers or fire-and-forget tasks; for builds/tests you need to wait on, run in foreground with a larger timeout instead)"),
+                       "timeout": Schema.integer("Seconds, default 120 (use 300-600 for slow builds/tests/releases)"),
                    ], required: ["command"]),
                    category: .core, mutating: true) { [weak self] input, ctx in
             guard let self else { return "Error: harness gone" }
@@ -20,7 +20,7 @@ extension Harness {
             if input["run_in_background"]?.boolValue == true {
                 let owner = ctx.rootAgentName ?? self.rootAgent(ctx.agentName)
                 let id = self.background.start(command: cmd, cwd: ctx.cwd, agentName: owner, sessionID: ctx.rootSessionID, sandbox: sandbox)
-                return "Started background job \(id). Its result will be delivered automatically; use check_background to poll."
+                return "Started background job \(id). Do not poll repeatedly with check_background — its result will be delivered automatically in <background-results> when it finishes."
             }
             let timeout = TimeInterval(min(max(input["timeout"]?.intValue ?? 120, 1), 1800))
             let trackFiles = self.settings.checkpointsEnabled && !InvestigationStallTracker.isReadOnlyShell(cmd)
@@ -56,12 +56,21 @@ extension Harness {
             }
             self?.recordFileObserved(url)
             let text = String(data: data, encoding: .utf8)!
-            var lines = text.components(separatedBy: "\n")
+            let allLines = text.components(separatedBy: "\n")
+            let totalLines = allLines.count
             let offset = max((input["offset"]?.intValue ?? 1) - 1, 0)
-            if offset > 0 { lines = Array(lines.dropFirst(offset)) }
-            if let limit = input["limit"]?.intValue, limit > 0, limit < lines.count {
-                let more = lines.count - limit
-                lines = Array(lines.prefix(limit)) + ["... (\(more) more lines)"]
+            var lines = offset > 0 ? Array(allLines.dropFirst(offset)) : allLines
+            if let limit = input["limit"]?.intValue, limit > 0 {
+                if limit < lines.count {
+                    let more = lines.count - limit
+                    lines = Array(lines.prefix(limit)) + ["... (\(more) more lines)"]
+                }
+            } else if lines.count > 400 {
+                let defaultPreviewLines = 300
+                let more = lines.count - defaultPreviewLines
+                lines = Array(lines.prefix(defaultPreviewLines)) + [
+                    "... (\(more) more lines; total \(totalLines) lines. Use grep to locate symbols or pass offset/limit to read specific sections.)"
+                ]
             }
             let out = lines.joined(separator: "\n")
             return out.count > 100_000 ? String(out.prefix(100_000)) + "\n…(truncated)" : out
@@ -310,7 +319,7 @@ extension Harness {
         }
 
         // s11 background
-        r.register("check_background", "Show background jobs, or one job's output by id.",
+        r.register("check_background", "Inspect background jobs or a job's partial output by id. Do not poll in a loop; finished jobs are delivered automatically in <background-results>.",
                    schema: Schema.object(["id": Schema.string()]), category: .background) { [weak self] input, _ in
             self?.background.describe(input["id"]?.stringValue) ?? ""
         }

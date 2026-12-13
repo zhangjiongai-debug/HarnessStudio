@@ -63,6 +63,7 @@ struct AppConfig: Codable {
     var profiles: [ProviderProfile] = []
     var selectedProfileID: UUID?
     var evaluatorProfileID: UUID?
+    var lightweightProfileID: UUID?
     var settings = HarnessSettings()
     var workspacePath: String = WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path)
     var workspaces: [String] = [WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path)]
@@ -76,6 +77,7 @@ struct AppConfig: Codable {
         profiles = try c.decodeIfPresent([ProviderProfile].self, forKey: .profiles) ?? d.profiles
         selectedProfileID = try c.decodeIfPresent(UUID.self, forKey: .selectedProfileID)
         evaluatorProfileID = try c.decodeIfPresent(UUID.self, forKey: .evaluatorProfileID)
+        lightweightProfileID = try c.decodeIfPresent(UUID.self, forKey: .lightweightProfileID)
         settings = try c.decodeIfPresent(HarnessSettings.self, forKey: .settings) ?? d.settings
         let rawActive = try c.decodeIfPresent(String.self, forKey: .workspacePath) ?? d.workspacePath
         let rawList = try c.decodeIfPresent([String].self, forKey: .workspaces) ?? [rawActive]
@@ -105,12 +107,18 @@ struct SessionRecord: Codable, Identifiable {
     var goal: String?
     var planMode: Bool = false
     var usage = TokenUsage()
+    var auxiliaryUsage = TokenUsage()
+    var usageHistory: [UsageEntry] = []
+    var lastProvider: String? = nil
+    var lastModel: String? = nil
     var notices: [ChatNotice] = []
 
     init(id: UUID = UUID(), title: String = "新会话", workspacePath: String? = nil,
          createdAt: Date = Date(), updatedAt: Date = Date(), messages: [ChatMessage] = [],
          progress: RunProgress? = nil, todos: [TodoItem] = [], goal: String? = nil,
-         planMode: Bool = false, usage: TokenUsage = TokenUsage(), notices: [ChatNotice] = []) {
+         planMode: Bool = false, usage: TokenUsage = TokenUsage(),
+         auxiliaryUsage: TokenUsage = TokenUsage(), usageHistory: [UsageEntry] = [],
+         lastProvider: String? = nil, lastModel: String? = nil, notices: [ChatNotice] = []) {
         self.id = id
         self.title = title
         self.workspacePath = workspacePath
@@ -122,6 +130,10 @@ struct SessionRecord: Codable, Identifiable {
         self.goal = goal
         self.planMode = planMode
         self.usage = usage
+        self.auxiliaryUsage = auxiliaryUsage
+        self.usageHistory = usageHistory
+        self.lastProvider = lastProvider
+        self.lastModel = lastModel
         self.notices = notices
     }
 
@@ -138,6 +150,10 @@ struct SessionRecord: Codable, Identifiable {
         goal = try c.decodeIfPresent(String.self, forKey: .goal)
         planMode = try c.decodeIfPresent(Bool.self, forKey: .planMode) ?? false
         usage = try c.decodeIfPresent(TokenUsage.self, forKey: .usage) ?? TokenUsage()
+        auxiliaryUsage = try c.decodeIfPresent(TokenUsage.self, forKey: .auxiliaryUsage) ?? TokenUsage()
+        usageHistory = try c.decodeIfPresent([UsageEntry].self, forKey: .usageHistory) ?? []
+        lastProvider = try c.decodeIfPresent(String.self, forKey: .lastProvider)
+        lastModel = try c.decodeIfPresent(String.self, forKey: .lastModel)
         notices = try c.decodeIfPresent([ChatNotice].self, forKey: .notices) ?? []
     }
 }
@@ -289,6 +305,7 @@ final class AppModel: ObservableObject {
     private func applyProvider(to h: Harness) {
         h.provider = providerOverride ?? makeProvider(selectedProfile)
         h.evaluatorProvider = config.evaluatorProfileID.flatMap { id in makeProvider(config.profiles.first { $0.id == id }) }
+        h.lightweightProvider = config.lightweightProfileID.flatMap { id in makeProvider(config.profiles.first { $0.id == id }) }
     }
 
     func selectProfile(_ id: UUID) {
@@ -355,6 +372,14 @@ final class AppModel: ObservableObject {
         }
         h.onActivity = { [weak self] _ in self?.bump() }
         h.onStateChange = { [weak self] in self?.bump() }
+        h.onAuxiliaryUsage = { [weak self, weak h] entry in
+            guard let self, let h else { return }
+            let ws = WorkspaceRegistry.normalize(h.workspace.path)
+            let target = self.sessions(in: ws).first(where: { $0.isRunning })
+                ?? (self.selectedSession?.workspacePath == ws ? self.selectedSession : nil)
+                ?? self.sessions(in: ws).first
+            target?.recordAuxiliaryUsage(entry)
+        }
         h.onWake = { [weak self, weak h] reason in
             guard let self, let h else { return }
             self.handleWake(from: h, reason)
@@ -935,9 +960,25 @@ final class SessionController: ObservableObject, Identifiable {
             record.notices.append(ChatNotice(text: n))
         case .usage(let u):
             record.usage = u
+        case .usageRecorded(let entry):
+            record.lastProvider = entry.providerName
+            record.lastModel = entry.model
+            record.usageHistory.append(entry)
+            if record.usageHistory.count > 500 {
+                record.usageHistory.removeFirst(record.usageHistory.count - 500)
+            }
         case .todosChanged(let items):
             record.todos = items
         }
+    }
+
+    func recordAuxiliaryUsage(_ entry: UsageEntry) {
+        record.auxiliaryUsage = record.auxiliaryUsage + entry.usage
+        record.usageHistory.append(entry)
+        if record.usageHistory.count > 500 {
+            record.usageHistory.removeFirst(record.usageHistory.count - 500)
+        }
+        if !isRunning { persist() }
     }
 
     /// 记录一次「用户可见的活动」时间，用于左栏按最近活动排序。

@@ -52,6 +52,18 @@ enum ProviderError: Error, LocalizedError, Equatable {
         }
         return text.lowercased().contains("cache_control")
     }
+
+    /// True when an OpenAI-compatible gateway rejects `stream_options` / `include_usage`.
+    var isUnsupportedStreamOptions: Bool {
+        let text: String
+        switch self {
+        case .http(let status, let b) where status == 400 || status == 422: text = b
+        case .api(let s): text = s
+        default: return false
+        }
+        let t = text.lowercased()
+        return t.contains("stream_options") || t.contains("include_usage")
+    }
 }
 
 typealias DeltaHandler = @MainActor (StreamDelta) -> Void
@@ -86,6 +98,7 @@ final class HTTPModelProvider: ModelProvider {
         try await Task.sleep(nanoseconds: UInt64(max(0, secs) * 1_000_000_000))
     }
     private var useAnthropicCacheControl: Bool = true
+    private var useOpenAIStreamUsage: Bool = true
 
     init(profile: ProviderProfile, apiKey: String, session: URLSession = .shared) {
         self.profile = profile
@@ -95,7 +108,7 @@ final class HTTPModelProvider: ModelProvider {
 
     var label: String { "\(profile.name) · \(profile.model)" }
 
-    func buildURLRequest(_ request: ModelRequest, stream: Bool, anthropicCacheControl: Bool = true) throws -> URLRequest {
+    func buildURLRequest(_ request: ModelRequest, stream: Bool, anthropicCacheControl: Bool = true, openAIStreamUsage: Bool = true) throws -> URLRequest {
         guard let url = profile.endpointURL else { throw ProviderError.notConfigured("地址无效：\(profile.baseURL)") }
         guard !profile.model.isEmpty else { throw ProviderError.notConfigured("没有填写模型名") }
         var req = URLRequest(url: url)
@@ -108,7 +121,7 @@ final class HTTPModelProvider: ModelProvider {
         switch profile.kind {
         case .openAICompatible:
             if !apiKey.isEmpty { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
-            body = OpenAICodec.encodeRequest(request, profile: profile, stream: stream)
+            body = OpenAICodec.encodeRequest(request, profile: profile, stream: stream, includeStreamUsage: openAIStreamUsage)
         case .openAIResponses, .chatGPT:
             if !apiKey.isEmpty { req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization") }
             body = OpenAIResponsesCodec.encodeRequest(request, profile: profile, stream: stream)
@@ -145,6 +158,9 @@ final class HTTPModelProvider: ModelProvider {
             return try await completeWithRetry(request, onDelta: onDelta)
         } catch let err as ProviderError where profile.kind == .anthropic && useAnthropicCacheControl && err.isUnsupportedCacheControl {
             useAnthropicCacheControl = false
+            return try await completeWithRetry(request, onDelta: onDelta)
+        } catch let err as ProviderError where profile.kind == .openAICompatible && useOpenAIStreamUsage && err.isUnsupportedStreamOptions {
+            useOpenAIStreamUsage = false
             return try await completeWithRetry(request, onDelta: onDelta)
         }
     }
@@ -266,7 +282,7 @@ final class HTTPModelProvider: ModelProvider {
         }
         // ChatGPT plan usage requires stream: true on every request.
         let stream = profile.kind == .chatGPT ? true : profile.stream
-        let urlRequest = try buildURLRequest(request, stream: stream, anthropicCacheControl: useAnthropicCacheControl)
+        let urlRequest = try buildURLRequest(request, stream: stream, anthropicCacheControl: useAnthropicCacheControl, openAIStreamUsage: useOpenAIStreamUsage)
         if !stream {
             let (data, response) = try await session.data(for: urlRequest)
             try Self.check(response, body: data)
@@ -369,9 +385,22 @@ final class MockProvider: ModelProvider {
 }
 
 extension ModelProvider {
+    var providerDisplayName: String {
+        (self as? HTTPModelProvider)?.profile.name ?? label
+    }
+
+    var modelIdentifier: String {
+        (self as? HTTPModelProvider)?.profile.model ?? label
+    }
+
+    /// One-shot tool-free completion returning both response text and token usage.
+    func askWithUsage(system: String, prompt: String, maxTokens: Int = 2000) async throws -> (text: String, usage: TokenUsage) {
+        let r = try await complete(ModelRequest(system: system, messages: [.user(prompt)], tools: [], maxTokens: maxTokens, temperature: nil), onDelta: nil)
+        return (r.text, r.usage)
+    }
+
     /// One-shot tool-free completion used by memory, compaction, evaluator and workflows.
     func ask(system: String, prompt: String, maxTokens: Int = 2000) async throws -> String {
-        let r = try await complete(ModelRequest(system: system, messages: [.user(prompt)], tools: [], maxTokens: maxTokens, temperature: nil), onDelta: nil)
-        return r.text
+        try await askWithUsage(system: system, prompt: prompt, maxTokens: maxTokens).text
     }
 }

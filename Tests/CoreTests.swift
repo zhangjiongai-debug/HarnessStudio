@@ -106,6 +106,7 @@ struct CoreTests {
         testWorkflowTemplate()
         testGoalParsing()
         testSlashCommands()
+        await testPlanMode()
         await testAgentLoop()
         await testPermissionInLoop()
         await testSubagent()
@@ -1042,18 +1043,68 @@ struct CoreTests {
         check(SlashCommandCatalog.query(in: "hello") == nil, "Slash: plain text is not a query")
 
         let all = SlashCommandCatalog.matches(for: "/")
-        check(all.map(\.command) == ["/goal", "/goal clear", "/compact", "/rewind", "/clear"], "Slash: bare / lists every command")
-        check(all.first?.insertion == "/goal ", "Slash: /goal inserts a trailing space for the condition")
-        check(all.first?.needsArgument == true, "Slash: /goal waits for its condition")
+        check(all.map(\.command) == ["/plan", "/plan off", "/goal", "/goal clear", "/compact", "/rewind", "/clear"], "Slash: bare / lists every command")
+        check(all.first(where: { $0.command == "/plan" })?.insertion == "/plan", "Slash: /plan inserts the command")
+        check(all.first(where: { $0.command == "/plan off" })?.insertion == "/plan off", "Slash: /plan off inserts the exit command")
+        check(all.first(where: { $0.command == "/goal" })?.insertion == "/goal ", "Slash: /goal inserts a trailing space for the condition")
+        check(all.first(where: { $0.command == "/goal" })?.needsArgument == true, "Slash: /goal waits for its condition")
         check(all.first(where: { $0.command == "/goal clear" })?.insertion == "/goal clear", "Slash: /goal clear inserts the full command")
         check(all.filter { $0.command != "/goal" }.allSatisfy { !$0.needsArgument }, "Slash: complete commands run immediately")
 
+        check(SlashCommandCatalog.matches(for: "/p").map(\.command) == ["/plan", "/plan off"], "Slash: /p filters plan commands")
         check(SlashCommandCatalog.matches(for: "/g").map(\.command) == ["/goal", "/goal clear"], "Slash: prefix filters by command")
         check(SlashCommandCatalog.matches(for: "/GOAL").map(\.command) == ["/goal", "/goal clear"], "Slash: prefix matching is case-insensitive")
         check(SlashCommandCatalog.matches(for: "/goal c").isEmpty, "Slash: a space starts arguments and closes the menu (pick /goal clear from the full list)")
         check(SlashCommandCatalog.matches(for: "/compact").map(\.command) == ["/compact"], "Slash: exact command still listed")
         check(SlashCommandCatalog.matches(for: "/zzz").isEmpty, "Slash: unknown prefix has no matches")
         check(SlashCommandCatalog.matches(for: "/goal fix").isEmpty, "Slash: arguments hide the menu")
+    }
+
+    static func testPlanMode() async {
+        let ws = tempWorkspace("plan-mode")
+        try? "initial\n".write(to: ws.appendingPathComponent("note.txt"), atomically: true, encoding: .utf8)
+        let h = Harness(workspace: ws)
+        h.settings.permissionMode = .autoApprove
+        let runner = AgentRunner(harness: h, config: RunnerConfig())
+
+        // Normal mode includes mutating tools like write_file/edit_file.
+        let normalToolNames = Set(h.toolSpecs(for: runner).map(\.name))
+        check(normalToolNames.contains("write_file") && normalToolNames.contains("edit_file"), "PlanMode: normal mode exposes mutating tools")
+        check(!h.runtimeContext(for: runner).contains("[Plan Mode Active"), "PlanMode: normal mode omits plan mode prompt")
+
+        // Plan mode hides mutating tools and injects read-only planning guidance.
+        runner.planMode = true
+        let planToolNames = Set(h.toolSpecs(for: runner).map(\.name))
+        check(!planToolNames.contains("write_file") && !planToolNames.contains("edit_file"), "PlanMode: hides mutating file tools")
+        check(planToolNames.contains("read_file") && planToolNames.contains("grep") && planToolNames.contains("bash"), "PlanMode: keeps read-only tools and bash")
+        check(h.runtimeContext(for: runner).contains("[Plan Mode Active"), "PlanMode: injects read-only planning context")
+
+        // Pre-tool hook blocks write_file and mutating bash even if the model attempts them, while allowing read_file and read-only bash.
+        let mock = MockProvider(responses: [
+            MockProvider.tool("read_file", ["path": "note.txt"], id: "p1"),
+            MockProvider.tool("write_file", ["path": "note.txt", "content": "mutated"], id: "p2"),
+            MockProvider.tool("bash", ["command": "echo hacked > note.txt"], id: "p3"),
+            MockProvider.tool("bash", ["command": "ls -la"], id: "p4"),
+            MockProvider.text("计划方案：1. 修改 note.txt；2. 验证结果。"),
+        ])
+        h.provider = mock
+        let out = try? await runner.run("制定修改 note.txt 的计划")
+        check(out?.contains("计划方案") == true, "PlanMode: returns plan text")
+        let fileText = try? String(contentsOf: ws.appendingPathComponent("note.txt"), encoding: .utf8)
+        check(fileText == "initial\n", "PlanMode: workspace file remains untouched")
+        let toolResults = runner.messages.flatMap { m -> [(String, Bool)] in
+            m.blocks.compactMap { if case .toolResult(_, let c, let err) = $0 { return (c, err) }; return nil }
+        }
+        check(toolResults.count == 4, "PlanMode: recorded all 4 tool results")
+        check(toolResults.indices.contains(0) && !toolResults[0].1 && toolResults[0].0.contains("initial"), "PlanMode: read_file succeeded")
+        check(toolResults.indices.contains(1) && toolResults[1].1 && toolResults[1].0.contains("计划模式"), "PlanMode: write_file blocked")
+        check(toolResults.indices.contains(2) && toolResults[2].1 && toolResults[2].0.contains("计划模式"), "PlanMode: mutating bash blocked")
+        check(toolResults.indices.contains(3) && !toolResults[3].1, "PlanMode: read-only bash allowed")
+
+        // Exiting plan mode restores mutating tools.
+        runner.planMode = false
+        let restoredTools = Set(h.toolSpecs(for: runner).map(\.name))
+        check(restoredTools.contains("write_file") && restoredTools.contains("edit_file"), "PlanMode: exiting restores mutating tools")
     }
 
     // MARK: - Loop-level
@@ -1627,11 +1678,11 @@ struct CoreTests {
         check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
 
-        check(InspectorTab.allCases.count == 12 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector rail: all 12 tabs have icon and title")
+        check(InspectorTab.allCases.count == 11 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector rail: all 11 tabs have icon and title")
         check(InspectorRailLayout.collapsedWidth < 56 && InspectorRailLayout.expandedWidth > InspectorRailLayout.collapsedWidth + 50, "Inspector rail: collapsed strip is icon-narrow and hover drawer is wider")
         check(InspectorRailLayout.displayWidth(isHovered: false) == InspectorRailLayout.collapsedWidth, "Inspector rail: unhovered width stays narrow")
         check(InspectorRailLayout.displayWidth(isHovered: true) == InspectorRailLayout.expandedWidth, "Inspector rail: hovered width expands leftward with labels")
-        let s1 = InspectorRailLayout.toggled(isPresented: false, current: .plan, clicked: .skills)
+        let s1 = InspectorRailLayout.toggled(isPresented: false, current: .changes, clicked: .skills)
         check(s1.isPresented && s1.tab == .skills, "Inspector rail: clicking while collapsed expands that tab")
         let s2 = InspectorRailLayout.toggled(isPresented: s1.isPresented, current: s1.tab, clicked: .mcp)
         check(s2.isPresented && s2.tab == .mcp, "Inspector rail: clicking another tab switches content while staying expanded")

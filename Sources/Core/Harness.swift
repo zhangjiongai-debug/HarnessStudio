@@ -443,13 +443,19 @@ final class Harness {
         return out
     }
 
+    func isPlanModeActive(sessionID: UUID?) -> Bool {
+        guard let sessionID else { return false }
+        return runners.first { $0.value?.id == sessionID }?.value?.planMode == true
+    }
+
     func toolSpecs(for runner: AgentRunner) -> [ToolSpec] {
         let cfg = runner.config
+        let readOnly = settings.permissionMode == .readOnly || runner.planMode
         return registry.order.compactMap { name -> ToolSpec? in
             guard let tool = registry.tools[name], !cfg.excludedTools.contains(name) else { return nil }
             if name == "submit_plan" && cfg.role != .teammate { return nil }
             if let only = cfg.onlyTools, !only.contains(name) && tool.category != .mcp { return nil }
-            if settings.permissionMode == .readOnly && tool.mutating && !PermissionPolicy.readOnlyTools.contains(name) && name != "bash" { return nil }
+            if readOnly && tool.mutating && !PermissionPolicy.readOnlyTools.contains(name) && name != "bash" { return nil }
             return tool.spec
         }
     }
@@ -551,6 +557,19 @@ final class Harness {
     /// of the latest user turn so the static system prompt and historical prefix stay 100% cacheable.
     func runtimeContext(for runner: AgentRunner, turnInfo: (current: Int, limit: Int)? = nil, now: Date = Date()) -> String {
         var items: [String] = []
+        if runner.planMode {
+            if runner.config.role == .main {
+                items.append("""
+                [Plan Mode Active — Read-Only]
+                You are in Plan Mode (/plan). Do NOT modify files, run mutating commands, or implement changes yet.
+                1. Investigate the codebase using read-only tools only.
+                2. Produce a clear, structured implementation plan in the user's language (goals, concrete steps, exact files to change, verification approach, and risks/trade-offs).
+                3. Stop and wait for the user to approve or revise the plan.
+                """)
+            } else {
+                items.append("[Plan Mode Active — Read-Only] Parent session is in Plan Mode. Use read-only tools only; do not modify files or run mutating commands.")
+            }
+        }
         if runner.config.role == .main && !runner.todo.items.isEmpty {
             items.append("Current todos:\n\(runner.todo.render())")
         }
@@ -575,7 +594,21 @@ final class Harness {
 
     private func installHooks() {
         hooks.onPreToolUse("plan_gate") { [weak self] call in
-            if let reason = self?.team.planBlock(agent: call.agentName, tool: call.name) { return .block(reason) }
+            guard let self else { return .proceed }
+            if let reason = self.team.planBlock(agent: call.agentName, tool: call.name) { return .block(reason) }
+            if self.isPlanModeActive(sessionID: call.sessionID) {
+                if call.name == "bash" || call.name == "background_run" {
+                    let cmd = call.input["command"]?.stringValue ?? ""
+                    if !InvestigationStallTracker.isReadOnlyShell(cmd) {
+                        return .block("计划模式（只读）下禁止执行有副作用的命令，请先输出方案等待用户批准")
+                    }
+                } else {
+                    let mutating = self.registry.tools[call.name]?.mutating ?? true
+                    if mutating && !PermissionPolicy.readOnlyTools.contains(call.name) {
+                        return .block("计划模式（只读）下禁止调用 \(call.name)，请先输出方案等待用户批准")
+                    }
+                }
+            }
             return .proceed
         }
         hooks.onPreToolUse("permission") { [weak self] call in
@@ -638,6 +671,7 @@ final class Harness {
         cfg.rootSessionID = parent.rootSessionID ?? parent.sessionID
         cfg.rootAgentName = parent.rootAgentName ?? rootAgent(parent.agentName)
         let sub = AgentRunner(harness: self, config: cfg)
+        sub.planMode = isPlanModeActive(sessionID: cfg.rootSessionID)
         sub.cwdOverride = parent.cwd
         let name = cfg.name
         log(name, "启动：\(prompt.prefix(80))")

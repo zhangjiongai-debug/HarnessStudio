@@ -93,7 +93,7 @@ struct SnapshotTests {
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-rail-collapsed.png")
         // Pointer hovering on the right rail: floating drawer with labels slides out to the left.
         snapshot(ContentView(forceRailExpanded: true).environmentObject(model), size: size, path: "/tmp/harnessstudio-rail-hover.png")
-        model.openInspectorTab(.plan)
+        model.openInspectorTab(.changes)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-main.png")
         snapshot(ContentView(forceRailExpanded: true).environmentObject(model), size: size, path: "/tmp/harnessstudio-main-rail-hover.png")
         UserDefaults.standard.set(ChangesSubtab.session.rawValue, forKey: "inspector.changes.subtab")

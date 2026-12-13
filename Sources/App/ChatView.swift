@@ -251,6 +251,7 @@ struct ChatView: View {
                 DetailTimeline(session: session) { emptyState }
             } else { progressView }
             if !model.pendingApprovals.isEmpty { ApprovalStack() }
+            if session.canApprovePlan { planApprovalBar }
             Divider()
             composer
         }
@@ -539,7 +540,11 @@ struct ChatView: View {
             }
             ZStack(alignment: .topLeading) {
                 if input.isEmpty {
-                    Text(session.isRunning ? "运行中…可继续输入，结束后自动发送" : "输入任务，输入 / 查看命令，Enter 换行，⌘Enter 或点发送按钮提交")
+                    Text(session.isRunning
+                         ? "运行中…可继续输入，结束后自动发送"
+                         : (session.record.planMode
+                            ? "计划模式（只读）：描述需求，模型将先输出方案供你确认…"
+                            : "输入任务，输入 / 查看命令，Enter 换行，⌘Enter 或点发送按钮提交"))
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 8)
@@ -567,6 +572,7 @@ struct ChatView: View {
                 .help("添加图片（也可以粘贴或拖进来）")
 
                 permissionButton
+                planModeButton
                 Spacer(minLength: 8)
                 goalButton
                 modelButton
@@ -582,7 +588,7 @@ struct ChatView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.12))
+                .strokeBorder(session.record.planMode ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.12))
         )
         .overlay(alignment: .topTrailing) {
             if !session.queued.isEmpty {
@@ -630,6 +636,7 @@ struct ChatView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .layoutPriority(1)
             .help(assigned ? "工作区：\(session.workspacePath)\n点击切换" : "请先选择工作区")
             .accessibilityIdentifier("composer-workspace-button")
 
@@ -640,9 +647,79 @@ struct ChatView: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
+            usageSummary
         }
         .padding(.bottom, 5)
+    }
+
+    private var usageSummary: some View {
+        let u = session.record.usage
+        let cachePart = u.cacheRead > 0 ? "（缓存 \(u.cacheRead)）" : ""
+        return Text("输入 \(u.input)\(cachePart) · 输出 \(u.output) tokens · \(session.record.messages.count) 条消息")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+            .lineLimit(1)
+            .truncationMode(.head)
+            .accessibilityIdentifier("composer-usage-summary")
+    }
+
+    private var planModeButton: some View {
+        let active = session.record.planMode
+        return Button {
+            session.setPlanMode(!active)
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "map")
+                    .font(.system(size: 12, weight: .medium))
+                Text("计划")
+                    .font(.callout)
+                    .lineLimit(1)
+            }
+            .foregroundStyle(active ? Color.accentColor : Color.secondary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                Capsule().fill(active ? Color.accentColor.opacity(0.14) : Color.clear)
+            )
+            .overlay(
+                Capsule().strokeBorder(active ? Color.accentColor.opacity(0.35) : Color.clear)
+            )
+            .hoverFill(Capsule(), opacity: active ? 0.04 : 0.08)
+        }
+        .buttonStyle(.plain)
+        .layoutPriority(1)
+        .help(active ? "计划模式已开启（只读）：先出方案待批准后再执行。点击关闭（/plan off）" : "开启计划模式（/plan）：只读调研并先输出方案，待确认后再执行")
+        .accessibilityIdentifier("composer-plan-mode-button")
+    }
+
+    private var planApprovalBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "map.fill")
+                .foregroundStyle(Color.accentColor)
+            Text("计划模式 · 方案待确认（直接回复可继续修改方案）")
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 8)
+            Button("退出计划模式") {
+                session.setPlanMode(false)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            Button("批准并执行") {
+                session.approvePlan()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(Color.accentColor.opacity(0.08))
+        .overlay(alignment: .top) { Divider() }
+        .accessibilityIdentifier("plan-approval-bar")
     }
 
     private var permissionMode: PermissionMode { model.config.settings.permissionMode }

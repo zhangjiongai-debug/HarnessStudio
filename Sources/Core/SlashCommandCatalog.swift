@@ -23,6 +23,20 @@ struct SlashCommand: Identifiable, Equatable {
 enum SlashCommandCatalog {
     static let all: [SlashCommand] = [
         SlashCommand(
+            command: "/plan",
+            insertion: "/plan",
+            title: "/plan [任务]",
+            detail: "进入只读计划模式，先出方案经确认后再执行",
+            symbol: "map"
+        ),
+        SlashCommand(
+            command: "/plan off",
+            insertion: "/plan off",
+            title: "/plan off",
+            detail: "退出计划模式，恢复正常执行",
+            symbol: "xmark.circle"
+        ),
+        SlashCommand(
             command: "/goal",
             insertion: "/goal ",
             title: "/goal <完成条件>",

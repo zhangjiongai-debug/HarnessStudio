@@ -103,8 +103,43 @@ struct SessionRecord: Codable, Identifiable {
     var progress: RunProgress?
     var todos: [TodoItem] = []
     var goal: String?
+    var planMode: Bool = false
     var usage = TokenUsage()
     var notices: [ChatNotice] = []
+
+    init(id: UUID = UUID(), title: String = "新会话", workspacePath: String? = nil,
+         createdAt: Date = Date(), updatedAt: Date = Date(), messages: [ChatMessage] = [],
+         progress: RunProgress? = nil, todos: [TodoItem] = [], goal: String? = nil,
+         planMode: Bool = false, usage: TokenUsage = TokenUsage(), notices: [ChatNotice] = []) {
+        self.id = id
+        self.title = title
+        self.workspacePath = workspacePath
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.messages = messages
+        self.progress = progress
+        self.todos = todos
+        self.goal = goal
+        self.planMode = planMode
+        self.usage = usage
+        self.notices = notices
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "新会话"
+        workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath)
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        progress = try c.decodeIfPresent(RunProgress.self, forKey: .progress)
+        todos = try c.decodeIfPresent([TodoItem].self, forKey: .todos) ?? []
+        goal = try c.decodeIfPresent(String.self, forKey: .goal)
+        planMode = try c.decodeIfPresent(Bool.self, forKey: .planMode) ?? false
+        usage = try c.decodeIfPresent(TokenUsage.self, forKey: .usage) ?? TokenUsage()
+        notices = try c.decodeIfPresent([ChatNotice].self, forKey: .notices) ?? []
+    }
 }
 
 /// What the user submits from the composer: text plus attached images.
@@ -165,7 +200,7 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var pendingApprovals: [PendingApproval] = []
-    @Published var inspectorTab: InspectorTab = .plan
+    @Published var inspectorTab: InspectorTab = .changes
     @Published var showInspector = false
     @Published var stateVersion = 0
     @Published var lastError: String?
@@ -851,6 +886,7 @@ final class SessionController: ObservableObject, Identifiable {
 
     private func configureRunner() {
         runner.config.maxTurns = app.config.settings.effectiveInteractiveMaxTurns
+        runner.planMode = record.planMode
         runner.todo.set(record.todos)
         if let g = record.goal { try? runner.goal.set(g) }
         runner.goal.onChange = { [weak self] in
@@ -1009,11 +1045,28 @@ final class SessionController: ObservableObject, Identifiable {
         app.denyApprovals(forSession: id)
     }
 
-    /// Slash commands: /goal <condition>, /goal clear, /goal, /compact, /clear, /memory
+    /// Slash commands: /plan [task|off], /goal <condition>, /goal clear, /goal, /compact, /rewind, /clear
     func handleCommand(_ t: String) -> Bool {
         let parts = t.split(separator: " ", maxSplits: 1).map(String.init)
         let arg = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
-        switch parts[0] {
+        switch parts[0].lowercased() {
+        case "/plan":
+            if arg.isEmpty {
+                if record.planMode {
+                    record.notices.append(ChatNotice(text: "当前已处于计划模式（只读）；输入 /plan off 可退出"))
+                } else {
+                    setPlanMode(true)
+                }
+            } else if ["off", "exit", "clear", "stop", "cancel", "关闭", "退出"].contains(arg.lowercased()) {
+                setPlanMode(false)
+            } else {
+                setPlanMode(true, announce: false)
+                record.notices.append(ChatNotice(text: "🗺 计划模式（只读）：正在为你制定方案"))
+                let input = UserInput(text: arg)
+                if isRunning { queued.append(input) } else { start(input) }
+            }
+            save()
+            return true
         case "/goal":
             if arg.isEmpty { record.notices.append(ChatNotice(text: runner.goal.status())) }
             else if ["clear", "stop", "off", "reset", "none", "cancel", "清除"].contains(arg.lowercased()) {
@@ -1089,6 +1142,33 @@ final class SessionController: ObservableObject, Identifiable {
             runner.goal.clear()
         }
         record.goal = runner.goal.condition
+        save()
+    }
+
+    var canApprovePlan: Bool {
+        guard record.planMode, !isRunning, let last = record.messages.last else { return false }
+        return last.role == .assistant && !last.hasToolUse && !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func setPlanMode(_ enabled: Bool, announce: Bool = true) {
+        guard record.planMode != enabled || announce else { return }
+        record.planMode = enabled
+        runner.planMode = enabled
+        if announce {
+            record.notices.append(ChatNotice(text: enabled
+                ? "🗺 已进入计划模式（只读）：模型将先输出方案，待你批准后再修改文件或执行命令"
+                : "已退出计划模式，恢复正常执行"))
+        }
+        save()
+    }
+
+    func approvePlan() {
+        guard isWorkspaceAssigned else { return }
+        record.planMode = false
+        runner.planMode = false
+        record.notices.append(ChatNotice(text: "已批准计划，退出只读模式并开始执行"))
+        let input = UserInput(text: "已批准上述计划，请直接按计划开始执行。")
+        if isRunning { queued.append(input) } else { start(input) }
         save()
     }
 

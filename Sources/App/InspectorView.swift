@@ -8,7 +8,6 @@ struct InspectorView: View {
         let _ = model.stateVersion
         Group {
             switch model.inspectorTab {
-            case .plan: PlanPanel()
             case .changes: ChangesPanel()
             case .tasks: TaskGraphPanel()
             case .memory: MemoryPanel()
@@ -269,58 +268,6 @@ struct PanelHeader: View {
             Text(title).font(.headline)
             if let subtitle { Text(subtitle).font(.caption).foregroundStyle(.secondary) }
         }
-    }
-}
-
-// MARK: - Plan (s05 + s17)
-
-struct PlanPanel: View {
-    @EnvironmentObject var model: AppModel
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if let s = model.selectedSession {
-                    PlanContent(session: s)
-                }
-            }
-            .padding(12)
-        }
-    }
-}
-
-struct PlanContent: View {
-    @ObservedObject var session: SessionController
-    var body: some View {
-        PanelHeader(title: "待办计划", subtitle: "智能体通过 todo_write 维护，同时只有一项进行中")
-        if session.record.todos.isEmpty {
-            Text("暂无待办").foregroundStyle(.secondary)
-        }
-        ForEach(session.record.todos) { t in
-            HStack(alignment: .top) {
-                Image(systemName: t.status == "completed" ? "checkmark.square.fill" : t.status == "in_progress" ? "arrow.right.square.fill" : "square")
-                    .foregroundStyle(t.status == "completed" ? .green : t.status == "in_progress" ? .blue : .secondary)
-                Text(t.content).strikethrough(t.status == "completed").foregroundStyle(t.status == "completed" ? .secondary : .primary)
-            }
-        }
-        Divider()
-        PanelHeader(title: "目标", subtitle: "独立评估器在智能体想停下时检查完成条件")
-        Text(session.runner.goal.displayStatus()).font(.callout).textSelection(.enabled)
-        let events = session.runner.goal.events.suffix(8)
-        if !events.isEmpty {
-            ForEach(Array(events.enumerated()), id: \.offset) { _, e in
-                HStack(alignment: .top) {
-                    Image(systemName: e.met ? "checkmark.seal.fill" : e.failed ? "xmark.seal" : e.active ? "arrow.clockwise" : "minus.circle")
-                        .foregroundStyle(e.met ? .green : e.failed ? .red : .secondary)
-                    Text(e.reason).font(.caption)
-                }
-            }
-        }
-        Divider()
-        PanelHeader(title: "用量")
-        let u = session.record.usage
-        let cachePart = u.cacheRead > 0 ? "（缓存 \(u.cacheRead)）" : ""
-        Text("输入 \(u.input)\(cachePart) · 输出 \(u.output) tokens · \(session.record.messages.count) 条消息")
-            .font(.caption).foregroundStyle(.secondary)
     }
 }
 

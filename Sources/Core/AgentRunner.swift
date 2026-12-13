@@ -394,6 +394,8 @@ final class AgentRunner {
     private(set) var usage = TokenUsage()
     private(set) var isRunning = false
     var compactRequested = false
+    /// Read-only planning mode (/plan): blocks mutating tools until the user approves the plan.
+    var planMode = false
     private var roundsSinceTodo = 0
 
     init(id: UUID = UUID(), harness: Harness, config: RunnerConfig, messages: [ChatMessage] = []) {
@@ -746,7 +748,7 @@ final class AgentRunner {
             if todo.hasOpenItems && roundsSinceTodo >= 3 {
                 results.append(.text("<reminder>Update your todos.</reminder>"))
                 roundsSinceTodo = 0
-            } else if config.role == .main && todo.items.isEmpty && turns >= 4 && !sentInitialTodoReminder {
+            } else if config.role == .main && !planMode && todo.items.isEmpty && turns >= 4 && !sentInitialTodoReminder {
                 results.append(.text("<reminder>Multi-step work in progress without a plan. Call todo_write to record concrete steps (investigation, implementation, verification) and mark the active step in_progress.</reminder>"))
                 sentInitialTodoReminder = true
             }

@@ -654,9 +654,12 @@ struct ChatView: View {
     }
 
     private var usageSummary: some View {
+        func tokenText(_ count: Int) -> String {
+            String(format: "%.1fk", (Double(count) / 100).rounded() / 10)
+        }
         let u = session.record.usage
         let cachePart = u.cacheRead > 0 ? "（缓存 \(u.cacheRead)）" : ""
-        return Text("输入 \(u.input)\(cachePart) · 输出 \(u.output) tokens · \(session.record.messages.count) 条消息")
+        return Text("输入 \(tokenText(u.input))\(cachePart) · 输出 \(tokenText(u.output)) tokens · \(session.record.messages.count) 条消息")
             .font(.caption)
             .foregroundStyle(.secondary)
             .monospacedDigit()

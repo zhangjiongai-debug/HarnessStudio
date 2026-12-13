@@ -564,18 +564,8 @@ struct ChatView: View {
             .padding(.top, 6)
 
             HStack(spacing: 8) {
-                Button { pickImages() } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 17, weight: .medium))
-                        .frame(width: 30, height: 30)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("添加图片（也可以粘贴或拖进来）")
-
+                composerMenu
                 permissionButton
-                planModeButton
-                goalButton
                 Spacer(minLength: 8)
                 if let profile = model.selectedProfile, profile.kind == .chatGPT {
                     ChatGPTQuotaBadge(id: profile.id).id(profile.id)
@@ -688,33 +678,33 @@ struct ChatView: View {
             .accessibilityIdentifier("composer-usage-summary")
     }
 
-    private var planModeButton: some View {
-        let active = session.record.planMode
-        return Button {
-            session.setPlanMode(!active)
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "map")
-                    .font(.system(size: 12, weight: .medium))
-                Text("计划")
-                    .font(.callout)
-                    .lineLimit(1)
+    private var composerMenu: some View {
+        Menu {
+            Button { pickImages() } label: {
+                Label("添加图片…", systemImage: "photo")
             }
-            .foregroundStyle(active ? Color.accentColor : Color.secondary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(
-                Capsule().fill(active ? Color.accentColor.opacity(0.14) : Color.clear)
-            )
-            .overlay(
-                Capsule().strokeBorder(active ? Color.accentColor.opacity(0.35) : Color.clear)
-            )
-            .hoverFill(Capsule(), opacity: active ? 0.04 : 0.08)
+            Divider()
+            Toggle(isOn: Binding(
+                get: { session.record.planMode },
+                set: { session.setPlanMode($0) }
+            )) {
+                Label("计划", systemImage: "map")
+            }
+            .accessibilityIdentifier("composer-plan-mode-button")
+            Button { showGoalEditor = true } label: {
+                Label("目标…", systemImage: "target")
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 17, weight: .medium))
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .layoutPriority(1)
-        .help(active ? "计划模式已开启（只读）：先出方案待批准后再执行。点击关闭（/plan off）" : "开启计划模式（/plan）：只读调研并先输出方案，待确认后再执行")
-        .accessibilityIdentifier("composer-plan-mode-button")
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 30, height: 30)
+        .accessibilityLabel("更多操作")
+        .help("添加图片、计划或目标")
     }
 
     private var planApprovalBar: some View {
@@ -775,23 +765,6 @@ struct ChatView: View {
             })
             .environmentObject(model)
         }
-    }
-
-    private var goalButton: some View {
-        Button { showGoalEditor = true } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "target")
-                    .font(.system(size: 12, weight: .medium))
-                Text("目标").font(.callout).lineLimit(1)
-            }
-            .foregroundStyle(session.record.goal == nil ? Color.secondary : Color.orange)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .fixedSize(horizontal: true, vertical: false)
-            .hoverFill(Capsule(), opacity: 0.08)
-        }
-        .buttonStyle(.plain)
-        .help("目标（/goal）")
     }
 
     private var modelButton: some View {

@@ -205,6 +205,7 @@ struct ChatView: View {
     @FocusState private var composerFocused: Bool
     @State private var goalDraft = ""
     @State private var showGoalEditor = false
+    @State private var showComposerMenu = false
     @State private var showPermissionPicker = false
     @State private var showModelPicker = false
     @State private var showWorkspacePicker = false
@@ -264,6 +265,21 @@ struct ChatView: View {
         )
         .overlay(alignment: .bottomTrailing) { modelPickerLayer }
         .overlay(alignment: .bottomLeading) { workspacePickerLayer }
+        .overlayPreferenceValue(ComposerMenuAnchor.self) { anchor in
+            if showComposerMenu, let anchor {
+                GeometryReader { proxy in
+                    let button = proxy[anchor]
+                    Color.clear.contentShape(Rectangle())
+                        .onTapGesture { showComposerMenu = false }
+                        .overlay(alignment: .topLeading) {
+                            composerActions
+                                .alignmentGuide(.top) { $0[.bottom] }
+                                .offset(x: button.minX, y: button.minY - 6)
+                        }
+                }
+                .onExitCommand { showComposerMenu = false }
+            }
+        }
         .animation(.easeOut(duration: 0.12), value: showModelPicker)
         .animation(.easeOut(duration: 0.12), value: showWorkspacePicker)
         .onAppear {
@@ -678,33 +694,69 @@ struct ChatView: View {
             .accessibilityIdentifier("composer-usage-summary")
     }
 
+    private struct ComposerMenuAnchor: PreferenceKey {
+        static var defaultValue: Anchor<CGRect>? { nil }
+        static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+            value = nextValue() ?? value
+        }
+    }
+
     private var composerMenu: some View {
-        Menu {
-            Button { pickImages() } label: {
-                Label("添加图片…", systemImage: "photo")
-            }
-            Divider()
-            Toggle(isOn: Binding(
-                get: { session.record.planMode },
-                set: { session.setPlanMode($0) }
-            )) {
-                Label("计划", systemImage: "map")
-            }
-            .accessibilityIdentifier("composer-plan-mode-button")
-            Button { showGoalEditor = true } label: {
-                Label("目标…", systemImage: "target")
-            }
+        Button {
+            showModelPicker = false
+            showPermissionPicker = false
+            showWorkspacePicker = false
+            showComposerMenu.toggle()
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 17, weight: .medium))
                 .frame(width: 30, height: 30)
                 .contentShape(Circle())
+                .hoverFill(Circle(), opacity: 0.08)
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .frame(width: 30, height: 30)
+        .buttonStyle(.plain)
+        .anchorPreference(key: ComposerMenuAnchor.self, value: .bounds) { $0 }
         .accessibilityLabel("更多操作")
         .help("添加图片、计划或目标")
+    }
+
+    private var composerActions: some View {
+        VStack(spacing: 2) {
+            composerAction("添加图片…", symbol: "photo") { pickImages() }
+            Divider().padding(.vertical, 3)
+            composerAction("计划", symbol: "map", selected: session.record.planMode) {
+                session.setPlanMode(!session.record.planMode)
+            }
+            .accessibilityIdentifier("composer-plan-mode-button")
+            composerAction("目标…", symbol: "target") { showGoalEditor = true }
+        }
+        .padding(6)
+        .frame(width: 180)
+        .fixedSize()
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(.primary.opacity(0.12)) }
+        .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
+    }
+
+    private func composerAction(_ title: String, symbol: String, selected: Bool = false,
+                                action: @escaping () -> Void) -> some View {
+        Button {
+            showComposerMenu = false
+            action()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).frame(width: 22, height: 22)
+                Text(title).font(.body.weight(.medium))
+                Spacer()
+                if selected { Image(systemName: "checkmark") }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+            .hoverFill(RoundedRectangle(cornerRadius: 7), opacity: 0.08)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var planApprovalBar: some View {

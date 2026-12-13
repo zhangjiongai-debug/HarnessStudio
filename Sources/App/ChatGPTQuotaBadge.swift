@@ -1,14 +1,16 @@
 import SwiftUI
 
 private extension ChatGPTQuota {
-    var tint: Color {
-        switch used {
-        case 95...: return .red
-        case 80...: return .orange
-        case 60...: return .yellow
+    var warningColor: Color {
+        switch 100 - used {
+        case ...0: return .red
+        case ..<10: return .orange
+        case ..<50: return .yellow
         default: return .green
         }
     }
+
+    var remainingPercent: String { (100 - used).formatted(.number.precision(.fractionLength(0...1))) + "%" }
 
     var percent: String { used.formatted(.number.precision(.fractionLength(0...1))) + "%" }
 
@@ -33,33 +35,36 @@ struct ChatGPTQuotaBadge: View {
 
     private func summary(_ date: Date) -> String {
         [300, 10080].map { minutes in
-            let title = minutes == 300 ? "外环 · 5 小时" : "内环 · 每周"
+            let title = minutes == 300 ? "上弧 · 5 小时" : "下弧 · 每周"
             guard let item = value(minutes, at: date) else { return title + "：暂无数据" }
-            return title + "：已用 \(item.percent)，\(item.countdown(date))"
+            return title + "：剩余 \(item.remainingPercent)，\(item.countdown(date))"
         }.joined(separator: "\n")
     }
 
-    private func ring(_ item: ChatGPTQuota?, size: CGFloat) -> some View {
-        ZStack {
-            Circle().stroke(Color.secondary.opacity(item == nil ? 0.55 : 0.2),
-                            style: StrokeStyle(lineWidth: 2.2, lineCap: .round, dash: item == nil ? [size * 0.62, size * 0.165] : []))
-            if let item, item.used > 0 {
-                Circle().trim(from: 0, to: item.used / 100)
-                    .stroke(item.tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
+    private func segment(_ item: ChatGPTQuota?, start: CGFloat, length: CGFloat) -> some View {
+        let style = StrokeStyle(lineWidth: 3, lineCap: .round)
+        return ZStack {
+            Circle().trim(from: start, to: start + length)
+                .stroke(Color.gray.opacity(item == nil ? 0.3 : 1), style: style)
+            if let item {
+                // Split used capacity equally between both ends. At zero, show a full red alert.
+                let inset: CGFloat = item.used >= 100 ? 0 : length * item.used / 200
+                Circle().trim(from: start + inset, to: start + length - inset)
+                    .stroke(item.warningColor, style: style)
             }
-        }.frame(width: size, height: size)
+        }
     }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 30)) { context in
             Button { showing.toggle() } label: {
                 ZStack {
-                    ring(value(300, at: context.date), size: 22)
-                    ring(value(10080, at: context.date), size: 14)
-                    RoundedRectangle(cornerRadius: 1.3).fill(.secondary)
-                        .frame(width: 5, height: 5).rotationEffect(.degrees(45))
+                    // Leave room for the rounded caps at both boundaries.
+                    segment(value(300, at: context.date), start: 0.035, length: 2.0 / 3 - 0.07)
+                    segment(value(10080, at: context.date), start: 2.0 / 3 + 0.035, length: 1.0 / 3 - 0.07)
                 }
+                .frame(width: 23, height: 23)
+                .rotationEffect(.degrees(150))
                 .frame(width: 32, height: 32)
                 .background(Color.primary.opacity(hovered ? 0.08 : 0), in: Circle())
                 .contentShape(Circle())
@@ -67,8 +72,11 @@ struct ChatGPTQuotaBadge: View {
             .buttonStyle(.plain)
             .onHover { hovered = $0 }
             .help(summary(context.date))
-            .accessibilityLabel("ChatGPT 套餐用量")
+            .accessibilityLabel("Codex 额度")
             .accessibilityValue(summary(context.date))
+        }
+        .onChange(of: showing) { _, open in
+            if open { Task { await store.refresh(id) } }
         }
         .popover(isPresented: $showing, arrowEdge: .top) {
             TimelineView(.periodic(from: .now, by: 10)) { context in
@@ -86,7 +94,7 @@ struct ChatGPTQuotaBadge: View {
     private func details(_ now: Date) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("ChatGPT 套餐用量").font(.headline)
+                Text("Codex 额度").font(.headline)
                 Spacer()
                 if store.loading.contains(id) {
                     ProgressView().controlSize(.small)
@@ -96,15 +104,17 @@ struct ChatGPTQuotaBadge: View {
                     }.buttonStyle(.plain).help("尝试刷新额度")
                 }
             }
-            row("5 小时 · 外环", value(300, at: now), now)
-            row("每周 · 内环", value(10080, at: now), now)
+            row("5 小时 · 上弧", value(300, at: now), now)
+            row("每周 · 下弧", value(10080, at: now), now)
             Divider()
             if !ChatGPTAuthManager.shared.isSignedIn(id) {
                 Text("请先在模型设置中登录 ChatGPT。")
+            } else if ChatGPTAuthManager.shared.credential(for: id)?.planUsageEnabled != true {
+                Text("请先授权使用 ChatGPT 套餐。")
             } else if let message = store.message[id] {
                 Text(message).fixedSize(horizontal: false, vertical: true)
             } else if value(300, at: now) == nil && value(10080, at: now) == nil {
-                Text("等待 ChatGPT 返回额度信息。")
+                Text("正在读取本机 Codex 额度…")
             }
             Link("在 ChatGPT 中管理用量 ↗", destination: ChatGPTOAuth.usageSettingsURL)
         }
@@ -114,12 +124,13 @@ struct ChatGPTQuotaBadge: View {
     private func row(_ title: String, _ item: ChatGPTQuota?, _ now: Date) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
+                Circle().fill(item?.warningColor ?? .gray.opacity(0.3)).frame(width: 8, height: 8)
                 Text(title).fontWeight(.medium)
                 Spacer()
-                Text(item.map { "已用 \($0.percent)" } ?? "暂无数据").monospacedDigit()
+                Text(item.map { "剩余 \($0.remainingPercent) · 已用 \($0.percent)" } ?? "暂无数据").monospacedDigit()
             }
             if let item {
-                ProgressView(value: item.used, total: 100).tint(item.tint)
+                ProgressView(value: 100 - item.used, total: 100).tint(item.warningColor)
                 HStack {
                     Text(item.countdown(now))
                     Spacer()

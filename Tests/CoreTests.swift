@@ -96,6 +96,15 @@ struct CoreTests {
         bad["x-codex-primary-used-percent"] = "nan"
         bad["x-codex-secondary-window-minutes"] = "60"
         check(quotas(bad).isEmpty && quotas(["x-ratelimit-remaining-tokens": "32"]).isEmpty, "ignore invalid or unrelated limits")
+        let account: JSONValue = ["type": "chatgpt", "email": "Test@example.com"]
+        check(CodexQuotaClient.matches(account, email: "test@example.com"), "Codex account matches")
+        check(!CodexQuotaClient.matches(account, email: "other@example.com"), "reject other Codex account")
+        let bucket: JSONValue = ["primary": ["windowDurationMins": 10080, "usedPercent": 21, "resetsAt": 1200],
+                                 "secondary": ["windowDurationMins": 300, "usedPercent": 29, "resetsAt": 1100]]
+        let rpc = CodexQuotaClient.windows(["rateLimitsByLimitId": ["codex": bucket], "rateLimits": ["limitId": "other"]], now: quotaTime)
+        check(rpc[300]?.used == 29 && rpc[10080]?.reset?.timeIntervalSince1970 == 1200, "Codex windows by duration")
+        check(CodexQuotaClient.windows(["rateLimits": bucket], now: quotaTime.addingTimeInterval(110)).count == 1, "skip reset window")
+        check(CodexQuotaClient.windows(["rateLimits": ["limitId": "other", "primary": bucket["primary"]!]], now: quotaTime).isEmpty, "ignore unrelated quota")
         testSSE()
         testOpenAICodec()
         testOpenAIStream()

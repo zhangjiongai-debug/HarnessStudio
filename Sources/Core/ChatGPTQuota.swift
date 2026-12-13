@@ -49,29 +49,28 @@ final class ChatGPTQuotaStore: ObservableObject {
         return true
     }
 
-    // Only probe the public model list. Never spend inference tokens to refresh a badge.
     func refresh(_ id: UUID, manual: Bool = false) async {
         let auth = ChatGPTAuthManager.shared
         guard !loading.contains(id), manual || (nextCheck[id] ?? .distantPast) <= Date(),
-              auth.credential(for: id)?.planUsageEnabled == true else { return }
+              let credential = auth.credential(for: id), credential.planUsageEnabled else { return }
+        guard let email = credential.email, !email.isEmpty else {
+            message[id] = CodexQuotaClient.Failure.mismatch.localizedDescription
+            return
+        }
         loading.insert(id)
         defer { loading.remove(id) }
         nextCheck[id] = Date().addingTimeInterval(300)
         do {
-            let token = try await auth.accessToken(for: id)
-            var request = URLRequest(url: URL(string: "https://api.openai.com/v1/models")!, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            let (_, response) = try await URLSession.shared.data(for: request)
-            guard auth.credential(for: id)?.accessToken == token, let http = response as? HTTPURLResponse else { return }
-            if !receive(http, id: id, token: token) {
-                if (200..<300).contains(http.statusCode) {
-                    nextCheck[id] = .distantFuture
-                    message[id] = "模型列表未返回额度。对话时会再次检查。"
-                } else { message[id] = "刷新失败（HTTP \(http.statusCode)）" }
-            }
+            let result = try await CodexQuotaClient.read(email: email)
+            guard auth.credential(for: id)?.subject == credential.subject else { return }
+            values[id] = result
+            message[id] = nil
         } catch {
-            if Task.isCancelled { nextCheck[id] = nil }
-            else { message[id] = "刷新失败，请稍后重试。" }
+            guard auth.credential(for: id)?.subject == credential.subject else { return }
+            if Task.isCancelled { nextCheck[id] = nil; return }
+            let failure = error as? CodexQuotaClient.Failure ?? .unavailable
+            if failure == .mismatch || failure == .login { values[id] = nil }
+            message[id] = failure.localizedDescription
         }
     }
 }

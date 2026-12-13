@@ -312,6 +312,16 @@ enum HostRunner {
         exit(failures == 0 ? 0 : 1)
     }
 
+    static func sidebarVisible() -> Bool? {
+        func findSplit(_ view: NSView) -> NSSplitView? {
+            if let split = view as? NSSplitView, split.isVertical { return split }
+            return view.subviews.lazy.compactMap(findSplit).first
+        }
+        guard let content = window?.contentView, let split = findSplit(content),
+              let sidebar = split.arrangedSubviews.first else { return nil }
+        return !split.isSubviewCollapsed(sidebar) && sidebar.frame.width > 0
+    }
+
     static func run() {
         if ProcessInfo.processInfo.environment["HARNESS_MODE"] == "inspector" { Task { await runInspector() }; return }
         if ProcessInfo.processInfo.environment["HARNESS_MODE"] == "picker" { runPicker(); return }
@@ -327,12 +337,14 @@ enum HostRunner {
             print("press toggle (sidebar shown -> hidden): \(pressToggle())")
         }
         t(6.5) {
+            check(sidebarVisible() == false, "first click collapses sidebar")
             report("sidebar hidden (after pressing the button)")
             hitTestReport()
             capture("/tmp/harnessstudio-real-hidden.png")
             print("press toggle (hidden -> shown): \(pressToggle())")
         }
         t(8.5) {
+            check(sidebarVisible() == true, "second click restores sidebar")
             report("sidebar shown again (after pressing the button)")
             capture("/tmp/harnessstudio-real-reshown.png")
             print(failures == 0 ? "WINDOW CHECK PASSED" : "WINDOW CHECK FAILED: \(failures)")

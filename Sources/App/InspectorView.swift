@@ -44,6 +44,7 @@ struct InspectorControls: View {
                         }
                     }
                 }
+                .scaleEffect(0.86)
                 .frame(width: 32, height: 30)
                 .contentShape(Rectangle())
                 .hoverFill(Circle())
@@ -64,7 +65,9 @@ struct InspectorControls: View {
                 withAnimation(.easeInOut(duration: 0.16)) { model.showInspector.toggle() }
             } label: {
                 ToolbarHoverIcon(title: toggleTitle, systemImage: "sidebar.right")
-                    .font(.system(size: 16))
+                    .font(.system(size: 14))
+                    .frame(width: 32, height: 30)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help(toggleTitle)

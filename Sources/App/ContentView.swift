@@ -42,8 +42,11 @@ struct ContentView: View {
                 }
             }
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    InspectorControls()
+                if #available(macOS 26, *) {
+                    ToolbarItem(placement: .primaryAction) { InspectorControls() }
+                        .sharedBackgroundVisibility(.hidden)
+                } else {
+                    ToolbarItem(placement: .primaryAction) { InspectorControls() }
                 }
             }
             .background(
@@ -134,10 +137,10 @@ private struct SidebarToggleInstaller: NSViewRepresentable {
             // system button stays the one toggle and no accessory is added.
             guard #available(macOS 15.0, *), let window else { return }
             if let existing = window.titlebarAccessoryViewControllers.first(where: { $0.identifier?.rawValue == SidebarToggleLayout.accessoryID }) {
-                (existing.view as? NSHostingView<SidebarToggleButton>)?.rootView = SidebarToggleButton(action: { [weak self] in self?.action() })
+                (existing.view as? NSHostingView<SidebarToggleButton>)?.rootView = SidebarToggleButton(action: action)
                 return
             }
-            let host = NSHostingView(rootView: SidebarToggleButton(action: { [weak self] in self?.action() }))
+            let host = NSHostingView(rootView: SidebarToggleButton(action: action))
             host.frame = NSRect(origin: .zero, size: host.fittingSize)
             let controller = NSTitlebarAccessoryViewController()
             controller.identifier = NSUserInterfaceItemIdentifier(SidebarToggleLayout.accessoryID)
@@ -145,6 +148,20 @@ private struct SidebarToggleInstaller: NSViewRepresentable {
             controller.view = host
             window.addTitlebarAccessoryViewController(controller)
             accessory = controller
+            // The unified toolbar can overlap the leading accessory and take its clicks.
+            DispatchQueue.main.async { [weak host] in
+                guard let host, let frame = host.window?.contentView?.superview else { return }
+                let center = host.convert(NSPoint(x: host.bounds.midX, y: host.bounds.midY), to: frame)
+                guard let hit = frame.hitTest(center), hit !== host, !hit.isDescendant(of: host) else { return }
+                var child: NSView = host
+                while let parent = child.superview, parent !== frame {
+                    if hit.isDescendant(of: parent) {
+                        parent.addSubview(child, positioned: .above, relativeTo: nil)
+                        break
+                    }
+                    child = parent
+                }
+            }
         }
     }
 }

@@ -577,7 +577,12 @@ struct ChatView: View {
                 planModeButton
                 Spacer(minLength: 8)
                 goalButton
-                modelButton
+                HStack(spacing: 2) {
+                    modelButton
+                    if let profile = model.selectedProfile, profile.kind == .chatGPT {
+                        ChatGPTQuotaBadge(id: profile.id).id(profile.id)
+                    }
+                }
                 sendButton
             }
             .padding(.horizontal, 8)

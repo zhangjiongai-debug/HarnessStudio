@@ -81,6 +81,21 @@ struct CoreTests {
     static func main() async {
         setvbuf(stdout, nil, _IONBF, 0)
         testJSON()
+        let quotaTime = Date(timeIntervalSince1970: 1000)
+        let headers = ["X-Codex-Primary-Window-Minutes": "10080", "x-codex-primary-used-percent": "34.5",
+                       "x-codex-primary-reset-at": "1100", "x-codex-secondary-window-minutes": "300",
+                       "x-codex-secondary-used-percent": "0"]
+        func quotas(_ fields: [String: String]) -> [Int: ChatGPTQuota] {
+            ChatGPTQuota.parse(HTTPURLResponse(url: URL(string: "https://example.com")!, statusCode: 200, httpVersion: nil, headerFields: fields)!, now: quotaTime)
+        }
+        let limits = quotas(headers)
+        check(limits[10080]?.used == 34.5 && limits[300]?.used == 0, "quota windows follow duration, not order")
+        check(limits[10080]?.valid(at: quotaTime.addingTimeInterval(100)) == false, "quota expires on reset")
+        check(limits[300]?.reset == nil && limits[300]?.valid(at: quotaTime.addingTimeInterval(301)) == false, "missing reset expires")
+        var bad = headers
+        bad["x-codex-primary-used-percent"] = "nan"
+        bad["x-codex-secondary-window-minutes"] = "60"
+        check(quotas(bad).isEmpty && quotas(["x-ratelimit-remaining-tokens": "32"]).isEmpty, "ignore invalid or unrelated limits")
         testSSE()
         testOpenAICodec()
         testOpenAIStream()

@@ -612,6 +612,7 @@ final class ChatGPTAuthManager {
             expiresAt: now().addingTimeInterval(TimeInterval(tokens.expiresIn)), scopes: scopes, savedAt: now())
         store.saveRegistration(ChatGPTRegistration(clientID: clientID, email: identity.email, subject: identity.subject), profileID: profileID)
         store.saveCredential(cred, profileID: profileID)
+        ChatGPTQuotaStore.shared.clear(profileID)
         return cred
     }
 
@@ -680,12 +681,14 @@ final class ChatGPTAuthManager {
             }
         }
         store.deleteCredential(profileID)
+        ChatGPTQuotaStore.shared.clear(profileID)
         return confirmed
     }
 
     /// Removes everything for a deleted profile.
     func forget(profileID: UUID) {
         store.deleteCredential(profileID)
+        ChatGPTQuotaStore.shared.clear(profileID)
         store.deleteRegistration(profileID)
     }
 

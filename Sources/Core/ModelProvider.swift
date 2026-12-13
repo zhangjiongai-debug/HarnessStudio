@@ -306,7 +306,11 @@ final class HTTPModelProvider: ModelProvider {
             try Self.check(response, body: data)
             return try decodeWhole(data)
         }
+        let requestToken = apiKey
         let (bytes, response) = try await session.bytes(for: urlRequest)
+        if profile.kind == .chatGPT, let http = response as? HTTPURLResponse {
+            ChatGPTQuotaStore.shared.receive(http, id: profile.id, token: requestToken)
+        }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             var data = Data()
             for try await b in bytes { data.append(b); if data.count > 64_000 { break } }

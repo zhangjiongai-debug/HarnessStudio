@@ -364,69 +364,101 @@ struct ChatView: View {
         }
     }
 
+    private func requestBubble(_ request: ChatMessage) -> some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            if !request.taskRequest.isEmpty {
+                Text(request.taskRequest).font(.headline).textSelection(.enabled)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 14))
+            }
+            ForEach(request.taskImages, id: \.path) { AttachmentThumb(ref: $0, side: 120) }
+        }
+        .padding(.leading, 40)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+
     private var progressView: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                let record = session.record
-                if record.messages.isEmpty && record.notices.isEmpty && record.progress == nil && session.compactStartedAt == nil {
-                    emptyState
-                } else {
-                    if let request = record.messages.last(where: { $0.isTaskAnchor }) {
-                        Text(request.taskRequest).font(.headline).textSelection(.enabled)
-                        ForEach(request.taskImages, id: \.path) { AttachmentThumb(ref: $0, side: 120) }
-                    }
-                    if let compactStart = session.compactStartedAt {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("正在压缩上下文…")
-                            TimelineView(.periodic(from: compactStart, by: 1)) { tick in
-                                Text(SessionController.durationText(since: compactStart, to: tick.date))
-                            }
+        let messages = session.record.messages
+        let requests = messages.indices.filter { messages[$0].isTaskAnchor }
+        let latestID = requests.last.map { messages[$0].id }
+        return ScrollViewReader { proxy in
+            ScrollView {
+                progressContent(requests: requests)
+            }
+            .onChange(of: latestID, initial: true) { _, id in
+                if let id { proxy.scrollTo(id, anchor: .top) }
+            }
+        }
+    }
+
+    private func progressContent(requests: [Int]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            let record = session.record
+            if record.messages.isEmpty && record.notices.isEmpty && record.progress == nil && session.compactStartedAt == nil {
+                emptyState
+            } else {
+                ForEach(requests.indices, id: \.self) { turn in
+                    let request = record.messages[requests[turn]]
+                    requestBubble(request).id(request.id)
+                    // The active turn's progress and reply are rendered below.
+                    if turn + 1 < requests.count {
+                        let reply = record.messages[requests[turn + 1] - 1]
+                        if reply.role == .assistant, !reply.hasToolUse, !reply.text.isEmpty {
+                            MarkdownText(text: reply.text)
                         }
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                    }
-                    if let run = record.progress {
-                        HStack {
-                            Text(run.limit > 0 ? "第 \(run.round) / \(run.limit) 轮" : "第 \(run.round) 轮")
-                            if session.isRunning {
-                                TimelineView(.periodic(from: run.startedAt, by: 1)) { tick in
-                                    elapsed(from: run.startedAt, to: tick.date)
-                                }
-                            } else if let end = run.endedAt {
-                                elapsed(from: run.startedAt, to: end)
-                            }
-                        }.monospacedDigit().foregroundStyle(.secondary)
-                    }
-                    if !record.todos.isEmpty {
-                        Text("已完成 \(record.todos.filter { $0.status == "completed" }.count) / \(record.todos.count) 步")
-                        ForEach(Array(record.todos.enumerated()), id: \.element.id) { index, item in
-                            let done = item.status == "completed"
-                            let current = item.status == "in_progress"
-                            HStack(alignment: .top) {
-                                Image(systemName: done ? "checkmark.circle.fill" : current ? "arrow.right.circle.fill" : "circle")
-                                    .foregroundStyle(done ? Color.green : current ? Color.accentColor : Color.secondary)
-                                Text("第 \(index + 1) 步　\(item.content)")
-                                if current { Text(session.isRunning ? "进行中" : "停在此步").font(.caption).foregroundStyle(.secondary) }
-                            }
-                        }
-                    } else if session.isRunning {
-                        Label("运行中，尚未列出步骤", systemImage: "clock")
-                    }
-                    if !session.isRunning, let reply = record.messages.last, reply.role == .assistant,
-                       !reply.hasToolUse, !reply.text.isEmpty {
-                        MarkdownText(text: reply.text)
-                    }
-                    if let notice = record.notices.last(where: { $0.visibleInProgress }),
-                       notice.date >= (record.progress?.startedAt ?? .distantPast) {
-                        let resumable = !session.isRunning && Self.isResumablePauseNotice(notice.text)
-                        NoticeRow(text: notice.text, date: notice.date, onContinue: resumable ? { session.continueRun() } : nil)
                     }
                 }
+                if let compactStart = session.compactStartedAt {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在压缩上下文…")
+                        TimelineView(.periodic(from: compactStart, by: 1)) { tick in
+                            Text(SessionController.durationText(since: compactStart, to: tick.date))
+                        }
+                    }
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                }
+                if let run = record.progress {
+                    HStack {
+                        Text(run.limit > 0 ? "第 \(run.round) / \(run.limit) 轮" : "第 \(run.round) 轮")
+                        if session.isRunning {
+                            TimelineView(.periodic(from: run.startedAt, by: 1)) { tick in
+                                elapsed(from: run.startedAt, to: tick.date)
+                            }
+                        } else if let end = run.endedAt {
+                            elapsed(from: run.startedAt, to: end)
+                        }
+                    }.monospacedDigit().foregroundStyle(.secondary)
+                }
+                if !record.todos.isEmpty {
+                    Text("已完成 \(record.todos.filter { $0.status == "completed" }.count) / \(record.todos.count) 步")
+                    ForEach(Array(record.todos.enumerated()), id: \.element.id) { index, item in
+                        let done = item.status == "completed"
+                        let current = item.status == "in_progress"
+                        HStack(alignment: .top) {
+                            Image(systemName: done ? "checkmark.circle.fill" : current ? "arrow.right.circle.fill" : "circle")
+                                .foregroundStyle(done ? Color.green : current ? Color.accentColor : Color.secondary)
+                            Text("第 \(index + 1) 步　\(item.content)")
+                            if current { Text(session.isRunning ? "进行中" : "停在此步").font(.caption).foregroundStyle(.secondary) }
+                        }
+                    }
+                } else if session.isRunning {
+                    Label("运行中，尚未列出步骤", systemImage: "clock")
+                }
+                if !session.isRunning, let reply = record.messages.last, reply.role == .assistant,
+                   !reply.hasToolUse, !reply.text.isEmpty {
+                    MarkdownText(text: reply.text)
+                }
+                if let notice = record.notices.last(where: { $0.visibleInProgress }),
+                   notice.date >= (record.progress?.startedAt ?? .distantPast) {
+                    let resumable = !session.isRunning && Self.isResumablePauseNotice(notice.text)
+                    NoticeRow(text: notice.text, date: notice.date, onContinue: resumable ? { session.continueRun() } : nil)
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(20)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(20)
     }
 
     private func elapsed(from start: Date, to end: Date) -> some View {

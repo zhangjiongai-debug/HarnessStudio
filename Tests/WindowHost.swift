@@ -264,7 +264,56 @@ enum HostRunner {
         }
     }
 
+    static func runInspector() async {
+        func wait() async { try? await Task.sleep(nanoseconds: 500_000_000) }
+        func trackers(_ window: NSWindow) -> [NSView] {
+            guard let root = window.contentView?.superview else { return [] }
+            var stack = [root], result: [NSView] = []
+            while let v = stack.popLast() {
+                stack += v.subviews
+                if String(describing: type(of: v)).contains("TrackerView") && !v.isHiddenOrHasHiddenAncestor {
+                    result.append(v)
+                }
+            }
+            return result
+        }
+        func click(_ view: NSView) {
+            guard let w = view.window else { return }
+            let point = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                if let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) {
+                    NSApp.postEvent(event, atStart: false)
+                }
+            }
+        }
+        await wait(); await wait()
+        guard let window, let model else { exit(1) }
+        let controls = trackers(window).filter {
+            let r = $0.convert($0.bounds, to: nil)
+            return r.midX > window.frame.width - 125 && r.midY > window.frame.height - 52
+        }.sorted { $0.convert($0.bounds, to: nil).midX < $1.convert($1.bounds, to: nil).midX }
+        check(controls.count == 2, "two inspector controls, found \(controls.count)")
+        guard controls.count == 2 else { exit(1) }
+        model.showInspector = false
+        await wait()
+        for tab in [InspectorTab.tasks, .activity] {
+            click(controls[0]); await wait()
+            let rows = NSApp.windows.filter { $0 !== window && $0.isVisible }.flatMap { trackers($0) }
+                .sorted { $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY }
+            check(rows.count == InspectorTab.allCases.count, "visible inspector rows: \(rows.count)")
+            guard rows.count == InspectorTab.allCases.count else { exit(1) }
+            click(rows[InspectorTab.allCases.firstIndex(of: tab)!]); await wait()
+            check(model.showInspector && model.inspectorTab == tab, "opened \(tab.title)")
+        }
+        click(controls[1]); await wait()
+        check(!model.showInspector, "hide inspector")
+        click(controls[1]); await wait()
+        check(model.showInspector && model.inspectorTab == .activity, "restore inspector")
+        exit(failures == 0 ? 0 : 1)
+    }
+
     static func run() {
+        if ProcessInfo.processInfo.environment["HARNESS_MODE"] == "inspector" { Task { await runInspector() }; return }
         if ProcessInfo.processInfo.environment["HARNESS_MODE"] == "picker" { runPicker(); return }
         let t: (Double, @escaping @MainActor () -> Void) -> Void = { d, f in DispatchQueue.main.asyncAfter(deadline: .now() + d) { MainActor.assumeIsolated { f() } } }
         t(2.5) {

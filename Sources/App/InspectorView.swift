@@ -28,21 +28,13 @@ struct InspectorView: View {
 struct InspectorControls: View {
     @EnvironmentObject var model: AppModel
 
+    @State private var showingTools = false
+
     var body: some View {
-        let _ = model.stateVersion
-        let plans = model.pendingPlanCount
         let toggleTitle = model.showInspector ? "收起右栏" : "展开右栏"
         HStack(spacing: 6) {
-            Menu {
-                ForEach(InspectorTab.allCases) { tab in
-                    let count = tab == .approvals ? model.pendingApprovals.count + plans : (tab == .team ? plans : 0)
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) { model.openInspectorTab(tab) }
-                    } label: {
-                        Label(count > 0 ? "\(tab.title) (\(count))" : tab.title, systemImage: tab.icon)
-                    }
-                    .accessibilityIdentifier("harnessstudio.inspector-tab.\(tab.rawValue)")
-                }
+            Button {
+                showingTools.toggle()
             } label: {
                 VStack(spacing: 3) {
                     ForEach(0..<2) { _ in
@@ -56,12 +48,17 @@ struct InspectorControls: View {
                 .contentShape(Rectangle())
                 .hoverFill(Circle())
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
+            .buttonStyle(.plain)
             .help("右栏功能")
             .accessibilityLabel("右栏功能")
             .accessibilityIdentifier("harnessstudio.inspector-menu")
+            .popover(isPresented: $showingTools, arrowEdge: .bottom) {
+                InspectorToolList { tab in
+                    showingTools = false
+                    withAnimation(.easeInOut(duration: 0.16)) { model.openInspectorTab(tab) }
+                }
+                .environmentObject(model)
+            }
 
             Button {
                 withAnimation(.easeInOut(duration: 0.16)) { model.showInspector.toggle() }
@@ -72,6 +69,54 @@ struct InspectorControls: View {
             .buttonStyle(.plain)
             .help(toggleTitle)
             .accessibilityIdentifier("harnessstudio.inspector-toggle")
+        }
+    }
+}
+
+private struct InspectorToolList: View {
+    @EnvironmentObject var model: AppModel
+    let select: (InspectorTab) -> Void
+
+    var body: some View {
+        let _ = model.stateVersion
+        let plans = model.pendingPlanCount
+        ViewThatFits(in: .vertical) {
+            rows(plans: plans).fixedSize(horizontal: false, vertical: true)
+            ScrollView { rows(plans: plans) }
+        }
+        .frame(width: 186)
+        .padding(6)
+    }
+
+    private func rows(plans: Int) -> some View {
+        VStack(spacing: 2) {
+            ForEach(InspectorTab.allCases) { tab in
+                let active = model.showInspector && model.inspectorTab == tab
+                let count = tab == .approvals ? model.pendingApprovals.count + plans : (tab == .team ? plans : 0)
+                Button {
+                    select(tab)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: tab.icon).frame(width: 20)
+                        Text(tab.title)
+                        Spacer()
+                        if count > 0 {
+                            Text(String(count)).font(.caption.bold()).foregroundStyle(.white)
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(.orange, in: Capsule())
+                        }
+                        if active { Image(systemName: "checkmark").foregroundStyle(Color.accentColor) }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(Color.accentColor.opacity(active ? 0.12 : 0), in: RoundedRectangle(cornerRadius: 6))
+                    .hoverFill(RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tab.title)
+                .accessibilityIdentifier("harnessstudio.inspector-tab.\(tab.rawValue)")
+            }
         }
     }
 }

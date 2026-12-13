@@ -16,7 +16,7 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
-                .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 360)
+                .navigationSplitViewColumnWidth(min: 0, ideal: 260, max: .infinity)
         } detail: {
             HStack(spacing: 0) {
                 Group {

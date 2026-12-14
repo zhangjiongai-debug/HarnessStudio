@@ -37,6 +37,8 @@
 	<true/>
 	<key>NSHumanReadableCopyright</key>
 	<string>Based on shareAI-lab/learn-claude-code (MIT).</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>用于语音输入。停止录音后，音频将发送至千问进行文字识别，识别结果仅填入草稿。</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>SUEnableAutomaticChecks</key>

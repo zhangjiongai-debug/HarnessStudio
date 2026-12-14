@@ -642,6 +642,12 @@ struct ChatView: View {
                     ChatGPTQuotaBadge(id: profile.id).id(profile.id)
                 }
                 modelButton
+                VoiceInputButton { text in
+                    if let last = input.last, !last.isWhitespace { input += " " }
+                    input += text
+                    composerFocused = true
+                }
+                .id(session.id)
                 sendButton
             }
             .padding(.horizontal, 8)

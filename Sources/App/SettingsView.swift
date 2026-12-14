@@ -190,6 +190,7 @@ struct ProfileEditor: View {
                 SecureField("API 密钥（存入钥匙串）", text: $apiKey)
                 Button(keySaved ? "已保存" : "保存密钥") {
                     KeychainStore.save(apiKey.trimmingCharacters(in: .whitespacesAndNewlines), account: profile.id.uuidString)
+                    NotificationCenter.default.post(name: .modelKeyChanged, object: profile.id.uuidString)
                     keySaved = true
                     model.balances.invalidate(profileID: profile.id)
                     model.applyProvider()

@@ -181,6 +181,7 @@ enum UsageCategory: String, Codable, Equatable, Sendable {
     case main
     case memory
     case compaction
+    case title
 }
 
 struct UsageEntry: Codable, Equatable, Identifiable, Sendable {
@@ -217,4 +218,34 @@ struct ModelRequest: Sendable {
     var temperature: Double? = nil
     var runtimeContext: String = ""
     var promptCacheKey: String? = nil
+}
+
+/// Keep title requests bounded and omit tool traffic, reasoning and injected messages.
+enum SessionTitle {
+    static func transcript(_ messages: [ChatMessage]) -> String {
+        var lines: [String] = []
+        for message in messages.reversed() {
+            if let request = message.compactedRequest {
+                lines.append("用户：\(request.prefix(500))")
+            } else {
+                guard !message.synthetic, !message.isToolResultMessage, !message.hasToolUse,
+                      message.role == .user || message.role == .assistant else { continue }
+                let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                lines.append((message.role == .user ? "用户：" : "助手：") + text.prefix(500))
+            }
+            if lines.count == 8 { break }
+        }
+        return lines.reversed().joined(separator: "\n")
+    }
+
+    static func clean(_ response: String) -> String? {
+        let trim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "《》“”「」\"。*#`"))
+        var text = response.trimmingCharacters(in: trim)
+        if text.hasPrefix("标题：") || text.hasPrefix("标题:") {
+            text = String(text.dropFirst(3)).trimmingCharacters(in: trim)
+        }
+        guard (4...16).contains(text.count), !text.contains(where: \.isNewline) else { return nil }
+        return text
+    }
 }

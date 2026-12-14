@@ -79,6 +79,7 @@ struct CoreTests {
     }
 
     static func main() async {
+        testSessionTitle()
         setvbuf(stdout, nil, _IONBF, 0)
         testJSON()
         let quotaTime = Date(timeIntervalSince1970: 1000)
@@ -166,6 +167,20 @@ struct CoreTests {
     }
 
     // MARK: - Pure units
+
+    static func testSessionTitle() {
+        let messages: [ChatMessage] = [
+            .user("修复标题"), .user("注入信息", synthetic: true),
+            ChatMessage(role: .assistant, blocks: [.text("工具调用"), .toolUse(id: "1", name: "read", input: .object([:]))]),
+            ChatMessage(role: .user, blocks: [.toolResult(toolUseId: "1", content: "工具输出", isError: false)]),
+            .assistant("已完成自动命名")
+        ]
+        check(SessionTitle.transcript(messages) == "用户：修复标题\n助手：已完成自动命名", "title excludes tool traffic and injected messages")
+        let recent = SessionTitle.transcript((1...10).map { .user("问题\($0)") })
+        check(recent.hasPrefix("用户：问题3\n") && recent.hasSuffix("问题10"), "title keeps recent messages in order")
+        check(SessionTitle.clean(" 标题：《会话标题自动生成》\n") == "会话标题自动生成", "clean title decorations")
+        check(SessionTitle.clean("标题：") == nil && SessionTitle.clean("错误标题\n额外解释") == nil, "reject invalid titles")
+    }
 
     static func testJSON() {
         let v: JSONValue = ["a": 1, "b": [true, "x", nil], "c": 1.5]

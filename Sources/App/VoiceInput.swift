@@ -33,7 +33,7 @@ private struct QwenASR: Equatable {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let part: [String: Any] = ["type": "input_audio", "input_audio": ["data": "data:audio/wav;base64," + audio.base64EncodedString()]]
         request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": "qwen-audio-3.1-asr-flash",
+            "model": "qwen3-asr-flash",
             "messages": [["role": "user", "content": [part]]], "stream": false
         ])
         let (data, response) = try await URLSession.shared.data(for: request)

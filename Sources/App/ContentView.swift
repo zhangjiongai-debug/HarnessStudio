@@ -486,13 +486,14 @@ struct SidebarView: View {
                         let visible = showAllRecent ? recent : Array(recent.prefix(recentLimit))
                         ForEach(visible) { sessionRow($0, nested: false) }
                         if recent.count > recentLimit {
-                            sessionListToggleRow(total: recent.count, expanded: showAllRecent, insets: sessionRowInsets) {
+                            sessionListToggleRow(total: recent.count, expanded: showAllRecent, insets: recentRowInsets) {
                                 showAllRecent.toggle()
                             }
                         }
                     }
                 } header: {
-                    SidebarSectionHeader(title: "最近会话", expanded: $recentSectionExpanded)
+                    SidebarSectionHeader(title: "最近会话", expanded: $recentSectionExpanded, titleInset: 0)
+                        .listRowInsets(recentRowInsets)
                 }
             }
 
@@ -676,7 +677,11 @@ struct SidebarView: View {
         EdgeInsets(top: 1, leading: 25, bottom: 1, trailing: 8)
     }
 
-    /// 会话行让内容铺满整行（悬停热区覆盖整行），缩进改由行内 padding 完成。
+    private var recentRowInsets: EdgeInsets {
+        EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 8)
+    }
+
+    /// 工作区内的会话行由行内 padding 缩进，保留整行悬停热区。
     private var sessionRowInsets: EdgeInsets {
         EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8)
     }
@@ -686,7 +691,7 @@ struct SidebarView: View {
     private func sessionRow(_ s: SessionController, nested: Bool) -> some View {
         SessionRow(session: s, selected: model.selectedSessionID == s.id, nested: nested)
             .tag(SessionLocation(id: s.id, nested: nested))
-            .listRowInsets(sessionRowInsets)
+            .listRowInsets(nested ? sessionRowInsets : recentRowInsets)
             .contextMenu {
                 Button("重命名") { renaming = s.id; renameText = s.record.title }
                 Button("复制") { model.duplicateSession(s.id) }
@@ -837,8 +842,9 @@ struct SessionRow: View {
         HStack {
             Text(session.record.title)
                 .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .help("\(session.record.title) · \(session.record.updatedAt.formatted())")
-            Spacer()
             if session.isRunning { ProgressView().controlSize(.small) }
             if session.record.goal != nil { Image(systemName: "target").foregroundStyle(.orange).help("有活动目标") }
         }
@@ -865,6 +871,7 @@ struct TaskStatusIcon: View {
 private struct SidebarSectionHeader: View {
     let title: String
     @Binding var expanded: Bool
+    var titleInset: CGFloat = 6
     var addWorkspace: (() -> Void)? = nil
     @State private var hovered = false
 
@@ -876,7 +883,7 @@ private struct SidebarSectionHeader: View {
                 Text(title)
                     .font(.headline)
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 6)
+                    .padding(.leading, titleInset)
                     .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                     .contentShape(Rectangle())
             }

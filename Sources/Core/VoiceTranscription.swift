@@ -117,7 +117,9 @@ enum VoiceASR {
         raw.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ")
     }
 
-    /// Builds context turns (each at most 400 characters, at most 5 in total).
+    /// Builds context turns (each at most 400 characters, at most 5 in total), ordered from least to
+    /// most important: in tests the last turns before the audio decide ambiguous homophones, and
+    /// unrelated text placed after the key terms made recognition worse.
     /// `primary` snippets (selected text, focused field, draft, window title) get a turn each, up to
     /// 3, because a short focused turn steers recognition better than one long mixed turn.
     /// `secondary` snippets (other visible text) are packed into the remaining turns.
@@ -148,6 +150,7 @@ enum VoiceASR {
                 packed.append(piece)
             } else { break }
         }
-        return messages + packed
+        // The turns closest to the audio weigh most, so emit the strongest hints last.
+        return Array((messages + packed).reversed())
     }
 }

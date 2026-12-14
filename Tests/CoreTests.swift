@@ -3706,10 +3706,10 @@ extension CoreTests {
         let ctx = VoiceASR.contextMessages(
             primary: ["选中  的\n文字", "选中 的 文字", "标题", longSnippet, "第四条"],
             secondary: ["x"] + paragraphs)
-        check(ctx.count >= 4 && ctx.count <= 5 && ctx[0] == "选中 的 文字" && ctx[1] == "标题"
-              && ctx[2].count == 400 && ctx.allSatisfy { $0.count <= 400 } && ctx.filter { $0 == "选中 的 文字" }.count == 1
-              && ctx.dropFirst(3).joined(separator: " ").contains("第四条"),
-              "Voice: context is deduped, whitespace-collapsed, priority-ordered and capped at 5 x 400 characters")
+        check(ctx.count >= 4 && ctx.count <= 5 && ctx.last == "选中 的 文字" && ctx[ctx.count - 2] == "标题"
+              && ctx[ctx.count - 3].count == 400 && ctx.allSatisfy { $0.count <= 400 }
+              && ctx.filter { $0 == "选中 的 文字" }.count == 1 && ctx.first?.contains("第四条") == true,
+              "Voice: context is deduped, whitespace-collapsed, capped at 5 x 400 characters and emitted least-important first")
         func pcmWAV(_ samples: [Int16]) -> Data {
             var d = Data("RIFF".utf8)
             func le32(_ v: Int) -> [UInt8] { [UInt8(v & 255), UInt8(v >> 8 & 255), UInt8(v >> 16 & 255), UInt8(v >> 24 & 255)] }

@@ -1,5 +1,8 @@
 import AVFoundation
+import os
 import SwiftUI
+
+private let voiceLog = Logger(subsystem: "com.harnessstudio.app", category: "voice")
 
 extension Notification.Name {
     static let modelKeyChanged = Notification.Name("HarnessStudio.modelKeyChanged")
@@ -108,14 +111,52 @@ struct VoiceInputButton: View {
         screenText = nil
         guard ScreenContext.enabled else { return }
         let trusted = ScreenContext.promptOnce()
-        guard trusted, let pid = FrontAppTracker.shared.targetPID() else { return }
-        screenText = Task.detached(priority: .userInitiated) { ScreenContext.capture(pid: pid) }
+        let pid = FrontAppTracker.shared.targetPID()
+        let appName = pid.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? "-"
+        voiceLog.notice("screen context: axTrusted=\(trusted, privacy: .public) target=\(appName, privacy: .public)")
+        guard trusted, let pid else { return }
+        screenText = Task.detached(priority: .userInitiated) {
+            let snapshot = ScreenContext.capture(pid: pid)
+            voiceLog.notice("screen capture: primary=\(snapshot.primary.count, privacy: .public) title=\(snapshot.windowTitle?.count ?? 0, privacy: .public) texts=\(snapshot.texts.count, privacy: .public)")
+            return snapshot
+        }
     }
 
+    /// HarnessStudio's own interface text, read from app state (no Accessibility needed): the user
+    /// mostly dictates about this app, so its labels and conversation titles are the best hints.
+    private func ownContext() -> (terms: String, titles: String, tasks: [String]) {
+        let current = model.selectedSession
+        var seen = Set<String>()
+        var line = ""
+        for session in (current.map { [$0] } ?? []) + model.recentSessions {
+            let title = session.record.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty, title != "新会话", seen.insert(title).inserted else { continue }
+            let next = line.isEmpty ? "最近会话：" + title : line + "；" + title
+            if next.count > VoiceASR.maxContextCharactersPerMessage { break }
+            line = next
+        }
+        var parts = ["HarnessStudio 界面词汇：会话、新建会话、工作区、最近会话、任务图、队友、输入框、左栏、侧栏、中栏、右栏、对齐、折叠、展开"]
+        if let path = current?.workspacePath, !model.isDefaultWorkspace(path) {
+            parts.append("当前工作区 " + URL(fileURLWithPath: path).lastPathComponent)
+        }
+        let names = model.visibleWorkspaces.prefix(6).map { URL(fileURLWithPath: $0).lastPathComponent }
+        if !names.isEmpty { parts.append("工作区：" + names.joined(separator: "、")) }
+        if let name = model.selectedProfile?.model, !name.isEmpty { parts.append("模型 " + name) }
+        let tasks = model.harness.tasks.list().prefix(5).map { $0.subject }
+        return (parts.joined(separator: "；"), line, tasks)
+    }
+
+    /// Own interface terms and conversation titles first (highest priority), then the other app's
+    /// selected text / focused field / window title, the draft, other visible text and the last reply.
     private func contextMessages(_ screen: ScreenSnapshot?) -> [String] {
         let local = localContext()
-        let primary = (screen?.primary ?? []) + [screen?.windowTitle ?? "", local.draft]
-        return VoiceASR.contextMessages(primary: primary, secondary: (screen?.texts ?? []) + [local.recent])
+        let own = ownContext()
+        let primary = [own.terms, own.titles] + (screen?.primary ?? []) + [screen?.windowTitle ?? "", local.draft]
+        let secondary = (screen?.texts ?? []) + own.tasks + [local.recent]
+        let messages = VoiceASR.contextMessages(primary: primary, secondary: secondary)
+        let summary = messages.map { "\($0.count):\($0.prefix(12))" }.joined(separator: " | ")
+        voiceLog.notice("asr context: turns=\(messages.count, privacy: .public) \(summary, privacy: .public)")
+        return messages
     }
 
     private func start(_ service: QwenASR) {

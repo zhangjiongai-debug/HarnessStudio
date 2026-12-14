@@ -201,8 +201,22 @@ final class AppModel: ObservableObject {
     /// Account balances shown next to models in the model picker.
     let balances = BalanceStore()
     @Published var sessions: [SessionController] = []
+    private var lastOpened = UserDefaults.standard.dictionary(forKey: "sidebar.lastOpened") as? [String: Date] ?? [:]
+
+    var recentSessions: [SessionController] {
+        func recency(_ session: SessionController) -> Date {
+            max(session.record.updatedAt, lastOpened[session.id.uuidString] ?? .distantPast)
+        }
+        return sessions.filter { !$0.runner.messages.isEmpty }
+            .sorted { recency($0) > recency($1) }
+    }
+
     @Published var selectedSessionID: UUID? {
         didSet {
+            if let id = selectedSessionID, id != oldValue {
+                lastOpened[id.uuidString] = Date()
+                UserDefaults.standard.set(lastOpened, forKey: "sidebar.lastOpened")
+            }
             guard !isSwitchingWorkspace,
                   let id = selectedSessionID,
                   let s = sessions.first(where: { $0.id == id }),
@@ -793,6 +807,8 @@ final class AppModel: ObservableObject {
         s.stop()
         try? FileManager.default.removeItem(at: sessionsDir.appendingPathComponent("\(id.uuidString).json"))
         sessions.removeAll { $0.id == id }
+        lastOpened.removeValue(forKey: id.uuidString)
+        UserDefaults.standard.set(lastOpened, forKey: "sidebar.lastOpened")
         let stillUsed = Set(sessions.flatMap { $0.record.messages.flatMap { $0.images.map(\.path) } })
         for path in Set(s.record.messages.flatMap { $0.images.map(\.path) }).subtracting(stillUsed)
         where PathTools.isInside(URL(fileURLWithPath: path), root: attachmentsDir) {

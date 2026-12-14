@@ -348,8 +348,12 @@ private struct SidebarHoverAction<Content: View>: View {
 struct SidebarView: View {
     @EnvironmentObject var model: AppModel
     @AppStorage("sidebar.workspacesExpanded") private var workspacesExpanded = true
-    // 记录被折叠的工作区；未记录的工作区默认展开其会话。
-    @AppStorage("sidebar.collapsedWorkspaces") private var collapsedStore = ""
+    @State private var expandedWorkspaces: Set<String> = []
+    private struct SessionLocation: Hashable {
+        let id: UUID
+        let nested: Bool
+    }
+    @State private var selectedLocation: SessionLocation?
     // 记录已展开全部会话的工作区；未记录的工作区默认只显示最新 5 个。
     @AppStorage("sidebar.expandedSessionLists") private var expandedSessionListsStore = ""
     @State private var renaming: UUID?
@@ -357,24 +361,18 @@ struct SidebarView: View {
     @State private var trashingWorkspace: String?
     @State private var settingsHovered = false
 
-    private var collapsedWorkspaces: Set<String> {
-        Set(collapsedStore.split(separator: "\n").map(String.init))
-    }
-
     private var expandedSessionLists: Set<String> {
         Set(expandedSessionListsStore.split(separator: "\n").map(String.init))
     }
 
     private let collapsedSessionLimit = 5
 
-    private func isExpanded(_ ws: String) -> Bool { !collapsedWorkspaces.contains(ws) }
+    private func isExpanded(_ ws: String) -> Bool { expandedWorkspaces.contains(ws) }
 
     private func isSessionListExpanded(_ ws: String) -> Bool { expandedSessionLists.contains(ws) }
 
     private func setExpanded(_ expanded: Bool, for ws: String) {
-        var set = collapsedWorkspaces
-        if expanded { set.remove(ws) } else { set.insert(ws) }
-        collapsedStore = set.sorted().joined(separator: "\n")
+        if expanded { expandedWorkspaces.insert(ws) } else { expandedWorkspaces.remove(ws) }
     }
 
     private func setSessionListExpanded(_ expanded: Bool, for ws: String) {
@@ -420,7 +418,18 @@ struct SidebarView: View {
     }
 
     private var sidebarList: some View {
-        List(selection: $model.selectedSessionID) {
+        let recent = model.recentSessions
+        let selection = Binding<SessionLocation?>(get: {
+            guard let session = model.selectedSession else { return nil }
+            let nested = workspacesExpanded && isExpanded(session.workspacePath)
+                && (selectedLocation == SessionLocation(id: session.id, nested: true) || session.runner.messages.isEmpty)
+            return SessionLocation(id: session.id, nested: nested)
+        }, set: { location in
+            guard let location else { return }
+            selectedLocation = location
+            model.selectedSessionID = location.id
+        })
+        return List(selection: selection) {
             // 新建会话放在左栏最上方，工作区列表整体下移。
             Section {
                 Button { model.newSession() } label: {
@@ -470,8 +479,14 @@ struct SidebarView: View {
                 }
             }
 
-            if !model.sessions(in: model.defaultWorkspacePath).isEmpty {
-                Section("对话") { sessionList(in: model.defaultWorkspacePath) }
+            if !recent.isEmpty {
+                Section {
+                    ForEach(recent) { sessionRow($0, nested: false) }
+                } header: {
+                    Text("最近会话")
+                        .font(.headline)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("任务图") {
@@ -602,7 +617,7 @@ struct SidebarView: View {
                     }
                 }
                 .foregroundStyle(SidebarRowText.color(emphasized: active || hovered))
-                .padding(.horizontal, 8)
+                .padding(.trailing, 8)
                 .frame(minHeight: 30)
                 .contentShape(Rectangle())
             }
@@ -639,7 +654,7 @@ struct SidebarView: View {
         } else {
             let showAll = isSessionListExpanded(ws) || sessions.count <= collapsedSessionLimit
             let visible = showAll ? sessions : Array(sessions.prefix(collapsedSessionLimit))
-            ForEach(visible) { s in sessionRow(s, in: ws) }
+            ForEach(visible) { s in sessionRow(s, nested: true) }
             if sessions.count > collapsedSessionLimit {
                 sessionListToggleRow(ws, total: sessions.count, expanded: showAll)
             }
@@ -648,19 +663,19 @@ struct SidebarView: View {
 
     // Align chat titles with the workspace name after its inset, folder and spacing.
     private var chatInsets: EdgeInsets {
-        EdgeInsets(top: 1, leading: 33, bottom: 1, trailing: 8)
+        EdgeInsets(top: 1, leading: 25, bottom: 1, trailing: 8)
     }
 
     /// 会话行让内容铺满整行（悬停热区覆盖整行），缩进改由行内 padding 完成。
     private var sessionRowInsets: EdgeInsets {
-        EdgeInsets(top: 1, leading: 8, bottom: 1, trailing: 8)
+        EdgeInsets(top: 1, leading: 0, bottom: 1, trailing: 8)
     }
 
     /// 会话行缩进显示在所属工作区下面；点击其他工作区的会话会自动切过去。
     @ViewBuilder
-    private func sessionRow(_ s: SessionController, in ws: String) -> some View {
-        SessionRow(session: s, selected: model.selectedSessionID == s.id)
-            .tag(s.id)
+    private func sessionRow(_ s: SessionController, nested: Bool) -> some View {
+        SessionRow(session: s, selected: model.selectedSessionID == s.id, nested: nested)
+            .tag(SessionLocation(id: s.id, nested: nested))
             .listRowInsets(sessionRowInsets)
             .contextMenu {
                 Button("重命名") { renaming = s.id; renameText = s.record.title }
@@ -698,7 +713,7 @@ struct SidebarView: View {
                 }
             }
             .foregroundStyle(.secondary)
-            // chatInsets 已带 33pt 缩进（与会话文字起点对齐），左侧不再额外加 padding。
+            // chatInsets 已带 25pt 缩进（与会话文字起点对齐），左侧不再额外加 padding。
             .padding(.trailing, 8)
             .frame(minHeight: 24)
             .contentShape(Rectangle())
@@ -806,6 +821,7 @@ enum SidebarRowText {
 struct SessionRow: View {
     @ObservedObject var session: SessionController
     var selected: Bool = false
+    let nested: Bool
     @State private var hovered = false
 
     var body: some View {
@@ -818,7 +834,7 @@ struct SessionRow: View {
             if session.record.goal != nil { Image(systemName: "target").foregroundStyle(.orange).help("有活动目标") }
         }
         .foregroundStyle(SidebarRowText.color(emphasized: selected || hovered))
-        .padding(.leading, 25)
+        .padding(.leading, nested ? 25 : 0)
         // 铺满整行并让悬停热区覆盖整行（缩进由 padding 完成）。
         .frame(maxWidth: .infinity, minHeight: 27, alignment: .leading)
         .contentShape(Rectangle())

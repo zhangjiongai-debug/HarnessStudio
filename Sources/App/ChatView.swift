@@ -209,6 +209,9 @@ struct ChatView: View {
     @State private var showPermissionPicker = false
     @State private var showModelPicker = false
     @State private var showWorkspacePicker = false
+    @AppStorage("composer.editorHeight") private var editorHeight = 80.0
+    @GestureState private var resizeDelta: CGFloat = 0
+    @State private var resizeHovered = false
     @State private var composerHeight: CGFloat = 120
     @State private var chatGlobalFrame: CGRect = .zero
     @State private var modelButtonGlobalFrame: CGRect = .zero
@@ -577,8 +580,31 @@ struct ChatView: View {
     }
 
     /// 输入框卡片（工作区选择条在卡片外面、上方）。
+    private func clampedHeight(_ height: CGFloat) -> CGFloat {
+        min(max(44, height), max(80, chatGlobalFrame.height * 0.55))
+    }
+
+    private var resizeHandle: some View {
+        Capsule()
+            .fill(Color.secondary.opacity(resizeHovered ? 0.75 : 0.3))
+            .frame(width: 36, height: 3)
+            .frame(maxWidth: .infinity, minHeight: 12)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                resizeHovered = inside
+                if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() }
+            }
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .updating($resizeDelta) { value, delta, _ in delta = -value.translation.height }
+                .onEnded { value in
+                    editorHeight = clampedHeight(clampedHeight(editorHeight) - value.translation.height)
+                })
+            .help("上下拖动调整输入框高度")
+    }
+
     private var composerCard: some View {
         VStack(alignment: .leading, spacing: 0) {
+            resizeHandle
             if !attachments.isEmpty {
                 attachmentStrip
                     .padding(.horizontal, 12)
@@ -604,11 +630,9 @@ struct ChatView: View {
                     .scrollContentBackground(.hidden)
                     .focusEffectDisabled()
                     .focused($composerFocused)
-                    .frame(minHeight: 44, maxHeight: 160)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(height: clampedHeight(clampedHeight(editorHeight) + resizeDelta))
             }
             .padding(.horizontal, 10)
-            .padding(.top, 6)
 
             HStack(spacing: 8) {
                 composerMenu

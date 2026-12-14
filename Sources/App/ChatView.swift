@@ -248,7 +248,15 @@ struct ChatView: View {
                     .help("打开「变更与检查点」面板审阅 Diff 或一键回滚")
                 }
                 Spacer()
-                Button(showDetails ? "收起详情" : "显示详情") { showDetails.toggle() }
+                Button { showDetails.toggle() } label: {
+                    Text(showDetails ? "收起详情" : "显示详情")
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hoverFill(RoundedRectangle(cornerRadius: 7), opacity: 0.08)
             }
             .padding(.horizontal, 20).padding(.vertical, 8)
             if showDetails {

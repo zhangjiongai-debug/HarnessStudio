@@ -51,7 +51,7 @@ struct ContentView: View {
             }
             .background(
                 GeometryReader { geo in
-                    Color.clear
+                    SidebarToggleInstaller(detailWidth: geo.size.width) { toggleSidebar() }
                         .onAppear { detailWidth = geo.size.width }
                         .onChange(of: geo.size.width) { _, newValue in detailWidth = newValue }
                 }
@@ -60,7 +60,6 @@ struct ContentView: View {
         // Keep this on the split view itself. 1.0.11 only applied it on SidebarView,
         // and the system toggle (left-column gray plate) came back.
         .modifier(HideDefaultSidebarToggle())
-        .background(SidebarToggleInstaller { toggleSidebar() })
         .onReceive(NotificationCenter.default.publisher(for: .harnessToggleSidebar)) { _ in
             toggleSidebar()
         }
@@ -96,9 +95,7 @@ private struct HideDefaultSidebarToggle: ViewModifier {
     }
 }
 
-/// The one sidebar toggle: a hover-only button hosted in a leading title-bar accessory, so it sits
-/// right of the traffic lights (inside the left column when the sidebar is shown) and stays the only
-/// toggle when the sidebar is hidden.
+/// One title-bar button follows the divider, stopping just after the traffic lights.
 struct SidebarToggleButton: View {
     let action: () -> Void
 
@@ -115,17 +112,19 @@ struct SidebarToggleButton: View {
 }
 
 private struct SidebarToggleInstaller: NSViewRepresentable {
+    let detailWidth: CGFloat
     let action: () -> Void
 
     func makeNSView(context: Context) -> InstallerView { InstallerView() }
     func updateNSView(_ view: InstallerView, context: Context) {
+        view.detailWidth = detailWidth
         view.action = action
         view.install()
     }
 
     final class InstallerView: NSView {
         var action: () -> Void = {}
-        private weak var accessory: NSTitlebarAccessoryViewController?
+        var detailWidth: CGFloat = 0
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -136,21 +135,36 @@ private struct SidebarToggleInstaller: NSViewRepresentable {
             // macOS 14 cannot remove the system toggle (toolbar(removing:) is macOS 15+), so there the
             // system button stays the one toggle and no accessory is added.
             guard #available(macOS 15.0, *), let window else { return }
+            let container: NSView
+            let host: NSHostingView<SidebarToggleButton>
             if let existing = window.titlebarAccessoryViewControllers.first(where: { $0.identifier?.rawValue == SidebarToggleLayout.accessoryID }) {
-                (existing.view as? NSHostingView<SidebarToggleButton>)?.rootView = SidebarToggleButton(action: action)
-                return
+                container = existing.view
+                guard let button = container.subviews.first as? NSHostingView<SidebarToggleButton> else { return }
+                host = button
+                host.rootView = SidebarToggleButton(action: action)
+            } else {
+                host = NSHostingView(rootView: SidebarToggleButton(action: action))
+                host.frame = NSRect(origin: .zero, size: host.fittingSize)
+                container = NSView(frame: host.frame)
+                host.autoresizingMask = [.minXMargin, .minYMargin, .maxYMargin]
+                container.addSubview(host)
+                let controller = NSTitlebarAccessoryViewController()
+                controller.identifier = NSUserInterfaceItemIdentifier(SidebarToggleLayout.accessoryID)
+                controller.layoutAttribute = .leading
+                controller.view = container
+                window.addTitlebarAccessoryViewController(controller)
             }
-            let host = NSHostingView(rootView: SidebarToggleButton(action: action))
-            host.frame = NSRect(origin: .zero, size: host.fittingSize)
-            let controller = NSTitlebarAccessoryViewController()
-            controller.identifier = NSUserInterfaceItemIdentifier(SidebarToggleLayout.accessoryID)
-            controller.layoutAttribute = .leading
-            controller.view = host
-            window.addTitlebarAccessoryViewController(controller)
-            accessory = controller
-            // The unified toolbar can overlap the leading accessory and take its clicks.
-            DispatchQueue.main.async { [weak host] in
-                guard let host, let frame = host.window?.contentView?.superview else { return }
+            // AppKit determines the leading edge after laying out the traffic lights.
+            DispatchQueue.main.async { [weak self, weak container, weak host] in
+                guard let self, let container, let host, let content = container.window?.contentView else { return }
+                let leading = container.convert(container.bounds, to: nil).minX
+                let dividerX = content.convert(content.bounds, to: nil).maxX - self.detailWidth
+                let width = max(host.frame.width, dividerX - leading - 8)
+                if container.frame.width != width {
+                    container.setFrameSize(NSSize(width: width, height: container.frame.height))
+                }
+                // The unified toolbar can overlap the leading accessory and take its clicks.
+                guard let frame = host.window?.contentView?.superview else { return }
                 let center = host.convert(NSPoint(x: host.bounds.midX, y: host.bounds.midY), to: frame)
                 guard let hit = frame.hitTest(center), hit !== host, !hit.isDescendant(of: host) else { return }
                 var child: NSView = host

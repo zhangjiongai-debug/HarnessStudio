@@ -461,45 +461,29 @@ struct SidebarView: View {
                     }
                 }
             } header: {
-                SidebarHoverAction(symbol: "plus", title: "新建工作区", action: {
+                SidebarSectionHeader(title: "工作区", expanded: $workspacesExpanded) {
                     model.showNewWorkspaceSheet = true
-                }) { _ in
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            workspacesExpanded.toggle()
-                        }
-                    } label: {
-                        Text("工作区")
-                            .font(.headline)
-                            .foregroundStyle(.secondary)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    Spacer(minLength: 4)
                 }
             }
 
             if !recent.isEmpty {
                 Section {
-                    let visible = recentExpanded ? recent : Array(recent.prefix(recentLimit))
-                    ForEach(visible) { sessionRow($0, nested: false) }
-                    if recent.count > recentLimit {
-                        sessionListToggleRow(total: recent.count, expanded: recentExpanded, insets: sessionRowInsets) {
-                            recentExpanded.toggle()
+                    if recentSectionExpanded {
+                        let visible = showAllRecent ? recent : Array(recent.prefix(recentLimit))
+                        ForEach(visible) { sessionRow($0, nested: false) }
+                        if recent.count > recentLimit {
+                            sessionListToggleRow(total: recent.count, expanded: showAllRecent, insets: sessionRowInsets) {
+                                showAllRecent.toggle()
+                            }
                         }
                     }
                 } header: {
-                    Text("最近会话")
-                        .font(.headline)
-                        .foregroundStyle(.secondary)
+                    SidebarSectionHeader(title: "最近会话", expanded: $recentSectionExpanded)
                 }
             }
 
             Section("任务图") {
                 let tasks = model.harness.tasks.list()
-                if tasks.isEmpty {
-                    Text("暂无任务").foregroundStyle(.secondary).font(.caption)
-                }
                 ForEach(tasks) { t in
                     HStack(spacing: 6) {
                         TaskStatusIcon(status: t.status)
@@ -579,7 +563,8 @@ struct SidebarView: View {
         }
     }
 
-    @State private var recentExpanded = false
+    @State private var recentSectionExpanded = true
+    @State private var showAllRecent = false
     private let recentLimit = 10
 
     @ViewBuilder
@@ -860,5 +845,41 @@ struct TaskStatusIcon: View {
         case "in_progress": Image(systemName: "circle.lefthalf.filled").foregroundStyle(.blue)
         default: Image(systemName: "circle").foregroundStyle(.secondary)
         }
+    }
+}
+
+private struct SidebarSectionHeader: View {
+    let title: String
+    @Binding var expanded: Bool
+    var addWorkspace: (() -> Void)? = nil
+    @State private var hovered = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+            } label: {
+                Text(title)
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 6)
+                    .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityValue(expanded ? "已展开" : "已折叠")
+            if let addWorkspace, hovered {
+                Button(action: addWorkspace) {
+                    Image(systemName: "plus")
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .help("新建工作区")
+                .accessibilityLabel("新建工作区")
+            }
+        }
+        .buttonStyle(.plain)
+        .background(Color.primary.opacity(hovered ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 5))
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
     }
 }

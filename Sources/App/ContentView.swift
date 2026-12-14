@@ -481,7 +481,13 @@ struct SidebarView: View {
 
             if !recent.isEmpty {
                 Section {
-                    ForEach(recent) { sessionRow($0, nested: false) }
+                    let visible = recentExpanded ? recent : Array(recent.prefix(recentLimit))
+                    ForEach(visible) { sessionRow($0, nested: false) }
+                    if recent.count > recentLimit {
+                        sessionListToggleRow(total: recent.count, expanded: recentExpanded, insets: sessionRowInsets) {
+                            recentExpanded.toggle()
+                        }
+                    }
                 } header: {
                     Text("最近会话")
                         .font(.headline)
@@ -573,6 +579,9 @@ struct SidebarView: View {
         }
     }
 
+    @State private var recentExpanded = false
+    private let recentLimit = 10
+
     @ViewBuilder
     private func workspaceRow(_ ws: String) -> some View {
         let active = ws == model.config.workspacePath
@@ -656,7 +665,9 @@ struct SidebarView: View {
             let visible = showAll ? sessions : Array(sessions.prefix(collapsedSessionLimit))
             ForEach(visible) { s in sessionRow(s, nested: true) }
             if sessions.count > collapsedSessionLimit {
-                sessionListToggleRow(ws, total: sessions.count, expanded: showAll)
+                sessionListToggleRow(total: sessions.count, expanded: showAll, insets: chatInsets) {
+                    setSessionListExpanded(!showAll, for: ws)
+                }
             }
         }
     }
@@ -687,10 +698,10 @@ struct SidebarView: View {
 
     /// 「…」/「收起」行：折叠时只显示深灰底的省略号，展开后显示「收起」。
     @ViewBuilder
-    private func sessionListToggleRow(_ ws: String, total: Int, expanded: Bool) -> some View {
+    private func sessionListToggleRow(total: Int, expanded: Bool, insets: EdgeInsets, toggle: @escaping () -> Void) -> some View {
         Button {
             withAnimation(.easeInOut(duration: 0.15)) {
-                setSessionListExpanded(!expanded, for: ws)
+                toggle()
             }
         } label: {
             HStack(spacing: 5) {
@@ -713,13 +724,12 @@ struct SidebarView: View {
                 }
             }
             .foregroundStyle(.secondary)
-            // chatInsets 已带 25pt 缩进（与会话文字起点对齐），左侧不再额外加 padding。
             .padding(.trailing, 8)
             .frame(minHeight: 24)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowInsets(chatInsets)
+        .listRowInsets(insets)
         .help(expanded ? "收起会话列表" : "显示全部 \(total) 个会话")
     }
 }

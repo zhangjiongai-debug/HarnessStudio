@@ -423,7 +423,7 @@ struct SidebarView: View {
         List(selection: $model.selectedSessionID) {
             // 新建会话放在左栏最上方，工作区列表整体下移。
             Section {
-                Button { model.newSessionAwaitingWorkspace() } label: {
+                Button { model.newSession() } label: {
                     // Label 的图标会被 accentColor 染成蓝色；改用显式 HStack，
                     // 与其他侧栏行图标保持同一灰白色。
                     HStack(spacing: 8) {
@@ -444,25 +444,10 @@ struct SidebarView: View {
 
             Section {
                 if workspacesExpanded {
-                    ForEach(model.config.workspaces, id: \.self) { ws in
+                    ForEach(model.visibleWorkspaces, id: \.self) { ws in
                         workspaceRow(ws)
                         if isExpanded(ws) {
-                            let sessions = model.sessions(in: ws)
-                            if sessions.isEmpty {
-                                Text("暂无聊天")
-                                    .foregroundStyle(.tertiary)
-                                    .frame(minHeight: 27)
-                                    .listRowInsets(chatInsets)
-                            } else {
-                                let showAll = isSessionListExpanded(ws) || sessions.count <= collapsedSessionLimit
-                                let visible = showAll ? sessions : Array(sessions.prefix(collapsedSessionLimit))
-                                ForEach(visible) { s in
-                                    sessionRow(s, in: ws)
-                                }
-                                if sessions.count > collapsedSessionLimit {
-                                    sessionListToggleRow(ws, total: sessions.count, expanded: showAll)
-                                }
-                            }
+                            sessionList(in: ws)
                         }
                     }
                 }
@@ -483,6 +468,10 @@ struct SidebarView: View {
                     .buttonStyle(.plain)
                     Spacer(minLength: 4)
                 }
+            }
+
+            if !model.sessions(in: model.defaultWorkspacePath).isEmpty {
+                Section("对话") { sessionList(in: model.defaultWorkspacePath) }
             }
 
             Section("任务图") {
@@ -638,6 +627,21 @@ struct SidebarView: View {
                 let managed = model.isManagedWorkspace(ws)
                 Button(managed ? "移到废纸篓…" : "从列表移除…", role: .destructive) { trashingWorkspace = ws }
                     .disabled(busy)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sessionList(in ws: String) -> some View {
+        let sessions = model.sessions(in: ws)
+        if sessions.isEmpty {
+            Text("暂无聊天").foregroundStyle(.tertiary).frame(minHeight: 27).listRowInsets(chatInsets)
+        } else {
+            let showAll = isSessionListExpanded(ws) || sessions.count <= collapsedSessionLimit
+            let visible = showAll ? sessions : Array(sessions.prefix(collapsedSessionLimit))
+            ForEach(visible) { s in sessionRow(s, in: ws) }
+            if sessions.count > collapsedSessionLimit {
+                sessionListToggleRow(ws, total: sessions.count, expanded: showAll)
             }
         }
     }

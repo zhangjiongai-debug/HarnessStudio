@@ -342,14 +342,14 @@ struct ChatView: View {
                     .contentShape(Rectangle())
                     .onTapGesture { showWorkspacePicker = false }
                 ComposerWorkspacePopover(
-                    selectedWorkspace: session.isWorkspaceAssigned ? session.workspacePath : nil,
+                    selectedWorkspace: model.isDefaultWorkspace(session.workspacePath) ? nil : session.workspacePath,
                     onSelect: { ws in
                         showWorkspacePicker = false
                         _ = model.assign(workspacePath: ws, to: session)
                     },
                     onCreateWorkspace: {
                         showWorkspacePicker = false
-                        if !session.isWorkspaceAssigned {
+                        if model.isDefaultWorkspace(session.workspacePath) {
                             model.pendingWorkspaceSessionID = session.id
                         }
                         model.showNewWorkspaceSheet = true
@@ -482,7 +482,9 @@ struct ChatView: View {
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("HarnessStudio").font(.largeTitle.bold())
-            Text("工作区：\(session.isWorkspaceAssigned ? session.workspacePath : "未选择（请点击输入框上方的「选择工作区」）")").foregroundStyle(.secondary)
+            if !model.isDefaultWorkspace(session.workspacePath) {
+                Text("工作区：\(session.workspacePath)").foregroundStyle(.secondary)
+            }
             Text("直接输入任务即可。可用命令：").foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 4) {
                 Text("/goal <完成条件>　设定目标，由独立评估器判断是否完成")
@@ -569,8 +571,6 @@ struct ChatView: View {
             slashMenu.onExecute = { runSlashCommand($0) }
             slashMenu.sync(for: input)
             installPasteMonitor()
-            // 新会话尚未选择工作区时，自动弹出工作区列表提醒用户先选择。
-            if !session.isWorkspaceAssigned { showWorkspacePicker = true }
         }
         .onChange(of: input) { _, newValue in slashMenu.sync(for: newValue) }
         .onDisappear { removePasteMonitor() }
@@ -647,7 +647,7 @@ struct ChatView: View {
 
     /// 输入框上方的工作区选择条：显示当前会话的工作区，点开后向上弹出工作区列表。
     private var workspaceBar: some View {
-        let assigned = session.isWorkspaceAssigned
+        let assigned = !model.isDefaultWorkspace(session.workspacePath)
         let name = assigned ? URL(fileURLWithPath: session.workspacePath).lastPathComponent : "选择工作区"
         return HStack(spacing: 8) {
             Button {
@@ -664,31 +664,21 @@ struct ChatView: View {
                         .truncationMode(.middle)
                     Image(systemName: "chevron.up")
                         .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(assigned ? Color.secondary : Color.orange.opacity(0.8))
+                        .foregroundStyle(Color.secondary)
                 }
-                .foregroundStyle(assigned ? Color.primary : Color.orange)
+                .foregroundStyle(assigned ? Color.primary : Color.secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(
-                    Capsule().fill(assigned ? Color.primary.opacity(0.06) : Color.orange.opacity(0.12))
-                )
-                .overlay(
-                    Capsule().strokeBorder(assigned ? Color.clear : Color.orange.opacity(0.35))
+                    Capsule().fill(Color.primary.opacity(0.06))
                 )
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .layoutPriority(1)
-            .help(assigned ? "工作区：\(session.workspacePath)\n点击切换" : "请先选择工作区")
+            .help(assigned ? "工作区：\(session.workspacePath)\n点击切换" : "选择工作区（可选）")
             .accessibilityIdentifier("composer-workspace-button")
 
-            if !assigned {
-                Text("发送前需先选择工作区")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
             Spacer(minLength: 8)
             usageSummary
         }
@@ -937,10 +927,6 @@ struct ChatView: View {
     }
 
     private func submit() {
-        guard session.isWorkspaceAssigned else {
-            showWorkspacePicker = true
-            return
-        }
         _ = submit(input, images: attachments)
     }
 
@@ -955,10 +941,6 @@ struct ChatView: View {
     /// Menu selection runs complete commands immediately. The one exception is
     /// /goal, which fills the template so the goal condition can be typed first.
     private func runSlashCommand(_ command: SlashCommand) {
-        guard session.isWorkspaceAssigned else {
-            showWorkspacePicker = true
-            return
-        }
         guard !command.needsArgument else {
             input = command.insertion
             composerFocused = true
@@ -1219,8 +1201,8 @@ struct ComposerWorkspacePopover: View {
 
     private var filteredWorkspaces: [String] {
         let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !keyword.isEmpty else { return model.config.workspaces }
-        return model.config.workspaces.filter {
+        guard !keyword.isEmpty else { return model.visibleWorkspaces }
+        return model.visibleWorkspaces.filter {
             URL(fileURLWithPath: $0).lastPathComponent.localizedCaseInsensitiveContains(keyword)
                 || $0.localizedCaseInsensitiveContains(keyword)
         }
@@ -2113,7 +2095,7 @@ struct ApprovalCard: View {
                         .background(Capsule().fill(Color.orange.opacity(0.16)))
                 }
                 Spacer()
-                let source = (!r.workspacePath.isEmpty && model.config.workspaces.count > 1)
+                let source = (!r.workspacePath.isEmpty && !model.isDefaultWorkspace(r.workspacePath) && model.config.workspaces.count > 1)
                     ? "\(URL(fileURLWithPath: r.workspacePath).lastPathComponent) · \(r.agentName)"
                     : r.agentName
                 Text("来自 \(source)").font(.caption).foregroundStyle(.secondary)

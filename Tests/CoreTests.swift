@@ -3675,5 +3675,55 @@ extension CoreTests {
         )
         check(policyWithAllowedRoot.evaluate(tool: "edit_file", input: ["path": .string(extFile.path)], cwd: managedWSRoot, mutating: true) == .allow,
               "Token fix D4: PermissionPolicy allows file tools inside configured sandboxAllowedWritePaths")
+        // Voice transcription (DashScope qwen-audio-3.1-asr-flash)
+        let voiceBodyData = (try? VoiceASR.requestBody(audio: Data([1, 2, 3]), context: ["上下文一", "上下文二"])) ?? Data()
+        let voiceBody = (try? JSONSerialization.jsonObject(with: voiceBodyData)) as? [String: Any] ?? [:]
+        let voiceMessages = (voiceBody["input"] as? [String: Any])?["messages"] as? [[String: Any]] ?? []
+        let voiceParams = voiceBody["parameters"] as? [String: Any] ?? [:]
+        let voiceFirst = (voiceMessages.first?["content"] as? [[String: Any]])?.first
+        let voiceLast = (voiceMessages.last?["content"] as? [[String: Any]])?.first
+        check(voiceBody["model"] as? String == VoiceASR.model && voiceMessages.count == 3
+              && voiceFirst?["type"] as? String == "input_text" && voiceFirst?["text"] as? String == "上下文一"
+              && voiceLast?["type"] as? String == "input_audio"
+              && ((voiceLast?["input_audio"] as? [String: Any])?["data"] as? String)?.hasPrefix("data:audio/wav;base64,") == true
+              && voiceParams["disfluency_removal_enabled"] as? Bool == true && voiceParams["format"] as? String == "wav",
+              "Voice: request carries context input_text turns before input_audio and native disfluency removal")
+        check(VoiceASR.endpoint(host: "ws-x.cn-beijing.maas.aliyuncs.com")?.absoluteString == "https://ws-x.cn-beijing.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation",
+              "Voice: DashScope multimodal-generation endpoint")
+        func voiceText(_ json: String) -> String? { VoiceASR.parseText(Data(json.utf8)) }
+        check(voiceText(#"{"text":"你好。","output":{"sentence":{"text":"别的"}}}"#) == "你好。"
+              && voiceText(#"{"output":{"sentence":{"text":" 你好。 "}}}"#) == "你好。"
+              && voiceText(#"{"output":{"choices":[{"message":{"content":[{"text":"你好"},{"text":"世界"}]}}]}}"#) == "你好世界"
+              && voiceText(#"{"choices":[{"message":{"content":"你好"}}]}"#) == "你好"
+              && voiceText(#"{"text":"  "}"#) == nil && voiceText("not json") == nil,
+              "Voice: response parser accepts the DashScope and compatible shapes")
+        check(VoiceASR.errorMessage(Data(#"{"code":"InvalidParameter","message":"bad audio"}"#.utf8)) == "bad audio"
+              && VoiceASR.errorMessage(Data(#"{"error":{"message":"nope"}}"#.utf8)) == "nope"
+              && VoiceASR.errorMessage(Data(#"{"text":"ok"}"#.utf8)) == nil,
+              "Voice: error bodies are surfaced")
+        let longSnippet = String(repeating: "甲", count: 900)
+        let paragraphs: [String] = (0..<10).map { n in "段落\(n)甲乙丙" }
+        let ctx = VoiceASR.contextMessages(
+            primary: ["选中  的\n文字", "选中 的 文字", "标题", longSnippet, "第四条"],
+            secondary: ["x"] + paragraphs)
+        check(ctx.count >= 4 && ctx.count <= 5 && ctx[0] == "选中 的 文字" && ctx[1] == "标题"
+              && ctx[2].count == 400 && ctx.allSatisfy { $0.count <= 400 } && ctx.filter { $0 == "选中 的 文字" }.count == 1
+              && ctx.dropFirst(3).joined(separator: " ").contains("第四条"),
+              "Voice: context is deduped, whitespace-collapsed, priority-ordered and capped at 5 x 400 characters")
+        func pcmWAV(_ samples: [Int16]) -> Data {
+            var d = Data("RIFF".utf8)
+            func le32(_ v: Int) -> [UInt8] { [UInt8(v & 255), UInt8(v >> 8 & 255), UInt8(v >> 16 & 255), UInt8(v >> 24 & 255)] }
+            d.append(contentsOf: le32(36 + 28 + samples.count * 2)); d.append(Data("WAVE".utf8))
+            d.append(Data("JUNK".utf8)); d.append(contentsOf: le32(28)); d.append(Data(count: 28))
+            d.append(Data("fmt ".utf8)); d.append(contentsOf: le32(16)); d.append(contentsOf: [1, 0, 1, 0] + le32(16000) + le32(32000) + [2, 0, 16, 0])
+            d.append(Data("data".utf8)); d.append(contentsOf: le32(samples.count * 2))
+            for s in samples { let u = UInt16(bitPattern: s); d.append(contentsOf: [UInt8(u & 255), UInt8(u >> 8)]) }
+            return d
+        }
+        check(VoiceASR.isSilent(wav: pcmWAV([Int16](repeating: 0, count: 1600)))
+              && VoiceASR.isSilent(wav: pcmWAV([3, -4, 5, 0]))
+              && !VoiceASR.isSilent(wav: pcmWAV([0, 0, 900, 0]))
+              && !VoiceASR.isSilent(wav: Data("garbage".utf8)),
+              "Voice: pure-silence recordings are detected (JUNK chunk tolerated)")
     }
 }

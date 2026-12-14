@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        FrontAppTracker.shared.start()
         NSApp.activate(ignoringOtherApps: true)
     }
 

@@ -642,7 +642,10 @@ struct ChatView: View {
                     ChatGPTQuotaBadge(id: profile.id).id(profile.id)
                 }
                 modelButton
-                VoiceInputButton { text in
+                VoiceInputButton(localContext: {
+                    (draft: input,
+                     recent: session.record.messages.last(where: { $0.role == .assistant && !$0.text.isEmpty })?.text ?? "")
+                }) { text in
                     if let last = input.last, !last.isWhitespace { input += " " }
                     input += text
                     composerFocused = true

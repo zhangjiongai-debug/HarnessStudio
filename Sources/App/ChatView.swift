@@ -741,7 +741,8 @@ struct ChatView: View {
             let mem = session.record.usageHistory.filter { $0.category == .memory }.reduce(TokenUsage()) { $0 + $1.usage }
             let cmp = session.record.usageHistory.filter { $0.category == .compaction }.reduce(TokenUsage()) { $0 + $1.usage }
             let title = session.record.usageHistory.filter { $0.category == .title }.reduce(TokenUsage()) { $0 + $1.usage }
-            helpLines.append("辅助调用：记忆 \(mem.input)/\(mem.output) · 压缩 \(cmp.input)/\(cmp.output) · 标题 \(title.input)/\(title.output)")
+            let wf = session.record.usageHistory.filter { $0.category == .workflow }.reduce(TokenUsage()) { $0 + $1.usage }
+            helpLines.append("辅助调用：记忆 \(mem.input)/\(mem.output) · 压缩 \(cmp.input)/\(cmp.output) · 标题 \(title.input)/\(title.output)" + (wf.total > 0 ? " · 工作流 \(wf.input)/\(wf.output)" : ""))
         }
         if let m = session.record.lastModel, !m.isEmpty {
             let p = session.record.lastProvider.map { "\($0) · " } ?? ""

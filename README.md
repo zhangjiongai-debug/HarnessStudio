@@ -74,7 +74,7 @@ Sparkle 的 **EdDSA 私钥只存在仓库的 GitHub Actions 密钥 `SPARKLE_PRIV
 | s13 | 团队 | 常驻队友、邮箱、自动认领可开始的任务、任务绑定工作树（git worktree，非仓库时用独立目录）、停止请求、计划审批协议（`request_plan` / `submit_plan` / `review_plan`，未批准前队友不能改文件或执行命令，团队/审批面板里可批准或驳回）|
 | s14 | MCP | stdio JSON-RPC 客户端（initialize / tools/list 分页 / tools/call），工具以 `mcp__服务__工具` 并入同一工具池；`connect_mcp` |
 | s15 | 统一外壳 | `Harness` 持有所有机制，一个主循环 |
-| s16 | 工作流 | `workflows/*.json`（阶段、并行、forEach 扇出、模板），日志 `.runtime/*.journal.jsonl`，按断点续跑；内置 review-changes |
+| s16 | 工作流 | `workflows/*.json`（阶段、并行、forEach 扇出、模板），日志 `.runtime/*.journal.jsonl`，按断点续跑；参数缺失/截断/超长会明确报错，中断的运行可续跑 |
 | s17 | 目标循环 | `/goal 条件`，独立无工具评估器在每次停下时判断；未达成继续，不可能或达上限时停 |
 
 ## 数据位置

@@ -421,7 +421,12 @@ extension ModelProvider {
         return (r.text, r.usage)
     }
 
-    /// One-shot tool-free completion used by memory, compaction, evaluator and workflows.
+    /// One-shot tool-free completion returning the full response (text, usage and stop reason).
+    func askDetailed(system: String, prompt: String, maxTokens: Int = 2000) async throws -> ModelResponse {
+        try await complete(ModelRequest(system: system, messages: [.user(prompt)], tools: [], maxTokens: maxTokens, temperature: nil), onDelta: nil)
+    }
+
+    /// One-shot tool-free completion used by memory, compaction and the evaluator.
     func ask(system: String, prompt: String, maxTokens: Int = 2000) async throws -> String {
         try await askWithUsage(system: system, prompt: prompt, maxTokens: maxTokens).text
     }

@@ -189,9 +189,14 @@ final class Harness {
             return text
         }
         memory.onEvent = { [weak self] t in self?.log("记忆", t) }
-        workflows.agent = { [weak self] prompt in
-            guard let p = self?.provider else { throw ProviderError.notConfigured("no model") }
-            return try await p.ask(system: "Host OS: macOS. This workflow agent only responds to its supplied step; it has no direct shell or file tools.", prompt: prompt, maxTokens: 4000)
+        workflows.agent = { [weak self] prompt, maxTokens in
+            guard let self, let p = self.provider else { throw ProviderError.notConfigured("no model") }
+            let r = try await p.askDetailed(system: "Host OS: macOS. This workflow agent only responds to its supplied step; it has no direct shell or file tools. Reply in the language of the step instructions.", prompt: prompt, maxTokens: maxTokens)
+            if r.usage.total > 0 {
+                self.onAuxiliaryUsage?(UsageEntry(category: .workflow, providerName: p.providerDisplayName, model: p.modelIdentifier, usage: r.usage))
+            }
+            if r.stopReason == .maxTokens { throw WorkflowStepTruncated(maxTokens: maxTokens) }
+            return r.text
         }
         let changed: () -> Void = { [weak self] in self?.onStateChange?() }
         checkpoints.onChange = changed
@@ -621,7 +626,12 @@ final class Harness {
             if !unconnected.isEmpty { parts.append("MCP servers configured but not connected: \(unconnected.joined(separator: ", ")). Call connect_mcp before using one.") }
             if optionalEnabled.contains(.workflow) {
                 let wf = workflows.definitions
-                if !wf.isEmpty { parts.append("Saved workflows (run with the Workflow tool):\n" + wf.map { "- \($0.name): \($0.description)" }.joined(separator: "\n")) }
+                if !wf.isEmpty {
+                    parts.append("Saved workflows (run with the Workflow tool; pass the listed args as a JSON object — steps cannot read files, so put any needed content, e.g. a diff, into args):\n" + wf.map { d in
+                        let req = WorkflowRuntime.requiredArgs(d)
+                        return "- \(d.name): \(d.description)" + (req.isEmpty ? " (no args)" : " (args: \(req.joined(separator: ", ")))")
+                    }.joined(separator: "\n"))
+                }
             }
             if settings.memoryEnabled {
                 let catalog = memory.readCompactCatalog(maxChars: 1200)

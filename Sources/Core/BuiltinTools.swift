@@ -410,9 +410,9 @@ extension Harness {
         }
 
         // s16 workflows
-        r.register("Workflow", "Run a saved workflow by name. Pass input in args. Use resume_from_run_id to resume a failed run.",
+        r.register("Workflow", "Run a saved workflow (workflows/*.json) by name. args must be a JSON object holding the parameters listed for that workflow in the system prompt; a missing required one fails with an error that names it. Each step is a tool-free model call that cannot read files, so put any content it needs (e.g. the diff text) in args. To resume a failed run pass resume_from_run_id (omit args to reuse the original ones). It does not modify project files; it only writes run logs under .runtime/.",
                    schema: Schema.object(["name": Schema.string(), "args": Schema.object([:]), "resume_from_run_id": Schema.string()], required: ["name"]),
-                   category: .workflow, mutating: true) { [weak self] input, _ in
+                   category: .workflow, mutating: false) { [weak self] input, _ in
             guard let self else { return "Error" }
             return try await self.workflows.run(name: input["name"]?.stringValue ?? "", args: input["args"] ?? .object([:]),
                                                 resumeFrom: input["resume_from_run_id"]?.stringValue)

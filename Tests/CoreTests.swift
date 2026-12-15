@@ -242,11 +242,15 @@ struct CoreTests {
         let h = Harness(workspace: ws, extraSkillDirs: [skill.deletingLastPathComponent().deletingLastPathComponent()], chatOnly: true)
         let runner = AgentRunner(id: UUID(), harness: h, config: RunnerConfig(), messages: [])
         check(h.registry.tools.isEmpty && h.toolSpecs(for: runner).isEmpty, "Chat only: no executable or advertised tools")
-        check(h.skills.all.isEmpty && h.workflows.definitions.isEmpty, "Chat only: no local/global skills or builtin workflows")
+        check(h.skills.all.isEmpty && h.workflows.definitions.isEmpty, "Chat only: no local/global skills or workflows")
         let prompt = h.systemPrompt(for: runner, relevantMemories: "private-memory")
         check(!prompt.contains("private-") && !prompt.contains(ws.path), "Chat only: no project or memory injection")
+        let wfDir = ws.appendingPathComponent("workflows")
+        try? FileManager.default.createDirectory(at: wfDir, withIntermediateDirectories: true)
+        try? "{\"name\":\"demo\",\"description\":\"d\",\"phases\":[{\"name\":\"P\",\"steps\":[{\"label\":\"s\",\"prompt\":\"hi\"}]}]}".write(to: wfDir.appendingPathComponent("demo.json"), atomically: true, encoding: .utf8)
         let bound = Harness(workspace: ws)
         check(!bound.registry.tools.isEmpty && !bound.skills.all.isEmpty && !bound.workflows.definitions.isEmpty, "Workspace restores resources")
+        check(Harness(workspace: ws, chatOnly: true).workflows.definitions.isEmpty, "Chat only: workflow files are not loaded")
     }
 
     static func main() async {
@@ -1512,9 +1516,16 @@ struct CoreTests {
     static func testWorkflowRunAndResume() async {
         let ws = tempWorkspace("wf")
         let rt = WorkflowRuntime(store: ws.appendingPathComponent(".runtime"), workflowsDir: ws.appendingPathComponent("workflows"))
+        check(rt.definitions.isEmpty && rt.issues.isEmpty, "Workflow: workspaces start with no workflows")
+        let audit = WorkflowDefinition(name: "audit", description: "audit", phases: [
+            WorkflowPhase(name: "Review", parallel: true, steps: ["a", "b", "c", "d"].map { WorkflowStep(label: "audit:\($0)", prompt: "Review \($0)\n\n{{args.changes}}") }),
+            WorkflowPhase(name: "Verify", parallel: false, steps: [WorkflowStep(label: "verify", prompt: "Adversarially verify\n\n{{args.changes}}\n\n{{phases.Review}}")]),
+        ], output: "{{steps.verify}}")
+        do { try rt.save(audit) } catch { check(false, "Workflow: save threw \(error)") }
+        check(rt.definitions.map(\.name) == ["audit"] && WorkflowRuntime.requiredArgs(audit) == ["changes"], "Workflow: saved definition lists required args")
         var agentCalls = 0
         var failVerify = true
-        rt.agent = { prompt in
+        rt.agent = { prompt, _ in
             agentCalls += 1
             if prompt.hasPrefix("Adversarially") {
                 if failVerify { throw ToolError("boom") }
@@ -1523,28 +1534,138 @@ struct CoreTests {
             return "finding"
         }
         var runId = ""
-        do { _ = try await rt.run(name: "review-changes", args: ["changes": "code"]); check(false, "Workflow: failure expected") } catch {
+        do { _ = try await rt.run(name: "audit", args: ["changes": "code"]); check(false, "Workflow: failure expected") } catch {
             let msg = error.localizedDescription
-            if let r = msg.range(of: #"wf_review-changes_[0-9a-f]{16}"#, options: .regularExpression) { runId = String(msg[r]) }
+            if let r = msg.range(of: #"wf_audit_[0-9a-f]{16}"#, options: .regularExpression) { runId = String(msg[r]) }
             check(!runId.isEmpty, "Workflow: failure reports a resumable runId")
         }
         check(agentCalls == 5, "Workflow: 4 parallel audits + 1 verify attempted (\(agentCalls))")
         failVerify = false
         agentCalls = 0
+        // A crash mid-write leaves a torn last journal line; resume must still work.
+        if let fh = FileHandle(forWritingAtPath: ws.appendingPathComponent(".runtime/\(runId).journal.jsonl").path) {
+            fh.seekToEndOfFile(); fh.write(Data("{\"key\":\"agent-torn".utf8)); try? fh.close()
+        }
         do {
-            let out = try await rt.run(name: "review-changes", resumeFrom: runId)
+            // No args on resume: the original run's args are reused, so the cache keys still match.
+            let out = try await rt.run(name: "audit", resumeFrom: runId)
             check(agentCalls == 1, "Workflow: resume replays journaled steps (\(agentCalls) new call)")
             check(out.contains("VERIFIED") && out.contains("\"cached\" : 4"), "Workflow: resumed result")
         } catch { check(false, "Workflow resume threw \(error)") }
-        // custom workflow with forEach
+        do { _ = try await rt.run(name: "audit", args: ["changes": "other"], resumeFrom: "wf_nope_0123456789abcdef"); check(false, "Workflow: foreign runId rejected") } catch {
+            check(true, "Workflow: resume with another workflow's runId is rejected")
+        }
+
+        // Args validation
+        agentCalls = 0
+        rt.agent = { _, _ in agentCalls += 1; return "ok" }
+        do { _ = try await rt.run(name: "audit"); check(false, "Workflow: missing args expected") } catch {
+            check(error.localizedDescription.contains("缺少必填参数：changes") && agentCalls == 0, "Workflow: missing arg is named and nothing runs")
+        }
+        do { _ = try await rt.run(name: "audit", args: ["change": "typo"]); check(false, "Workflow: misnamed args expected") } catch {
+            check(error.localizedDescription.contains("changes"), "Workflow: misnamed arg lists the needed one")
+        }
+        do { _ = try await rt.run(name: "audit", args: ["changes": "  "]); check(false, "Workflow: blank arg expected") } catch {
+            check(agentCalls == 0, "Workflow: blank required arg is rejected")
+        }
+        do { _ = try await rt.run(name: "audit", args: .array([.string("x")])); check(false, "Workflow: array args expected") } catch {
+            check(error.localizedDescription.contains("JSON 对象") && agentCalls == 0, "Workflow: non-object args are rejected, not replaced with {}")
+        }
+        do {
+            let out = try await rt.run(name: "audit", args: .string("{\"changes\": \"from text\"}"))
+            check(out.contains("completed"), "Workflow: object args given as JSON text are accepted")
+        } catch { check(false, "Workflow: text args threw \(error)") }
+        do { _ = try await rt.run(name: "nope"); check(false, "Workflow: unknown name expected") } catch {
+            check(error.localizedDescription.contains("audit"), "Workflow: unknown workflow lists the available ones")
+        }
+
+        // Size guard
+        rt.maxPromptChars = 200
+        do { _ = try await rt.run(name: "audit", args: ["changes": .string(String(repeating: "x", count: 500))]); check(false, "Workflow: oversized expected") } catch {
+            check(error.localizedDescription.contains("上限"), "Workflow: oversized input fails with a clear error")
+        }
+        rt.maxPromptChars = 100_000
+
+        // Truncated and empty step output
+        rt.agent = { _, _ in throw WorkflowStepTruncated(maxTokens: 4000) }
+        do { _ = try await rt.run(name: "audit", args: ["changes": "c"]); check(false, "Workflow: truncation expected") } catch {
+            check(error.localizedDescription.contains("截断") && error.localizedDescription.contains("resume_from_run_id"), "Workflow: truncated step output fails the run")
+        }
+        rt.agent = { _, _ in "   " }
+        do { _ = try await rt.run(name: "audit", args: ["changes": "c"]); check(false, "Workflow: empty output expected") } catch {
+            check(error.localizedDescription.contains("空内容"), "Workflow: empty step output fails the run")
+        }
+
+        // Finished siblings are journaled even when another step in the batch fails.
+        let sib = WorkflowDefinition(name: "sib", description: "s", phases: [
+            WorkflowPhase(name: "P", parallel: true, steps: ["S1", "S2", "S3"].map { WorkflowStep(label: $0, prompt: $0) }),
+        ])
+        try? rt.save(sib)
+        var failS2 = true
+        agentCalls = 0
+        rt.agent = { p, _ in agentCalls += 1; if p == "S2" && failS2 { throw ToolError("flaky") }; return "r-\(p)" }
+        var sibId = ""
+        do { _ = try await rt.run(name: "sib"); check(false, "Workflow: sibling failure expected") } catch {
+            if let r = error.localizedDescription.range(of: #"wf_sib_[0-9a-f]{16}"#, options: .regularExpression) { sibId = String(error.localizedDescription[r]) }
+        }
+        failS2 = false
+        agentCalls = 0
+        let sibOut = (try? await rt.run(name: "sib", resumeFrom: sibId)) ?? ""
+        check(agentCalls == 1 && sibOut.contains("r-S3"), "Workflow: resume reruns only the failed step (\(agentCalls) call)")
+
+        // forEach fan-out
         let def = WorkflowDefinition(name: "fan", description: "fan out", phases: [
             WorkflowPhase(name: "List", parallel: false, steps: [WorkflowStep(label: "list", prompt: "LIST")]),
             WorkflowPhase(name: "Each", parallel: true, forEach: "steps.list", steps: [WorkflowStep(label: "do", prompt: "DO {{item}}")]),
         ], output: "{{phases.Each}}")
         try? rt.save(def)
-        rt.agent = { p in p == "LIST" ? "[\"a\",\"b\",\"c\"]" : "done-\(p.dropFirst(3))" }
+        rt.agent = { p, _ in p == "LIST" ? "[\"a\",\"b\",\"c\"]" : "done-\(p.dropFirst(3))" }
         let out = (try? await rt.run(name: "fan")) ?? ""
         check(out.contains("done-a") && out.contains("done-c") && rt.definitions.contains { $0.name == "fan" }, "Workflow: saved definition + forEach fan-out")
+        rt.agent = { p, _ in p == "LIST" ? "no list here" : "x" }
+        do { _ = try await rt.run(name: "fan"); check(false, "Workflow: non-array forEach expected") } catch {
+            check(error.localizedDescription.contains("不是 JSON 数组"), "Workflow: forEach over non-array output fails clearly")
+        }
+        agentCalls = 0
+        rt.agent = { p, _ in agentCalls += 1; return p == "LIST" ? "[]" : "x" }
+        let emptyOut = (try? await rt.run(name: "fan")) ?? ""
+        check(emptyOut.contains("completed") && agentCalls == 1, "Workflow: empty forEach list skips the phase")
+
+        // Definition validation
+        func bad(_ d: WorkflowDefinition) -> Bool { !WorkflowRuntime.validate(d).isEmpty }
+        func wf(_ phases: [WorkflowPhase], name: String = "ok", output: String? = nil) -> WorkflowDefinition { WorkflowDefinition(name: name, description: "d", phases: phases, output: output) }
+        let one = { (prompt: String) in WorkflowPhase(name: "P", steps: [WorkflowStep(label: "s", prompt: prompt)]) }
+        check(!bad(wf([one("hi {{args.x}}")])), "Workflow: valid definition passes validation")
+        check(bad(wf([one("hi")], name: "../evil")) && bad(wf([one("hi")], name: "bad name")) && bad(wf([])), "Workflow: bad names and empty phases are rejected")
+        check(bad(wf([one("{{steps.nothing}}")])) && bad(wf([one("{{phases.Later}}")])), "Workflow: references to unknown or later steps/phases are rejected")
+        check(bad(wf([one("{{item}}")])) && bad(wf([one("{{steps.my label}}")])) && bad(wf([one("{{steps}}")])), "Workflow: item without forEach and malformed placeholders are rejected")
+        check(bad(wf([WorkflowPhase(name: "P", steps: [WorkflowStep(label: "s", prompt: "a"), WorkflowStep(label: "s", prompt: "b")])])), "Workflow: duplicate step labels are rejected")
+        check(bad(wf([WorkflowPhase(name: "P", steps: [WorkflowStep(label: "s", prompt: "a", maxTokens: 999_999)])])), "Workflow: out-of-range maxTokens is rejected")
+        check(bad(wf([WorkflowPhase(name: "P", forEach: "steps.ghost", steps: [WorkflowStep(label: "s", prompt: "a")])])), "Workflow: forEach pointing at a missing step is rejected")
+        do { try rt.save(wf([one("hi")], name: "../evil")); check(false, "Workflow: traversal save expected") } catch { check(true, "Workflow: save refuses a path-escaping name") }
+        try? "{ not json".write(to: ws.appendingPathComponent("workflows/broken.json"), atomically: true, encoding: .utf8)
+        try? "{\"name\":\"loose\",\"description\":\"d\",\"phases\":[{\"name\":\"P\",\"steps\":[{\"label\":\"s\",\"prompt\":\"{{steps.zzz}}\"}]}]}".write(to: ws.appendingPathComponent("workflows/loose.json"), atomically: true, encoding: .utf8)
+        check(rt.issues.count == 2 && !rt.definitions.contains { $0.name == "loose" }, "Workflow: unusable files are reported with a reason instead of silently ignored")
+
+        // Template creation
+        if let t1 = try? rt.createTemplate(), let t2 = try? rt.createTemplate() {
+            check(t1 != t2 && rt.definitions.contains { $0.name == "new-workflow" } && rt.definitions.contains { $0.name == "new-workflow-2" }, "Workflow: new templates get free names and are valid")
+        } else { check(false, "Workflow: createTemplate threw") }
+
+        // A run left "running" by a crash is shown as failed and resumable after relaunch.
+        let ws2 = tempWorkspace("wf-stale")
+        let store2 = ws2.appendingPathComponent(".runtime")
+        try? FileManager.default.createDirectory(at: store2, withIntermediateDirectories: true)
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        let stale = WorkflowRunSnapshot(runId: "wf_audit_0123456789abcdef", workflowName: "audit", status: "running", args: .object([:]), progress: [], result: nil, error: nil, agents: 0, cachedAgents: 0)
+        try? enc.encode(stale).write(to: store2.appendingPathComponent("wf_audit_0123456789abcdef.json"))
+        let rt2 = WorkflowRuntime(store: store2, workflowsDir: ws2.appendingPathComponent("workflows"))
+        check(rt2.runs.first?.status == "failed" && rt2.runs.first?.error?.contains("中断") == true, "Workflow: interrupted runs are marked failed")
+
+        // Tool classification and prompt listing
+        let h = Harness(workspace: tempWorkspace("wf-tool"))
+        check(h.registry.tools["Workflow"]?.mutating == false, "Workflow: tool is not classified as mutating (steps have no tools)")
+        check(h.workflows.definitions.isEmpty, "Workflow: a fresh workspace has no built-in workflows")
     }
 
     final class ScriptedEvaluator: GoalEvaluator {

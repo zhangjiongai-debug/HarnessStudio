@@ -831,64 +831,92 @@ struct TeamPanel: View {
 struct WorkflowPanel: View {
     var workflowName: String? = nil
     @EnvironmentObject var model: AppModel
-    @State private var argsText = "{\n  \"changes\": \"\"\n}"
+    @State private var argsText = ""
     @State private var running: String?
     @State private var output = ""
+    @State private var outputFailed = false
 
     var body: some View {
         let _ = model.stateVersion
         let h = model.harness
         let rt = h.workflows
-        let entries = rt.entries
+        let scan = rt.scan()
+        let entries = scan.entries
         let visible = entries.filter { workflowName == nil || $0.id == workflowName }
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 PanelHeader(title: "工作流", subtitle: "保存在工作区 workflows/*.json；每步结果写入日志，失败可从断点续跑")
                 HStack {
                     Button("刷新") { rt.loadRuns(); model.bump() }
+                    Button("新建模板") {
+                        do {
+                            let url = try rt.createTemplate()
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                            model.bump()
+                        } catch { output = error.localizedDescription; outputFailed = true }
+                    }.disabled(running != nil)
                     Button("打开 workflows 目录") {
                         try? FileManager.default.createDirectory(at: rt.workflowsDir, withIntermediateDirectories: true)
                         NSWorkspace.shared.open(rt.workflowsDir)
                     }
                 }
-                Text("参数（JSON）").font(.caption)
-                TextEditor(text: $argsText).font(.caption.monospaced()).frame(height: 80).border(Color.secondary.opacity(0.3))
-                if visible.isEmpty { Text("未找到该工作流。").foregroundStyle(.secondary) }
+                if entries.isEmpty && scan.issues.isEmpty {
+                    Text("还没有工作流。点「新建模板」生成一个可编辑的 JSON，或把工作流 JSON 放进 workflows/ 目录。在设置里开启工作流工具后，AI 也可以调用。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                ForEach(scan.issues) { issue in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("无法使用：\(issue.file.lastPathComponent)").font(.caption.bold()).foregroundStyle(.red)
+                        Text(issue.message).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
+                if !entries.isEmpty {
+                    Text("参数（JSON 对象，留空表示不传）").font(.caption)
+                    TextEditor(text: $argsText).font(.caption.monospaced()).frame(height: 80).border(Color.secondary.opacity(0.3))
+                }
+                if visible.isEmpty && !entries.isEmpty { Text("未找到该工作流。").foregroundStyle(.secondary) }
                 ForEach(visible) { entry in
                     let d = entry.definition
+                    let required = WorkflowRuntime.requiredArgs(d)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(d.name).bold()
-                            if d.builtin == true { Text("内置").font(.caption2).foregroundStyle(.secondary) }
                             Spacer()
                             Button(running == d.name ? "运行中…" : "运行") { run(d.name, resume: nil) }.disabled(running != nil)
-                            if d.builtin != true, let file = entry.file {
-                                DefinitionDeleteButton(
-                                    title: "删除工作流「\(d.name)」？",
-                                    details: "仅移走工作流定义，保留运行记录和日志。\n\(file.path)",
-                                    busy: running != nil || definitionBusy(model, h)
-                                ) {
-                                    guard model.harness === h, running == nil, !definitionBusy(model, h) else {
-                                        throw ToolError("工作区已切换或正在运行，请稍后重试")
-                                    }
-                                    try rt.trash(entry)
-                                    output = ""
-                                    model.bump()
+                            DefinitionDeleteButton(
+                                title: "删除工作流「\(d.name)」？",
+                                details: "仅移走工作流定义，保留运行记录和日志。\n\(entry.file.path)",
+                                busy: running != nil || definitionBusy(model, h)
+                            ) {
+                                guard model.harness === h, running == nil, !definitionBusy(model, h) else {
+                                    throw ToolError("工作区已切换或正在运行，请稍后重试")
                                 }
+                                try rt.trash(entry)
+                                output = ""
+                                model.bump()
                             }
                         }
                         Text(d.description).font(.caption).foregroundStyle(.secondary)
                         Text(d.phases.map { "\($0.name)(\($0.steps.count))" }.joined(separator: " → ")).font(.caption.monospaced())
+                        if !required.isEmpty {
+                            HStack {
+                                Text("需要参数：\(required.joined(separator: ", "))").font(.caption2).foregroundStyle(.secondary)
+                                Button("填入参数模板") {
+                                    argsText = JSONValue.object(Dictionary(uniqueKeysWithValues: required.map { ($0, JSONValue.string("")) })).jsonString(pretty: true)
+                                }.buttonStyle(.link).font(.caption2)
+                            }
+                        }
                     }
                     .padding(8)
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.07)))
                 }
                 if !output.isEmpty {
-                    Text("结果").font(.subheadline.bold())
+                    Text(outputFailed ? "失败" : "结果").font(.subheadline.bold()).foregroundStyle(outputFailed ? .red : .primary)
                     Text(output).font(.caption.monospaced()).textSelection(.enabled)
                 }
                 Divider()
                 Text("运行记录").font(.subheadline.bold())
+                if rt.runs.isEmpty { Text("暂无").font(.caption).foregroundStyle(.secondary) }
                 ForEach(rt.runs.prefix(20)) { r in
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
@@ -905,13 +933,29 @@ struct WorkflowPanel: View {
     }
 
     private func run(_ name: String, resume: String?) {
+        // Resuming reuses the original run's arguments; the panel's text only applies to a new run.
+        var args = JSONValue.object([:])
+        let text = argsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if resume == nil, !text.isEmpty {
+            guard let parsed = JSONValue.parse(text), parsed.objectValue != nil else {
+                output = "参数不是有效的 JSON 对象，例如 {\"changes\": \"…\"}"
+                outputFailed = true
+                return
+            }
+            args = parsed
+        }
         running = name
         output = ""
-        let args = JSONValue.parse(argsText) ?? .object([:])
+        outputFailed = false
         Task {
             model.applyProvider()
-            do { output = try await model.harness.workflows.run(name: name, args: args, resumeFrom: resume) }
-            catch { output = error.localizedDescription }
+            do {
+                let raw = try await model.harness.workflows.run(name: name, args: args, resumeFrom: resume)
+                output = JSONValue.parse(raw)?["result"]?.stringValue ?? raw
+            } catch {
+                output = error.localizedDescription
+                outputFailed = true
+            }
             running = nil
         }
     }

@@ -51,6 +51,7 @@ struct WorkspaceOverview: View {
                     Spacer()
                     Button("管理") { page = .workflow }.buttonStyle(.link)
                 }
+                if workflows.isEmpty { Text("暂无工作流").font(.caption).foregroundStyle(.secondary) }
                 ForEach(workflows) { definition in
                     Button {
                         workflowName = definition.name
@@ -58,7 +59,6 @@ struct WorkspaceOverview: View {
                     } label: {
                         HStack {
                             Text(definition.name).lineLimit(1)
-                            if definition.builtin == true { Text("内置").font(.caption).foregroundStyle(.secondary) }
                             Spacer()
                             Image(systemName: "chevron.right").foregroundStyle(.secondary)
                         }.contentShape(Rectangle())

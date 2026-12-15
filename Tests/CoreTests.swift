@@ -62,6 +62,103 @@ struct CoreTests {
         if c { passed += 1; print("PASS: \(msg)") } else { failed += 1; print("FAIL: \(msg)") }
     }
 
+    static func testBrowser() {
+        // CDP wire format
+        let encoded = (try? CDP.encode(id: 7, method: "Page.navigate", params: ["url": "https://example.com"], sessionID: "S1")) ?? Data()
+        let obj = (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any] ?? [:]
+        check(obj["id"] as? Int == 7 && obj["method"] as? String == "Page.navigate" && obj["sessionId"] as? String == "S1"
+              && (obj["params"] as? [String: Any])?["url"] as? String == "https://example.com",
+              "Browser CDP: command encodes id, method, params and flattened sessionId")
+        let noSession = (try? JSONSerialization.jsonObject(with: (try? CDP.encode(id: 1, method: "Browser.getVersion")) ?? Data())) as? [String: Any] ?? [:]
+        check(noSession["sessionId"] == nil && (noSession["params"] as? [String: Any])?.isEmpty == true, "Browser CDP: browser-level command has no sessionId")
+        if case .response(let id, let result, let error)? = CDP.decode(Data(#"{"id":3,"result":{"targetId":"T"}}"#.utf8)) {
+            check(id == 3 && result["targetId"] as? String == "T" && error == nil, "Browser CDP: response decodes")
+        } else { check(false, "Browser CDP: response decodes") }
+        if case .response(_, _, let error)? = CDP.decode(Data(#"{"id":4,"error":{"code":-32000,"message":"No node","data":"ref 9"}}"#.utf8)) {
+            check(error == "No node: ref 9", "Browser CDP: error response surfaces message and data")
+        } else { check(false, "Browser CDP: error response surfaces message and data") }
+        if case .event(let method, let params, let session)? = CDP.decode(Data(#"{"method":"Page.screencastFrame","params":{"sessionId":5,"data":"AA=="},"sessionId":"S2"}"#.utf8)) {
+            check(method == "Page.screencastFrame" && params["sessionId"] as? Int == 5 && session == "S2", "Browser CDP: event decodes with session")
+        } else { check(false, "Browser CDP: event decodes with session") }
+        check(CDP.decode(Data("nope".utf8)) == nil, "Browser CDP: garbage ignored")
+        let port = CDP.parseDevToolsActivePort("53211\n/devtools/browser/abc-123\n")
+        check(port?.port == 53211 && port?.path == "/devtools/browser/abc-123" && CDP.parseDevToolsActivePort("x\n/y") == nil,
+              "Browser launch: DevToolsActivePort parsed")
+        let args = BrowserLauncher.arguments(userDataDir: URL(fileURLWithPath: "/tmp/hs-profile"))
+        check(args.contains("--remote-debugging-port=0") && args.contains("--user-data-dir=/tmp/hs-profile") && args.contains("--headless=new"),
+              "Browser launch: isolated profile, ephemeral debugging port, headless")
+
+        // Snapshot parsing, formatting and refs
+        let json = #"""
+        {"url":"https://search.jd.com/?k=x","title":"京东搜索","scrollY":0,"scrollHeight":5000,"viewportHeight":860,
+         "elements":[{"ref":1,"tag":"input","type":"text","text":"","placeholder":"搜索商品","value":"耳机","inView":true},
+                     {"ref":2,"tag":"button","text":"搜索","inView":true},
+                     {"ref":3,"tag":"a","text":"索尼 WH-1000XM6","href":"//item.jd.com/100.html","inView":true},
+                     {"ref":4,"tag":"input","type":"checkbox","text":"京东物流","checked":true,"inView":false},
+                     {"ref":5,"tag":"div","role":"button","text":"加入购物车","inView":false,"disabled":true}],
+         "text":"索尼 WH-1000XM6 ￥2999"}
+        """#
+        let snap = BrowserSnapshot.parse(json)
+        check(snap?.elements.count == 5 && snap?.refIndex[3]?.text == "索尼 WH-1000XM6" && snap?.refIndex[9] == nil,
+              "Browser snapshot: parsed and refs map to elements")
+        let formatted = snap?.format() ?? ""
+        check(formatted.contains("[1] textbox placeholder=\"搜索商品\" value=\"耳机\"") && formatted.contains("[2] button \"搜索\"")
+              && formatted.contains("[3] link \"索尼 WH-1000XM6\" → //item.jd.com/100.html") && formatted.contains("[4] checkbox \"京东物流\" (已选中) ↓")
+              && formatted.contains("[5] button \"加入购物车\" (禁用) ↓") && formatted.contains("页面文字摘录") && formatted.hasPrefix("页面：京东搜索"),
+              "Browser snapshot: compact model-facing format")
+        let many = BrowserSnapshot(url: "u", title: "t", elements: (1...400).map {
+            BrowserSnapshot.Element(ref: $0, tag: "a", text: String(repeating: "链", count: 40), href: "/x")
+        }, text: String(repeating: "字", count: 5000))
+        let capped = many.format(maxChars: 4000)
+        check(capped.count <= 4000 && capped.contains("另有") && capped.contains("[1] link"), "Browser snapshot: output is size-capped")
+        check(BrowserSnapshot.parse("{bad") == nil && BrowserSnapshot.script.contains("data-hs-ref") && BrowserSnapshot.locateScript(ref: 12).contains("data-hs-ref=\"12\""),
+              "Browser snapshot: script stamps refs and locate targets the ref")
+
+        // Safety guard
+        check(["提交订单", "立即支付", "确认付款 ¥99", "Place order", "PAY NOW", "支付", "去支付"].allSatisfy { BrowserSafety.isPaymentAction($0) },
+              "Browser safety: payment / order buttons detected")
+        check(!["加入购物车", "搜索", "支付宝扫码登录后可查看历史订单记录", "查看订单", "", "京东超市"].contains { BrowserSafety.isPaymentAction($0) },
+              "Browser safety: ordinary buttons not flagged")
+        check(BrowserSafety.isSensitiveField(type: "password", name: nil, autocomplete: nil, label: nil)
+              && BrowserSafety.isSensitiveField(type: "text", name: "cardNumber", autocomplete: "cc-number", label: nil)
+              && BrowserSafety.isSensitiveField(type: "tel", name: nil, autocomplete: nil, label: "短信验证码")
+              && !BrowserSafety.isSensitiveField(type: "text", name: "keyword", autocomplete: "off", label: "搜索商品"),
+              "Browser safety: password / card / code fields refused")
+
+        check(BrowserSafety.looksLikeLoginPage(url: "https://passport.jd.com/new/login.aspx?ReturnUrl=x", title: "京东-欢迎登录")
+              && BrowserSafety.looksLikeLoginPage(url: "https://login.taobao.com/member/login.jhtml", title: "")
+              && !BrowserSafety.looksLikeLoginPage(url: "https://www.jd.com/", title: "京东(JD.COM)-正品低价")
+              && !BrowserSafety.looksLikeLoginPage(url: "https://item.jd.com/1.html", title: "索尼耳机"),
+              "Browser safety: login walls detected so the model hands off")
+        // Keys and URLs
+        let enter = BrowserKeys.events(for: BrowserKeys.named("Return")!)
+        check(enter.count == 2 && enter[0]["type"] as? String == "keyDown" && enter[0]["text"] as? String == "\r"
+              && enter[0]["windowsVirtualKeyCode"] as? Int == 13 && enter[1]["type"] as? String == "keyUp"
+              && BrowserKeys.events(for: BrowserKeys.named("down")!)[0]["type"] as? String == "rawKeyDown" && BrowserKeys.named("F13") == nil,
+              "Browser keys: Enter types \\r, arrows are raw keys")
+        check(BrowserURL.normalize("jd.com")?.absoluteString == "https://jd.com" && BrowserURL.normalize("http://a.b/c")?.absoluteString == "http://a.b/c"
+              && BrowserURL.normalize("降噪 耳机")?.host == "www.bing.com" && BrowserURL.normalize("  ") == nil,
+              "Browser URL: domains get https, words become a search")
+
+        // Settings + tool gating
+        let old = try? JSONDecoder().decode(HarnessSettings.self, from: Data(#"{"sandboxEnabled":true}"#.utf8))
+        check(old?.browserEnabled == true, "Browser settings: older configs default to enabled")
+        let manager = BrowserManager(supportDir: URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("hs-browser-test"))
+        var on = HarnessSettings(); on.browserEnabled = true
+        let h = Harness(workspace: tempWorkspace("browser-tools"), settings: on)
+        h.registerBrowserTools(manager)
+        let runner = AgentRunner(harness: h, config: RunnerConfig())
+        let names = Set(h.toolSpecs(for: runner).map(\.name))
+        let expected: Set<String> = ["browser_navigate", "browser_snapshot", "browser_click", "browser_type", "browser_scroll", "browser_press_key",
+                                     "browser_screenshot", "browser_wait", "browser_back", "browser_handoff", "browser_close"]
+        check(expected.isSubset(of: names), "Browser tools: all 11 tools offered when enabled")
+        h.settings.browserEnabled = false
+        check(Set(h.toolSpecs(for: runner).map(\.name)).isDisjoint(with: expected), "Browser tools: hidden when the setting is off")
+        check(h.registry.tools["browser_click"]?.spec.description.contains("browser_handoff") == true
+              && h.registry.tools["browser_type"]?.spec.description.contains("密码") == true,
+              "Browser tools: descriptions carry the payment / password safety rule")
+    }
+
     static func tempWorkspace(_ name: String) -> URL {
         let url = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("harnessstudio-tests/\(name)-\(UUID().uuidString.prefix(6))")
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -82,6 +179,7 @@ struct CoreTests {
         testSessionTitle()
         setvbuf(stdout, nil, _IONBF, 0)
         testJSON()
+        testBrowser()
         let quotaTime = Date(timeIntervalSince1970: 1000)
         let headers = ["X-Codex-Primary-Window-Minutes": "10080", "x-codex-primary-used-percent": "34.5",
                        "x-codex-primary-reset-at": "1100", "x-codex-secondary-window-minutes": "300",
@@ -1727,7 +1825,7 @@ struct CoreTests {
         check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
 
-        check(InspectorTab.allCases.count == 11 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: all 11 tabs have icon and title")
+        check(InspectorTab.allCases.count == 12 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: all 12 tabs have icon and title")
     }
 
     static func testWorkspaceRegistry() {

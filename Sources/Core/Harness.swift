@@ -32,6 +32,8 @@ struct HarnessSettings: Codable, Equatable {
     var goalBlockCap = 8
     var autoWake = true
     var shellHooksEnabled = true
+    /// Built-in AI browser tools (browser_*), backed by an isolated headless Chrome.
+    var browserEnabled = true
 
     var effectiveInteractiveMaxTurns: Int {
         limitTurns ? max(1, maxTurns) : 0
@@ -66,6 +68,7 @@ struct HarnessSettings: Codable, Equatable {
         goalBlockCap = try c.decodeIfPresent(Int.self, forKey: .goalBlockCap) ?? d.goalBlockCap
         autoWake = try c.decodeIfPresent(Bool.self, forKey: .autoWake) ?? d.autoWake
         shellHooksEnabled = try c.decodeIfPresent(Bool.self, forKey: .shellHooksEnabled) ?? d.shellHooksEnabled
+        browserEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserEnabled) ?? d.browserEnabled
     }
 }
 
@@ -488,6 +491,9 @@ final class Harness {
         if settings.enableWorkflowTools {
             enabled.insert(.workflow)
         }
+        if settings.browserEnabled && registry.has("browser_navigate") {
+            enabled.insert(.browser)
+        }
         return enabled
     }
 
@@ -495,7 +501,7 @@ final class Harness {
         let cfg = runner.config
         let readOnly = settings.permissionMode == .readOnly || runner.planMode
         let optionalEnabled = enabledOptionalCategories(for: runner)
-        let optionalCategories: Set<ToolCategory> = [.team, .tasks, .schedule, .workflow]
+        let optionalCategories: Set<ToolCategory> = [.team, .tasks, .schedule, .workflow, .browser]
         return registry.order.compactMap { name -> ToolSpec? in
             guard let tool = registry.tools[name], !cfg.excludedTools.contains(name) else { return nil }
             if name == "submit_plan" && cfg.role != .teammate { return nil }

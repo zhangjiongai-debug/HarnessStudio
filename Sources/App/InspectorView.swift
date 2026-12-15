@@ -9,6 +9,7 @@ struct InspectorView: View {
         Group {
             switch model.inspectorTab {
             case .changes: ChangesPanel()
+            case .browser: BrowserPanel(frames: model.browserFrames)
             case .tasks: TaskGraphPanel()
             case .memory: MemoryPanel()
             case .skills: SkillsPanel()

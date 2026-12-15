@@ -209,6 +209,9 @@ final class AppModel: ObservableObject {
     @Published var config: AppConfig
     /// Account balances shown next to models in the model picker.
     let balances = BalanceStore()
+    /// Built-in AI browser (isolated headless Chrome) shared by all workspaces; one page per conversation.
+    let browser: BrowserManager
+    let browserFrames = BrowserFrameModel()
     @Published var sessions: [SessionController] = []
     private var lastOpened = UserDefaults.standard.dictionary(forKey: "sidebar.lastOpened") as? [String: Date] ?? [:]
 
@@ -271,6 +274,7 @@ final class AppModel: ObservableObject {
             _ = AppPaths.migrateLegacySupportIfNeeded()
         }
         self.supportDir = supportDir
+        self.browser = BrowserManager(supportDir: supportDir)
         self.workspacesRoot = workspacesRoot.standardizedFileURL
         _ = AppPaths.migrateLegacyWorkspaceIfNeeded(workspacesRoot: self.workspacesRoot)
         try? FileManager.default.createDirectory(at: supportDir, withIntermediateDirectories: true)
@@ -294,6 +298,15 @@ final class AppModel: ObservableObject {
         }
         loadSessions()
         newSession()
+        browser.onChange = { [weak self] in self?.bump() }
+        browser.onFrame = { [weak self] key in
+            guard let self, key == self.browser.visibleKey else { return }
+            self.browserFrames.update(from: self.browser.page(key))
+        }
+        browser.onActivate = { [weak self] key in
+            guard let self, key == self.selectedSessionID || key == BrowserManager.sharedKey else { return }
+            if !(self.showInspector && self.inspectorTab == .browser) { self.openInspectorTab(.browser) }
+        }
     }
 
     // MARK: Config
@@ -377,6 +390,7 @@ final class AppModel: ObservableObject {
         let ws = URL(fileURLWithPath: norm)
         let h = Harness(workspace: ws, settings: config.settings, extraSkillDirs: [globalSkillsDir], hooksConfigURL: hooksURL)
         h.mcp.configs = config.mcpServers
+        h.registerBrowserTools(browser)
         h.approvalHandler = { [weak self] req in
             guard let self else { return .deny }
             return await self.requestApproval(req)
@@ -603,6 +617,7 @@ final class AppModel: ObservableObject {
 
     func shutdownAll() {
         for h in harnesses.values { h.shutdown() }
+        browser.shutdown()
     }
 
     func setMCPServers(_ servers: [MCPServerConfig]) {

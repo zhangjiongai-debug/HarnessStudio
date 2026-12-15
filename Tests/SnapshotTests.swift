@@ -110,6 +110,18 @@ struct SnapshotTests {
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-tasks.png")
         model.openInspectorTab(.memory)
         snapshot(ContentView().environmentObject(model).environment(\.colorScheme, .dark), size: size, path: "/tmp/harnessstudio-memory-dark.png")
+        // Live AI browser panel against a real local Chrome (skipped when none is installed).
+        if model.browser.executable != nil, let bkey = model.selectedSessionID {
+            model.browser.visibleKey = bkey
+            _ = try? await model.browser.navigate(bkey, to: "https://example.com")
+            for _ in 0..<60 { if model.browserFrames.image != nil { break }; try? await Task.sleep(nanoseconds: 100_000_000) }
+            model.openInspectorTab(.browser)
+            snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-browser.png")
+            model.browser.setController(bkey, .user)
+            snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-browser-takeover.png")
+            print("browser panel: frames=\(model.browserFrames.frames) image=\(model.browserFrames.image != nil)")
+            model.browser.shutdown()
+        }
         // Responses model picker with the hover flyout for thinking depth open.
         var responsesProfile = ProviderProfile.presets.first { $0.kind == .openAIResponses }!
         responsesProfile.model = "gpt-5"

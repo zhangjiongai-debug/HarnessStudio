@@ -28,7 +28,7 @@ typealias ToolHandler = @MainActor (JSONValue, ToolContext) async throws -> Stri
 typealias RichToolHandler = @MainActor (JSONValue, ToolContext) async throws -> ToolOutput
 
 enum ToolCategory: String, Codable, Sendable {
-    case core, planning, agents, skills, memory, tasks, background, schedule, team, mcp, workflow, goal
+    case core, planning, agents, skills, memory, tasks, background, schedule, team, mcp, workflow, goal, browser
     var displayName: String {
         switch self {
         case .core: return "基础"
@@ -43,6 +43,7 @@ enum ToolCategory: String, Codable, Sendable {
         case .mcp: return "MCP"
         case .workflow: return "工作流"
         case .goal: return "目标"
+        case .browser: return "浏览器"
         }
     }
 }

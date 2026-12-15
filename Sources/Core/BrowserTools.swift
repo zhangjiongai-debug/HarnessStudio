@@ -104,6 +104,7 @@ extension Harness {
         r.register("browser_close", "关闭本会话的内置浏览器标签页（登录状态保留在浏览器配置中）。",
                    schema: Schema.object([:]), category: .browser) { _, ctx in
             await browser.closePage(key(ctx))
+            await MainActor.run { browser.onPageClosed?(key(ctx)) }
             return "已关闭浏览器标签页。"
         }
     }

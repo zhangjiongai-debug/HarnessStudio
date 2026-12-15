@@ -164,6 +164,15 @@ struct CoreTests {
               && BrowserGeometry.viewport(for: CGSize(width: 9000, height: 9000)) == BrowserGeometry.maxViewport
               && BrowserGeometry.viewport(for: CGSize(width: 0, height: 0)) == nil,
               "Browser geometry: viewport is rounded, clamped, and absent before layout")
+        check(BrowserPiP.defaultOrigin(size: CGSize(width: 420, height: 300), visible: CGRect(x: 0, y: 40, width: 1512, height: 940)) == CGPoint(x: 1072, y: 60)
+              && BrowserPiP.defaultSize == NSSize(width: 420, height: 300) && BrowserPiP.minSize == NSSize(width: 320, height: 220),
+              "Browser PiP: default 420x300 at the bottom-right of the screen, min 320x220")
+        check(BrowserPiP.shouldHideOnRunEnd(otherRunActive: false, userControls: false, handoffPending: false, openedManually: false)
+              && !BrowserPiP.shouldHideOnRunEnd(otherRunActive: false, userControls: true, handoffPending: false, openedManually: false)
+              && !BrowserPiP.shouldHideOnRunEnd(otherRunActive: false, userControls: false, handoffPending: true, openedManually: false)
+              && !BrowserPiP.shouldHideOnRunEnd(otherRunActive: true, userControls: false, handoffPending: false, openedManually: false)
+              && !BrowserPiP.shouldHideOnRunEnd(otherRunActive: false, userControls: false, handoffPending: false, openedManually: true),
+              "Browser PiP: hides when the run ends, except take-over, pending hand-off, another run, or manual open")
         // Keys and URLs
         let enter = BrowserKeys.events(for: BrowserKeys.named("Return")!)
         check(enter.count == 2 && enter[0]["type"] as? String == "keyDown" && enter[0]["text"] as? String == "\r"

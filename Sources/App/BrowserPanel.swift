@@ -16,115 +16,118 @@ final class BrowserFrameModel: ObservableObject {
     }
 }
 
-/// Content of the floating browser window: live view of the conversation's AI browser page, address bar, and take-over.
+/// Picture-in-picture style overlay showing the AI browser page: page only, with a hover control strip.
 struct BrowserPanel: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var frames: BrowserFrameModel
-    @State private var address = ""
-    @State private var editingAddress = false
+    @State private var hovering = false
 
     private var key: UUID { model.selectedSessionID ?? BrowserManager.sharedKey }
     private var page: BrowserPage? { model.browser.page(key) }
+    private var userControls: Bool { page?.controller == .user }
 
     var body: some View {
         let _ = model.stateVersion
-        VStack(spacing: 0) {
-            toolbar
-            Divider()
-            if let reason = page?.handoffReason {
-                handoffBanner(reason)
-            }
+        ZStack(alignment: .top) {
             content
+            hoverStrip
+                .opacity(hovering || userControls ? 1 : 0)
+                .allowsHitTesting(hovering || userControls)
+                .animation(.easeInOut(duration: 0.15), value: hovering || userControls)
+            if let reason = page?.handoffReason {
+                VStack { Spacer(); handoffBanner(reason) }
+            }
         }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+        .overlay(alignment: userControls ? .top : .center) {
+            // subtle status dot when the strip is hidden
+            Circle().fill(page == nil ? Color.secondary : (userControls ? Color.orange : Color.accentColor))
+                .frame(width: 7, height: 7)
+                .padding(userControls ? 6 : 0)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                .opacity(hovering || userControls ? 0 : 0.9)
+                .allowsHitTesting(false)
+        }
+        .onHover { hovering = $0 }
         .onAppear { attach() }
         .onChange(of: model.selectedSessionID) { _, _ in attach() }
-        .onChange(of: page?.url ?? "") { _, url in if !editingAddress { address = url } }
     }
 
     private func attach() {
-        guard model.browserWindow.isVisible else { frames.update(from: page); address = page?.url ?? ""; return }
+        guard model.browserWindow.isVisible else { frames.update(from: page); return }
         model.browser.visibleKey = key
         frames.update(from: page)
-        address = page?.url ?? ""
     }
 
-    private var userControls: Bool { page?.controller == .user }
+    private var label: String {
+        guard let page else { return "AI 浏览器" }
+        if let host = URL(string: page.url)?.host, !host.isEmpty { return host }
+        return page.title.isEmpty ? "AI 浏览器" : page.title
+    }
 
-    private var toolbar: some View {
+    private var hoverStrip: some View {
         HStack(spacing: 6) {
-            Button { Task { _ = try? await model.browser.back(key) } } label: { Image(systemName: "chevron.left") }
-                .disabled(page?.canGoBack != true).help("后退")
-            Button { Task { try? await model.browser.forward(key) } } label: { Image(systemName: "chevron.right") }
-                .disabled(page?.canGoForward != true).help("前进")
-            Button { Task { try? await model.browser.reload(key) } } label: { Image(systemName: "arrow.clockwise") }
-                .disabled(page == nil).help("重新加载")
-            TextField("输入网址或搜索词", text: $address, onEditingChanged: { editingAddress = $0 })
-                .textFieldStyle(.roundedBorder)
-                .onSubmit { let a = address; Task { await model.browser.userNavigate(key, to: a) } }
-            statusPill
+            Circle().fill(page == nil ? Color.secondary : (userControls ? Color.orange : Color.accentColor)).frame(width: 7, height: 7)
+            Text(label).font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(.primary)
+            Text(page == nil ? "" : (userControls ? "你在控制" : "AI 控制中")).font(.caption2).foregroundStyle(.secondary).fixedSize()
+            Spacer(minLength: 4)
             Button(userControls ? "交还 AI" : "接管") {
                 model.browser.setController(key, userControls ? .ai : .user)
+                model.browserWindow.takeOverChanged(userControls: !userControls)
             }
+            .font(.caption)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .tint(userControls ? .orange : .accentColor)
             .disabled(page == nil)
-            .help(userControls ? "把浏览器交还给 AI 继续操作" : "暂停 AI，由你直接在下方页面上点击和输入")
-            Button { Task { await model.browser.closePage(key); frames.update(from: nil) } } label: { Image(systemName: "xmark") }
-                .disabled(page == nil).help("关闭本会话的浏览器标签页")
+            .help(userControls ? "把浏览器交还给 AI 继续操作" : "暂停 AI，由你直接在页面上点击和输入")
+            Button { model.browserWindow.closeOverlay() } label: { Image(systemName: "xmark").font(.caption.weight(.semibold)) }
+                .buttonStyle(.borderless)
+                .help("隐藏悬浮窗（页面继续运行，⌥⌘B 可再打开）")
         }
-        .buttonStyle(.borderless)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-    }
-
-    private var statusPill: some View {
-        let user = userControls
-        return Text(page == nil ? "未打开" : (user ? "你在控制" : "AI 控制中"))
-            .font(.caption.weight(.medium))
-            .padding(.horizontal, 8).padding(.vertical, 3)
-            .background((page == nil ? Color.secondary : (user ? Color.orange : Color.accentColor)).opacity(0.18), in: Capsule())
-            .foregroundStyle(page == nil ? Color.secondary : (user ? Color.orange : Color.accentColor))
-            .fixedSize()
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(.regularMaterial)
+        .overlay(alignment: .bottom) { Divider() }
     }
 
     private func handoffBanner(_ reason: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-            Text(reason).font(.callout).fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 6)
-            Button("完成，交还给 AI") { model.browser.setController(key, .ai) }
-                .buttonStyle(.borderedProminent)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
+                Text(reason).font(.caption).lineLimit(3)
+            }
+            Button("完成，交还给 AI") {
+                model.browser.setController(key, .ai)
+                model.browserWindow.takeOverChanged(userControls: false)
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
         }
-        .padding(10)
-        .background(Color.orange.opacity(0.12))
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial)
     }
 
     @ViewBuilder private var content: some View {
         if page != nil {
             BrowserCanvas(image: frames.image, pageSize: frames.size, interactive: userControls, key: key, browser: model.browser, adaptive: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .bottom) {
-                    if !userControls {
-                        Text("AI 正在操作。点「接管」可直接在页面上点击、滚动和输入。")
-                            .font(.caption).foregroundStyle(.secondary)
-                            .padding(.horizontal, 10).padding(.vertical, 4)
-                            .background(.thinMaterial, in: Capsule())
-                            .padding(8)
-                    }
-                }
         } else {
-            VStack(spacing: 10) {
-                Image(systemName: "globe").font(.system(size: 34)).foregroundStyle(.secondary)
-                Text("AI 浏览器").font(.headline)
-                Text("模型调用浏览器工具时会在这里显示页面；你也可以在上方输入网址直接打开。浏览器独立运行，不会影响你的键盘和鼠标，登录状态会保留。")
-                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                    .frame(maxWidth: 360)
+            VStack(spacing: 6) {
+                Image(systemName: "globe").font(.system(size: 26)).foregroundStyle(.secondary)
+                Text("AI 浏览器").font(.callout.weight(.medium))
+                Text("模型调用浏览器工具时会在这里显示页面。")
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if model.browser.executable == nil {
-                    Text("未找到 Chrome / Chromium / Edge。").font(.callout)
-                    Button("下载 Chrome for Testing（约 150 MB）") { Task { await model.browser.downloadChrome() } }
+                    Button("下载 Chrome for Testing") { Task { await model.browser.downloadChrome() } }.controlSize(.small)
                 }
-                if let status = model.browser.downloadStatus { Text(status).font(.caption).foregroundStyle(.secondary) }
-                if let error = model.browser.lastError { Text(error).font(.caption).foregroundStyle(.red) }
+                if let status = model.browser.downloadStatus { Text(status).font(.caption2).foregroundStyle(.secondary) }
+                if let error = model.browser.lastError { Text(error).font(.caption2).foregroundStyle(.red) }
             }
-            .padding(24)
+            .padding(16)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -170,6 +173,8 @@ final class BrowserCanvasView: NSView, NSTextInputClient {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { interactive }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    /// Not taken over: dragging anywhere on the page moves the overlay.
+    override var mouseDownCanMoveWindow: Bool { !interactive }
 
     /// Aspect-fit rect of the page inside the view.
     var pageRect: CGRect { BrowserGeometry.fit(page: pageSize, in: bounds.size) }
@@ -301,39 +306,73 @@ final class BrowserCanvasView: NSView, NSTextInputClient {
 }
 
 
-/// Always-on-top, freely movable and resizable window that hosts the browser panel; its frame is remembered.
+/// Borderless, non-activating picture-in-picture panel. It only becomes key while the user has taken over (so typing works).
 final class BrowserFloatingPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
+    var acceptsKey = false
+    override var canBecomeKey: Bool { acceptsKey }
     override var canBecomeMain: Bool { false }
+    override var isExcludedFromWindowsMenu: Bool { get { true } set {} }
 }
 
 @MainActor
 final class BrowserWindowController: NSObject, NSWindowDelegate {
-    static let frameName = "HarnessStudioBrowserPanel"
-    static let minSize = NSSize(width: 520, height: 420)
-    private(set) var panel: BrowserFloatingPanel?
+    /// New autosave key, so sizes remembered by 1.0.101's large titled window don't carry over.
+    static let frameName = "HarnessStudioBrowserPiP"
+    static let defaultSize = BrowserPiP.defaultSize
+    static let minSize = BrowserPiP.minSize
+        private(set) var panel: BrowserFloatingPanel?
     private weak var model: AppModel?
 
     var isVisible: Bool { panel?.isVisible ?? false }
 
-    func show(model: AppModel, activate: Bool = true) {
+    func show(model: AppModel, activate: Bool = false) {
         self.model = model
         let p = panel ?? makePanel(model)
-        if activate { p.makeKeyAndOrderFront(nil) } else { p.orderFrontRegardless() }
+        // Never activates the app or takes key focus; it floats above the main window.
+        p.orderFrontRegardless()
+        if let key = model.browser.visibleKey ?? model.selectedSessionID { model.browser.visibleKey = key }
     }
 
+    func closeOverlay() {
+        panel?.orderOut(nil)
+        model?.browser.visibleKey = nil
+    }
+
+    /// Take-over needs keyboard input: let the panel become key and focus the page canvas. Handing back releases it.
+    func takeOverChanged(userControls: Bool) {
+        guard let panel else { return }
+        panel.acceptsKey = userControls
+        panel.isMovableByWindowBackground = !userControls
+        if userControls {
+            panel.makeKey()
+            if let canvas = Self.findCanvas(in: panel.contentView) { panel.makeFirstResponder(canvas) }
+        } else if panel.isKeyWindow {
+            panel.resignKey()
+        }
+    }
+
+    private static func findCanvas(in view: NSView?) -> NSView? {
+        guard let view else { return nil }
+        if view is BrowserCanvasView { return view }
+        for sub in view.subviews { if let found = findCanvas(in: sub) { return found } }
+        return nil
+    }
 
     private func makePanel(_ model: AppModel) -> BrowserFloatingPanel {
-        let p = BrowserFloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
-                                     styleMask: [.titled, .closable, .resizable, .miniaturizable, .utilityWindow],
+        let p = BrowserFloatingPanel(contentRect: NSRect(origin: .zero, size: Self.defaultSize),
+                                     styleMask: [.borderless, .nonactivatingPanel, .resizable],
                                      backing: .buffered, defer: false)
-        p.title = "AI 浏览器"
         p.isFloatingPanel = true
         p.level = .floating
         p.hidesOnDeactivate = false
         p.becomesKeyOnlyIfNeeded = false
+        p.acceptsKey = false
         p.isReleasedWhenClosed = false
-        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.isMovableByWindowBackground = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         p.minSize = Self.minSize
         p.delegate = self
         let hosting = NSHostingView(rootView: BrowserPanel(frames: model.browserFrames).environmentObject(model))
@@ -341,9 +380,9 @@ final class BrowserWindowController: NSObject, NSWindowDelegate {
         p.contentView = hosting
         p.minSize = Self.minSize
         if !p.setFrameUsingName(Self.frameName) {
-            if let screen = NSScreen.main?.visibleFrame {
-                p.setFrameOrigin(NSPoint(x: screen.maxX - p.frame.width - 24, y: screen.maxY - p.frame.height - 24))
-            } else { p.center() }
+            let main = NSApp?.windows.first { $0.isVisible && $0.canBecomeMain && !($0 is NSPanel) }
+            let visible = (main?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            p.setFrame(NSRect(origin: BrowserPiP.defaultOrigin(size: Self.defaultSize, visible: visible), size: Self.defaultSize), display: false)
         }
         p.setFrameAutosaveName(Self.frameName)
         var frame = p.frame

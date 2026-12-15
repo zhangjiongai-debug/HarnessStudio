@@ -213,6 +213,12 @@ final class AppModel: ObservableObject {
     let browser: BrowserManager
     let browserFrames = BrowserFrameModel()
     let browserWindow = BrowserWindowController()
+    /// Conversations whose AI run used a browser tool and hasn't ended yet.
+    var browserRunKeys: Set<UUID> = []
+    /// The user opened the overlay from the menu during the current run: keep it open when the run ends.
+    var browserOpenedManually = false
+    /// A run ended while the user was in control / a hand-off waited: hide once they hand back.
+    var browserHideWhenReturned = false
     @Published var sessions: [SessionController] = []
     private var lastOpened = UserDefaults.standard.dictionary(forKey: "sidebar.lastOpened") as? [String: Date] ?? [:]
 
@@ -299,14 +305,24 @@ final class AppModel: ObservableObject {
         }
         loadSessions()
         newSession()
-        browser.onChange = { [weak self] in self?.bump() }
         browser.onFrame = { [weak self] key in
             guard let self, key == self.browser.visibleKey else { return }
             self.browserFrames.update(from: self.browser.page(key))
         }
         browser.onActivate = { [weak self] key in
-            guard let self, key == self.selectedSessionID || key == BrowserManager.sharedKey else { return }
+            guard let self else { return }
+            self.browserRunKeys.insert(key)
+            guard key == self.selectedSessionID || key == BrowserManager.sharedKey else { return }
             self.showBrowser(activate: false)
+        }
+        browser.onPageClosed = { [weak self] key in
+            guard let self, key == self.selectedSessionID || key == BrowserManager.sharedKey else { return }
+            self.browserWindow.closeOverlay()
+        }
+        browser.onChange = { [weak self] in
+            guard let self else { return }
+            self.bump()
+            self.hideBrowserIfReturned()
         }
     }
 
@@ -631,10 +647,45 @@ final class AppModel: ObservableObject {
     func bump() { stateVersion &+= 1 }
 
     /// Opens the always-on-top browser window (the only place the AI browser is shown).
-    func showBrowser(activate: Bool = true) {
+    func showBrowser(activate: Bool = false) {
         browser.visibleKey = selectedSessionID ?? BrowserManager.sharedKey
         browserFrames.update(from: browser.page(browser.visibleKey ?? BrowserManager.sharedKey))
         browserWindow.show(model: self, activate: activate)
+    }
+
+    /// Menu / ⌥⌘B: the user asked for the overlay, so a finishing run must not hide it.
+    func showBrowserManually() {
+        browserOpenedManually = true
+        showBrowser()
+    }
+
+    /// The agent run of 'sessionID' ended: hide the overlay if that run used the browser and nothing needs the user.
+    func browserRunEnded(sessionID: UUID) {
+        let key = sessionID
+        let used = browserRunKeys.contains(key) || (browserRunKeys.contains(BrowserManager.sharedKey) && key == selectedSessionID)
+        browserRunKeys.remove(key)
+        guard used, browserWindow.isVisible else { browserRunKeys.remove(BrowserManager.sharedKey); return }
+        let otherActive = sessions.contains { $0.isRunning && $0.record.id != sessionID }
+        let page = browser.page(key) ?? browser.page(BrowserManager.sharedKey)
+        let userControls = page?.controller == .user
+        let handoff = page?.handoffReason != nil
+        if BrowserPiP.shouldHideOnRunEnd(otherRunActive: otherActive, userControls: userControls, handoffPending: handoff,
+                                         openedManually: browserOpenedManually) {
+            browserWindow.closeOverlay()
+            browserHideWhenReturned = false
+            browserOpenedManually = false
+        } else if !browserOpenedManually && !otherActive && (userControls || handoff) {
+            browserHideWhenReturned = true
+        }
+        browserRunKeys.remove(BrowserManager.sharedKey)
+    }
+
+    private func hideBrowserIfReturned() {
+        guard browserHideWhenReturned else { return }
+        let pages = browser.pages.values
+        if pages.contains(where: { $0.controller == .user || $0.handoffReason != nil }) { return }
+        browserHideWhenReturned = false
+        if !sessions.contains(where: { $0.isRunning }) { browserWindow.closeOverlay() }
     }
 
     func openInspectorTab(_ tab: InspectorTab) {
@@ -1081,6 +1132,7 @@ final class SessionController: ObservableObject, Identifiable {
         record.progress = RunProgress(limit: runner.config.maxTurns)
         if input != nil { runner.todo.set([]) }
         isRunning = true
+        app.browserOpenedManually = false
         stream.tools = [:]
         runTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1099,6 +1151,7 @@ final class SessionController: ObservableObject, Identifiable {
             self.runner.repairDanglingToolUses()
             self.record.progress?.endedAt = Date()
             self.isRunning = false
+            self.app.browserRunEnded(sessionID: self.record.id)
             self.stream.text = ""
             self.stream.thinking = ""
             self.save()

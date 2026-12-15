@@ -121,7 +121,7 @@ struct HarnessStudioApp: App {
                 Button("检查更新…") { appDelegate.updaterController.checkForUpdates(nil) }
             }
             CommandGroup(after: .windowArrangement) {
-                Button("显示 AI 浏览器") { model.showBrowser() }.keyboardShortcut("b", modifiers: [.command, .option])
+                Button("显示 AI 浏览器") { model.showBrowserManually() }.keyboardShortcut("b", modifiers: [.command, .option])
             }
             CommandGroup(replacing: .newItem) {
                 Button("新建会话") { model.newSession() }.keyboardShortcut("n", modifiers: .command)

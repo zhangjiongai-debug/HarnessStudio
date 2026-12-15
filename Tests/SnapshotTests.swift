@@ -117,7 +117,14 @@ struct SnapshotTests {
             model.showBrowser(activate: false)
             let panel = model.browserWindow.panel!
             precondition(panel.level == .floating && panel.isFloatingPanel && !panel.hidesOnDeactivate && panel.styleMask.contains(.resizable)
-                         && panel.styleMask.contains(.closable) && panel.isVisible, "floating panel flags")
+                         && panel.styleMask.contains(.borderless) && panel.styleMask.contains(.nonactivatingPanel)
+                         && !panel.styleMask.contains(.titled) && panel.styleMask.intersection([.closable, .miniaturizable]).isEmpty
+                         && panel.collectionBehavior.contains(.transient) && panel.collectionBehavior.contains(.ignoresCycle)
+                         && panel.isExcludedFromWindowsMenu && !panel.isOpaque && !panel.isKeyWindow && !panel.canBecomeKey && panel.isVisible,
+                         "picture-in-picture panel flags")
+            precondition(panel.frame.width <= 420.5 && panel.frame.height <= 300.5 && panel.frame.width >= 320 && panel.frame.height >= 220,
+                         "small default size \(panel.frame.size)")
+            print("pip: frame=\(panel.frame) screen=\(String(describing: panel.screen?.visibleFrame))")
             precondition(model.browser.visibleKey == bkey, "visible key follows the window")
             for _ in 0..<60 { if model.browserFrames.image != nil { break }; try? await Task.sleep(nanoseconds: 100_000_000) }
             panel.setFrame(NSRect(x: 100, y: 100, width: 760, height: 560), display: true)
@@ -125,9 +132,32 @@ struct SnapshotTests {
             let vp = try? await model.browser.evaluate(model.browser.page(bkey)!, "innerWidth + 'x' + innerHeight")
             print("floating viewport after resize: \(String(describing: vp)); frame \(model.browserFrames.size); panel \(panel.frame.size)")
             let clampedSize = panel.delegate?.windowWillResize?(panel, to: NSSize(width: 100, height: 100))
-            precondition(clampedSize == BrowserWindowController.minSize && BrowserWindowController.minSize.width >= 480, "panel min size")
+            precondition(clampedSize == BrowserWindowController.minSize && BrowserWindowController.minSize.width >= 320 && BrowserWindowController.minSize == NSSize(width: 320, height: 220), "panel min size")
             precondition(!InspectorTab.allCases.map(\.title).contains("浏览器"), "no browser tab in the right pane")
             model.browser.setController(bkey, .user)
+            model.browserWindow.takeOverChanged(userControls: true)
+            precondition(panel.canBecomeKey && !panel.isMovableByWindowBackground, "take-over accepts key input")
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            if let rep = panel.contentView?.bitmapImageRepForCachingDisplay(in: panel.contentView!.bounds) {
+                panel.contentView!.cacheDisplay(in: panel.contentView!.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/harnessstudio-browser-pip-controls.png"))
+            }
+            model.browser.setController(bkey, .ai)
+            model.browserWindow.takeOverChanged(userControls: false)
+            precondition(!panel.canBecomeKey && panel.isMovableByWindowBackground && !panel.isKeyWindow, "AI mode does not take focus")
+            // Run end: hide the overlay, keep the page (and its login) alive.
+            model.browserRunKeys.insert(bkey)
+            model.browserRunEnded(sessionID: bkey)
+            precondition(!panel.isVisible && model.browser.page(bkey) != nil, "overlay hides when the run ends, page stays alive")
+            model.showBrowser(activate: false)
+            model.browser.setController(bkey, .user)
+            model.browserRunKeys.insert(bkey)
+            model.browserRunEnded(sessionID: bkey)
+            precondition(panel.isVisible, "no auto-hide while the user is in control")
+            model.browser.setController(bkey, .ai)
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            precondition(!panel.isVisible && model.browser.page(bkey) != nil, "hides after the user hands back")
+            model.showBrowser(activate: false)
             panel.setFrame(NSRect(x: 140, y: 120, width: 700, height: 500), display: true)
             try? await Task.sleep(nanoseconds: 600_000_000)
             if let rep = panel.contentView?.bitmapImageRepForCachingDisplay(in: panel.contentView!.bounds) {

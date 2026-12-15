@@ -184,6 +184,24 @@ struct BrowserSnapshot: Codable, Equatable {
 
 // MARK: - Geometry (shared by the docked panel and the floating window)
 
+enum BrowserPiP {
+    static let defaultSize = NSSize(width: 420, height: 300)
+    static let minSize = NSSize(width: 320, height: 220)
+    static let margin: CGFloat = 20
+
+    /// Bottom-right corner of the visible screen area, with a margin.
+    static func defaultOrigin(size: CGSize, visible: CGRect) -> CGPoint {
+        CGPoint(x: visible.maxX - size.width - margin, y: visible.minY + margin)
+    }
+
+    /// Whether the overlay should hide itself when an agent run ends.
+    /// Not while another run is still going, while the user holds control, while a hand-off waits for the user,
+    /// or when the user opened the overlay manually during this run.
+    static func shouldHideOnRunEnd(otherRunActive: Bool, userControls: Bool, handoffPending: Bool, openedManually: Bool) -> Bool {
+        !(otherRunActive || userControls || handoffPending || openedManually)
+    }
+}
+
 enum BrowserGeometry {
     static let minViewport = CGSize(width: 480, height: 320)
     static let maxViewport = CGSize(width: 2560, height: 1600)

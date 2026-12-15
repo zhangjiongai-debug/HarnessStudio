@@ -43,7 +43,7 @@ final class BrowserManager {
     let supportDir: URL
     var profileDir: URL { supportDir.appendingPathComponent("browser/profile-default", isDirectory: true) }
     var headless = true
-    private(set) var pages: [UUID: BrowserPage] = [:]
+    var pages: [UUID: BrowserPage] = [:]
     private var connection: CDPConnection?
     private var process: Process?
     private var launching: Task<CDPConnection, Error>?
@@ -58,6 +58,8 @@ final class BrowserManager {
     var onFrame: ((UUID) -> Void)?
     /// The model used a browser tool for this conversation (the UI opens the panel).
     var onActivate: ((UUID) -> Void)?
+    /// The model closed this conversation's tab (browser_close).
+    var onPageClosed: ((UUID) -> Void)?
 
     private var terminationObserver: NSObjectProtocol?
 

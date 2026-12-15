@@ -120,7 +120,7 @@ private struct InspectorToolList: View {
         VStack(spacing: 2) {
             ForEach(InspectorTab.menuItems) { tab in
                 let active = model.showInspector && model.inspectorTab == tab
-                let count = tab == .approvals ? model.pendingApprovals.count + plans : (tab == .team ? plans : 0)
+                let count = tab == .approvals ? model.pendingApprovals.count + plans : 0
                 Button {
                     select(tab)
                 } label: {

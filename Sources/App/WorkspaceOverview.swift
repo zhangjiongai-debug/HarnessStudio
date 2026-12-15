@@ -20,6 +20,8 @@ struct WorkspaceOverview: View {
             .padding(14)
             Divider()
             switch page {
+            case .team: TeamPanel()
+            case .tasks: TaskGraphPanel()
             case .memory: MemoryPanel()
             case .skills: SkillsPanel()
             case .workflow: WorkflowPanel(workflowName: workflowName)
@@ -34,6 +36,21 @@ struct WorkspaceOverview: View {
         let workflows = h.workflows.definitions
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    ForEach([InspectorTab.team, .tasks]) { tab in
+                        Button { page = tab } label: {
+                            HStack {
+                                Label(tab.title, systemImage: tab.icon)
+                                if tab == .team, model.pendingPlanCount > 0 {
+                                    Text(String(model.pendingPlanCount)).font(.caption.bold())
+                                        .foregroundStyle(.white).padding(.horizontal, 6)
+                                        .padding(.vertical, 1).background(.orange, in: Capsule())
+                                }
+                            }.frame(maxWidth: .infinity)
+                        }
+                    }
+                }.buttonStyle(.bordered)
+                Divider()
                 RecentResources(tab: .memory, rows: memory.list().map {
                     ResourceRow(name: $0.name, summary: $0.description, content: $0.body,
                                 file: memory.directory.appendingPathComponent($0.filename))

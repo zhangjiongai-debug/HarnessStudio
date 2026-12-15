@@ -296,7 +296,7 @@ enum HostRunner {
         guard controls.count == 2 else { exit(1) }
         model.showInspector = false
         await wait()
-        for tab in [InspectorTab.tasks, .activity] {
+        for tab in [InspectorTab.changes, .activity] {
             click(controls[0]); await wait()
             let rows = NSApp.windows.filter { $0 !== window && $0.isVisible }.flatMap { trackers($0) }
                 .sorted { $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY }

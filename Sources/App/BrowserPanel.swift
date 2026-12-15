@@ -16,11 +16,12 @@ final class BrowserFrameModel: ObservableObject {
     }
 }
 
-/// Picture-in-picture style overlay showing the AI browser page: page only, with a hover control strip.
+/// The AI browser view. Docked: compact view in the right pane while the AI works. Floating: the enlarged borderless window
+/// centred on the main window while the user has to step in. Only one of them shows the page at a time.
 struct BrowserPanel: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var frames: BrowserFrameModel
-    @State private var hovering = false
+    var docked = false
     @State private var width: CGFloat = 420
 
     private var key: UUID { model.selectedSessionID ?? BrowserManager.sharedKey }
@@ -29,36 +30,26 @@ struct BrowserPanel: View {
 
     var body: some View {
         let _ = model.stateVersion
-        ZStack(alignment: .top) {
-            content
-            hoverStrip
-                .opacity(hovering || userControls ? 1 : 0)
-                .allowsHitTesting(hovering || userControls)
-                .animation(.easeInOut(duration: 0.15), value: hovering || userControls)
-            if let reason = page?.handoffReason {
-                VStack { Spacer(); handoffBanner(reason) }
+        VStack(spacing: 0) {
+            strip
+            ZStack(alignment: .bottom) {
+                content
+                if let reason = page?.handoffReason, !docked || !model.browserFloating {
+                    handoffBanner(reason)
+                }
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
-        .overlay(alignment: userControls ? .top : .center) {
-            // subtle status dot when the strip is hidden
-            Circle().fill(page == nil ? Color.secondary : (userControls ? Color.orange : Color.accentColor))
-                .frame(width: 7, height: 7)
-                .padding(userControls ? 6 : 0)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                .opacity(hovering || userControls ? 0 : 0.9)
-                .allowsHitTesting(false)
-        }
-        .onHover { hovering = $0 }
+        .modifier(PanelChrome(rounded: !docked))
         .background(GeometryReader { g in Color.clear.onAppear { width = g.size.width }.onChange(of: g.size.width) { _, w in width = w } })
         .onAppear { attach() }
+        .onDisappear { if docked && !model.browserFloating && !(model.showInspector && model.inspectorTab == .browser) { model.browser.visibleKey = nil } }
         .onChange(of: model.selectedSessionID) { _, _ in attach() }
     }
 
     private func attach() {
-        guard model.browserWindow.isVisible else { frames.update(from: page); return }
+        // Only the active host drives the screencast.
+        if docked && model.browserFloating { return }
         model.browser.visibleKey = key
         frames.update(from: page)
     }
@@ -69,29 +60,30 @@ struct BrowserPanel: View {
         return page.title.isEmpty ? "AI 浏览器" : page.title
     }
 
-    private var hoverStrip: some View {
+    private var strip: some View {
         HStack(spacing: 6) {
             Circle().fill(page == nil ? Color.secondary : (userControls ? Color.orange : Color.accentColor)).frame(width: 7, height: 7)
-            if width >= 300 {
+            if width >= 200 {
                 Text(label).font(.caption).lineLimit(1).truncationMode(.middle).foregroundStyle(.primary)
             }
-            if width >= 380 {
+            if width >= 360 {
                 Text(page == nil ? "" : (userControls ? "你在控制" : "AI 控制中")).font(.caption2).foregroundStyle(.secondary).fixedSize()
             }
             Spacer(minLength: 4)
             Button(userControls ? "交还 AI" : "接管") {
                 model.browser.setController(key, userControls ? .ai : .user)
-                model.browserWindow.takeOverChanged(userControls: !userControls)
             }
             .font(.caption)
             .buttonStyle(.borderedProminent)
             .controlSize(.mini)
             .tint(userControls ? .orange : .accentColor)
             .disabled(page == nil)
-            .help(userControls ? "把浏览器交还给 AI 继续操作" : "暂停 AI，由你直接在页面上点击和输入")
-            Button { model.browserWindow.closeOverlay() } label: { Image(systemName: "xmark").font(.caption.weight(.semibold)) }
-                .buttonStyle(.borderless)
-                .help("隐藏悬浮窗（页面继续运行，⌥⌘B 可再打开）")
+            .help(userControls ? "把浏览器交还给 AI 继续操作" : "暂停 AI，由你直接在悬浮窗口里点击和输入")
+            if !docked {
+                Button { model.dismissBrowserFloat() } label: { Image(systemName: "xmark").font(.caption.weight(.semibold)) }
+                    .buttonStyle(.borderless)
+                    .help("收回到右栏（页面继续运行）")
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
@@ -105,12 +97,9 @@ struct BrowserPanel: View {
                 Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
                 Text(reason).font(.caption).lineLimit(3)
             }
-            Button("完成，交还给 AI") {
-                model.browser.setController(key, .ai)
-                model.browserWindow.takeOverChanged(userControls: false)
-            }
-            .controlSize(.small)
-            .buttonStyle(.borderedProminent)
+            Button("完成，交还给 AI") { model.browser.setController(key, .ai) }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -118,8 +107,15 @@ struct BrowserPanel: View {
     }
 
     @ViewBuilder private var content: some View {
-        if page != nil {
-            BrowserCanvas(image: frames.image, pageSize: frames.size, interactive: userControls, key: key, browser: model.browser, adaptive: true)
+        if docked && model.browserFloating {
+            VStack(spacing: 8) {
+                Image(systemName: "hand.raised.fill").font(.system(size: 22)).foregroundStyle(.orange)
+                Text("需要你介入，已在悬浮窗口中打开").font(.caption).foregroundStyle(.secondary)
+                Button("收回到这里") { model.dismissBrowserFloat() }.controlSize(.small)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if page != nil {
+            BrowserCanvas(image: frames.image, pageSize: frames.size, interactive: userControls && !docked, key: key, browser: model.browser, adaptive: false)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(spacing: 6) {
@@ -135,6 +131,19 @@ struct BrowserPanel: View {
             }
             .padding(16)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+private struct PanelChrome: ViewModifier {
+    var rounded: Bool
+    func body(content: Content) -> some View {
+        if rounded {
+            content
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.12), lineWidth: 1))
+        } else {
+            content
         }
     }
 }
@@ -312,7 +321,7 @@ final class BrowserCanvasView: NSView, NSTextInputClient {
 }
 
 
-/// Borderless, non-activating picture-in-picture panel. It only becomes key while the user has taken over (so typing works).
+/// Borderless, non-activating floating panel. It only becomes key while the user has taken over (so typing works).
 final class BrowserFloatingPanel: NSPanel {
     var acceptsKey = false
     override var canBecomeKey: Bool { acceptsKey }
@@ -320,84 +329,70 @@ final class BrowserFloatingPanel: NSPanel {
     override var isExcludedFromWindowsMenu: Bool { get { true } set {} }
 }
 
+/// The enlarged floating window shown while the user must intervene; centred on the HarnessStudio main window.
 @MainActor
 final class BrowserWindowController: NSObject, NSWindowDelegate {
-    /// New autosave key, so sizes remembered by 1.0.101's large titled window don't carry over.
-    static let frameName = "HarnessStudioBrowserPiP"
-    static let defaultSize = BrowserPiP.defaultSize
-    static let minSize = NSSize(width: 160, height: 110)
-        private(set) var panel: BrowserFloatingPanel?
+    static let minSize = BrowserPiP.minSize
+    private(set) var panel: BrowserFloatingPanel?
     private weak var model: AppModel?
-    private(set) var appliedState: BrowserPiP.OverlayState?
-    private var applyingProgrammaticResize = false
-    /// The user resized the overlay by hand: keep their size until the next state change.
-    private(set) var userResized = false
-
-    func configuredSize(_ state: BrowserPiP.OverlayState) -> NSSize {
-        let st = model?.config.settings
-        let size: CGSize
-        switch state {
-        case .compact: size = CGSize(width: st?.browserCompactWidth ?? 240, height: st?.browserCompactHeight ?? 170)
-        case .intervention: size = CGSize(width: st?.browserInterventionWidth ?? 420, height: st?.browserInterventionHeight ?? 300)
-        }
-        return BrowserPiP.clampSize(size)
-    }
-
-    /// Called whenever browser state changes: grows for intervention, shrinks when the AI is alone again.
-    func updateSize(for state: BrowserPiP.OverlayState, animated: Bool = true) {
-        guard let panel, panel.isVisible else { appliedState = appliedState ?? state; pendingState = state; return }
-        pendingState = nil
-        guard state != appliedState else { return }
-        appliedState = state
-        userResized = false
-        let visible = (panel.screen ?? NSScreen.main)?.visibleFrame ?? panel.frame
-        let target = BrowserPiP.anchoredFrame(current: panel.frame, size: configuredSize(state), visible: visible)
-        applyingProgrammaticResize = true
-        if animated {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.25
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                panel.animator().setFrame(target, display: true)
-            }, completionHandler: { [weak self] in
-                Task { @MainActor in self?.applyingProgrammaticResize = false }
-            })
-        } else {
-            panel.setFrame(target, display: true)
-            applyingProgrammaticResize = false
-        }
-    }
-    private var pendingState: BrowserPiP.OverlayState?
-
-    func windowDidEndLiveResize(_ notification: Notification) {
-        if !applyingProgrammaticResize { userResized = true }
-    }
 
     var isVisible: Bool { panel?.isVisible ?? false }
 
-    func show(model: AppModel, activate: Bool = false) {
-        self.model = model
-        let p = panel ?? makePanel(model)
-        // Never activates the app or takes key focus; it floats above the main window.
-        p.orderFrontRegardless()
-        if let key = model.browser.visibleKey ?? model.selectedSessionID { model.browser.visibleKey = key }
-        if appliedState == nil { appliedState = .compact }
-        if let pendingState { appliedState = nil; updateSize(for: pendingState, animated: false) }
-        model.refreshBrowserOverlaySize(animated: false)
+    func configuredSize() -> NSSize {
+        let st = model?.config.settings
+        return BrowserPiP.clampSize(CGSize(width: st?.browserFloatWidth ?? 800, height: st?.browserFloatHeight ?? 520))
     }
 
-    func closeOverlay() {
-        panel?.orderOut(nil)
-        model?.browser.visibleKey = nil
+    static func mainWindowFrame() -> NSRect? {
+        NSApp?.windows.first { $0.isVisible && $0.canBecomeMain && !($0 is NSPanel) }?.frame
+    }
+
+    func targetFrame() -> NSRect {
+        let main = Self.mainWindowFrame()
+        let screen = NSScreen.screens.first { main.map($0.frame.intersects) ?? false } ?? NSScreen.main
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        return BrowserPiP.centeredFrame(size: configuredSize(), around: main ?? visible, visible: visible)
+    }
+
+    /// Never activates the app or takes key focus; it floats above the main window.
+    func showFloating(model: AppModel, animated: Bool) {
+        self.model = model
+        let p = panel ?? makePanel(model)
+        guard !p.isVisible else { return }
+        let target = targetFrame()
+        if animated {
+            let start = target.insetBy(dx: target.width * 0.08, dy: target.height * 0.08)
+            p.alphaValue = 0
+            p.setFrame(start, display: false)
+            p.orderFrontRegardless()
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                p.animator().setFrame(target, display: true)
+                p.animator().alphaValue = 1
+            }
+        } else {
+            p.alphaValue = 1
+            p.setFrame(target, display: true)
+            p.orderFrontRegardless()
+        }
+    }
+
+    func hide() {
+        guard let panel else { return }
+        panel.acceptsKey = false
+        panel.orderOut(nil)
     }
 
     /// Take-over needs keyboard input: let the panel become key and focus the page canvas. Handing back releases it.
-    func takeOverChanged(userControls: Bool) {
-        guard let panel else { return }
+    func syncInput(userControls: Bool) {
+        guard let panel, panel.isVisible else { return }
+        let was = panel.acceptsKey
         panel.acceptsKey = userControls
         panel.isMovableByWindowBackground = !userControls
         if userControls {
-            panel.makeKey()
-            if let canvas = Self.findCanvas(in: panel.contentView) { panel.makeFirstResponder(canvas) }
+            if !was { panel.makeKey() }
+            if let canvas = Self.findCanvas(in: panel.contentView), panel.firstResponder !== canvas { panel.makeFirstResponder(canvas) }
         } else if panel.isKeyWindow {
             panel.resignKey()
         }
@@ -411,7 +406,7 @@ final class BrowserWindowController: NSObject, NSWindowDelegate {
     }
 
     private func makePanel(_ model: AppModel) -> BrowserFloatingPanel {
-        let p = BrowserFloatingPanel(contentRect: NSRect(origin: .zero, size: configuredSize(.compact)),
+        let p = BrowserFloatingPanel(contentRect: NSRect(origin: .zero, size: configuredSize()),
                                      styleMask: [.borderless, .nonactivatingPanel, .resizable],
                                      backing: .buffered, defer: false)
         p.isFloatingPanel = true
@@ -431,17 +426,6 @@ final class BrowserWindowController: NSObject, NSWindowDelegate {
         hosting.sizingOptions = []   // the window, not the SwiftUI content, decides the size
         p.contentView = hosting
         p.minSize = Self.minSize
-        if !p.setFrameUsingName(Self.frameName) {
-            let main = NSApp?.windows.first { $0.isVisible && $0.canBecomeMain && !($0 is NSPanel) }
-            let visible = (main?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-            let initial = configuredSize(.compact)
-            p.setFrame(NSRect(origin: BrowserPiP.defaultOrigin(size: initial, visible: visible), size: initial), display: false)
-        }
-        p.setFrameAutosaveName(Self.frameName)
-        var frame = p.frame
-        frame.size.width = max(frame.width, Self.minSize.width)
-        frame.size.height = max(frame.height, Self.minSize.height)
-        if frame != p.frame { p.setFrame(frame, display: false) }
         panel = p
         return p
     }
@@ -453,10 +437,5 @@ final class BrowserWindowController: NSObject, NSWindowDelegate {
 
     static func clamped(_ size: NSSize) -> NSSize {
         NSSize(width: max(size.width, minSize.width), height: max(size.height, minSize.height))
-    }
-
-    /// Closing the window only hides it (the page keeps running); it stops streaming frames until reopened.
-    func windowWillClose(_ notification: Notification) {
-        model?.browser.visibleKey = nil
     }
 }

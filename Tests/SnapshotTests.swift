@@ -110,88 +110,84 @@ struct SnapshotTests {
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-tasks.png")
         model.openInspectorTab(.memory)
         snapshot(ContentView().environmentObject(model).environment(\.colorScheme, .dark), size: size, path: "/tmp/harnessstudio-memory-dark.png")
-        // AI browser: the only home is the always-on-top floating window (skipped when no Chrome is installed).
+        // AI browser: docked in the right pane while the AI works, centred floating panel while the user must step in.
         if model.browser.executable != nil, let bkey = model.selectedSessionID {
             setvbuf(stdout, nil, _IONBF, 0)
+            model.showInspector = false
+            model.inspectorTab = .tasks
+            let host = NSWindow(contentRect: NSRect(x: 200, y: 150, width: 1000, height: 700), styleMask: [.titled], backing: .buffered, defer: false)
+            host.isReleasedWhenClosed = false
+            host.orderFront(nil)
+            let panel0 = model.browserWindow.panel
+            precondition(panel0 == nil || !panel0!.isVisible, "no floating panel before the AI browser is used")
             _ = try? await model.browser.navigate(bkey, to: "https://example.com")
-            model.showBrowser(activate: false)
-            let panel = model.browserWindow.panel!
-            precondition(panel.level == .floating && panel.isFloatingPanel && !panel.hidesOnDeactivate && panel.styleMask.contains(.resizable)
-                         && panel.styleMask.contains(.borderless) && panel.styleMask.contains(.nonactivatingPanel)
-                         && !panel.styleMask.contains(.titled) && panel.styleMask.intersection([.closable, .miniaturizable]).isEmpty
-                         && panel.collectionBehavior.contains(.transient) && panel.collectionBehavior.contains(.ignoresCycle)
-                         && panel.isExcludedFromWindowsMenu && !panel.isOpaque && !panel.isKeyWindow && !panel.canBecomeKey && panel.isVisible,
-                         "picture-in-picture panel flags")
-            precondition(panel.frame.size == NSSize(width: 240, height: 170), "compact default size \(panel.frame.size)")
-            let compactCorner = NSPoint(x: panel.frame.maxX, y: panel.frame.minY)
-            print("pip: frame=\(panel.frame) screen=\(String(describing: panel.screen?.visibleFrame))")
-            precondition(model.browser.visibleKey == bkey, "visible key follows the window")
             for _ in 0..<60 { if model.browserFrames.image != nil { break }; try? await Task.sleep(nanoseconds: 100_000_000) }
-            let vp = try? await model.browser.evaluate(model.browser.page(bkey)!, "innerWidth + 'x' + innerHeight")
-            print("viewport in compact overlay: \(String(describing: vp)); frame \(model.browserFrames.size)")
-            precondition((vp as? String) == "1280x773" || (vp as? String)?.hasPrefix("1280x") == true, "desktop viewport kept in compact mode")
-            // Intervention: take-over grows to 420x300, anchored at the bottom-right corner; hand-back shrinks again.
+            // 1. AI in control: docked in the right pane, no floating panel
+            precondition(model.showInspector && model.inspectorTab == .browser && !model.browserFloating, "AI browser docks in the right pane")
+            precondition(!(model.browserWindow.panel?.isVisible ?? false), "no floating panel while docked")
+            precondition(model.browser.visibleKey == bkey && model.browserFrames.image != nil, "docked view receives frames")
+            snapshot(ContentView().environmentObject(model), size: CGSize(width: 1440, height: 900), path: "/tmp/harnessstudio-browser-docked.png")
+            // 2. Take over: floating panel 800x520 centred on the main window
             model.browser.setController(bkey, .user)
             try? await Task.sleep(nanoseconds: 700_000_000)
-            print("after take-over: \(panel.frame)")
-            precondition(panel.frame.size == NSSize(width: 420, height: 300) && abs(panel.frame.maxX - compactCorner.x) < 1 && abs(panel.frame.minY - compactCorner.y) < 1,
-                         "grows to intervention size keeping bottom-right corner")
-            model.browser.setController(bkey, .ai)
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            precondition(panel.frame.size == NSSize(width: 240, height: 170) && abs(panel.frame.maxX - compactCorner.x) < 1 && abs(panel.frame.minY - compactCorner.y) < 1,
-                         "shrinks back after hand-back")
-            // Configured sizes apply
-            model.config.settings.browserInterventionWidth = 500; model.config.settings.browserInterventionHeight = 340
-            model.browser.page(bkey)!.handoffReason = "请登录"
-            model.browser.setController(bkey, .user)
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            precondition(panel.frame.size == NSSize(width: 500, height: 340), "configured intervention size \(panel.frame.size)")
-            model.browser.setController(bkey, .ai)
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            precondition(panel.frame.size == NSSize(width: 240, height: 170), "handoff done shrinks")
-            model.config.settings.browserInterventionWidth = 420; model.config.settings.browserInterventionHeight = 300
-            if let rep = panel.contentView?.bitmapImageRepForCachingDisplay(in: panel.contentView!.bounds) {
-                panel.contentView!.cacheDisplay(in: panel.contentView!.bounds, to: rep)
-                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/harnessstudio-browser-compact.png"))
+            let panel = model.browserWindow.panel!
+            let hostFrame = BrowserWindowController.mainWindowFrame()
+            print("float: frame=\(panel.frame) host=\(String(describing: hostFrame))")
+            precondition(model.browserFloating && panel.isVisible && panel.frame.size == NSSize(width: 800, height: 520), "floats at 800x520: \(panel.frame)")
+            if let hostFrame {
+                precondition(abs(panel.frame.midX - hostFrame.midX) < 1 && abs(panel.frame.midY - hostFrame.midY) < 1, "centred on the main window")
+            } else {
+                let vis = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+                precondition(abs(panel.frame.midX - vis.midX) < 1 && abs(panel.frame.midY - vis.midY) < 1, "centred on the screen")
             }
-            let clampedSize = panel.delegate?.windowWillResize?(panel, to: NSSize(width: 100, height: 100))
-            precondition(clampedSize == BrowserWindowController.minSize && BrowserWindowController.minSize == NSSize(width: 160, height: 110), "panel min size")
-            precondition(!InspectorTab.allCases.map(\.title).contains("浏览器"), "no browser tab in the right pane")
-            model.browser.setController(bkey, .user)
-            model.browserWindow.takeOverChanged(userControls: true)
+            precondition(panel.level == .floating && panel.isFloatingPanel && !panel.hidesOnDeactivate && panel.styleMask.contains(.resizable)
+                         && panel.styleMask.contains(.borderless) && panel.styleMask.contains(.nonactivatingPanel) && !panel.styleMask.contains(.titled)
+                         && panel.collectionBehavior.contains(.transient) && panel.isExcludedFromWindowsMenu && !panel.isOpaque,
+                         "floating panel flags")
             precondition(panel.canBecomeKey && !panel.isMovableByWindowBackground, "take-over accepts key input")
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            if let rep = panel.contentView?.bitmapImageRepForCachingDisplay(in: panel.contentView!.bounds) {
-                panel.contentView!.cacheDisplay(in: panel.contentView!.bounds, to: rep)
-                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/harnessstudio-browser-pip-controls.png"))
-            }
-            model.browser.setController(bkey, .ai)
-            model.browserWindow.takeOverChanged(userControls: false)
-            precondition(!panel.canBecomeKey && panel.isMovableByWindowBackground && !panel.isKeyWindow, "AI mode does not take focus")
-            // Run end: hide the overlay, keep the page (and its login) alive.
-            model.browserRunKeys.insert(bkey)
-            model.browserRunEnded(sessionID: bkey)
-            precondition(!panel.isVisible && model.browser.page(bkey) != nil, "overlay hides when the run ends, page stays alive")
-            model.showBrowser(activate: false)
-            model.browser.setController(bkey, .user)
-            model.browserRunKeys.insert(bkey)
-            model.browserRunEnded(sessionID: bkey)
-            precondition(panel.isVisible, "no auto-hide while the user is in control")
-            model.browser.setController(bkey, .ai)
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            precondition(!panel.isVisible && model.browser.page(bkey) != nil, "hides after the user hands back")
-            model.showBrowser(activate: false)
-            panel.setFrame(NSRect(x: 140, y: 120, width: 700, height: 500), display: true)
-            try? await Task.sleep(nanoseconds: 600_000_000)
+            precondition(model.browser.visibleKey == bkey, "single screencast consumer")
+            snapshot(ContentView().environmentObject(model), size: CGSize(width: 1440, height: 900), path: "/tmp/harnessstudio-browser-docked-notice.png")
             if let rep = panel.contentView?.bitmapImageRepForCachingDisplay(in: panel.contentView!.bounds) {
                 panel.contentView!.cacheDisplay(in: panel.contentView!.bounds, to: rep)
                 try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/harnessstudio-browser-floating.png"))
             }
-            print("browser panel: frames=\(model.browserFrames.frames) image=\(model.browserFrames.image != nil)")
-            panel.close()
-            precondition(!panel.isVisible && model.browser.visibleKey == nil, "closing hides the window and stops streaming")
-            model.showBrowser(activate: false)
-            precondition(panel.isVisible && model.browser.visibleKey == bkey, "reopen")
+            let clamped = panel.delegate?.windowWillResize?(panel, to: NSSize(width: 100, height: 100))
+            precondition(clamped == BrowserWindowController.minSize, "panel min size")
+            // 3. Hand back: panel closes, docked again
+            model.browser.setController(bkey, .ai)
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            precondition(!model.browserFloating && !panel.isVisible && !panel.canBecomeKey && model.showInspector && model.inspectorTab == .browser, "back in the right pane")
+            precondition(model.browser.visibleKey == bkey, "docked view streams again")
+            // 4. Hand-off pending + configured size
+            model.config.settings.browserFloatWidth = 900; model.config.settings.browserFloatHeight = 600
+            model.browser.page(bkey)!.handoffReason = "请登录"
+            model.browser.setController(bkey, .user)
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            precondition(panel.isVisible && panel.frame.size == NSSize(width: 900, height: 600), "configured float size \(panel.frame.size)")
+            model.browser.setController(bkey, .ai)
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            precondition(!panel.isVisible && !model.browserFloating, "hand-off done docks again")
+            model.config.settings.browserFloatWidth = 800; model.config.settings.browserFloatHeight = 520
+            // 5. Payment prompt
+            model.browser.paymentPromptPending = true; model.browser.onChange?()
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            precondition(panel.isVisible && model.browserFloating, "payment prompt floats")
+            model.browser.paymentPromptPending = false; model.browser.onChange?()
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            precondition(!panel.isVisible && !model.browserFloating, "payment prompt done docks again")
+            // 6. × on the floating window sends it back to the right pane while the intervention continues
+            model.browser.setController(bkey, .user)
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            model.dismissBrowserFloat()
+            precondition(!panel.isVisible && !model.browserFloating && model.inspectorTab == .browser, "× docks the view")
+            model.browser.setController(bkey, .ai)
+            // 7. Run end: browser session ends, right pane back as the user had it (hidden, tasks tab)
+            model.browserRunKeys.insert(bkey)
+            model.browserRunEnded(sessionID: bkey)
+            precondition(!model.showInspector && model.inspectorTab == .tasks && model.browser.visibleKey == nil && model.browser.page(bkey) != nil,
+                         "run end restores the right pane; the page stays alive")
+            print("browser transitions OK; frames=\(model.browserFrames.frames)")
+            host.close()
             model.browser.shutdown()
         }
         // Responses model picker with the hover flyout for thinking depth open.

@@ -34,11 +34,9 @@ struct HarnessSettings: Codable, Equatable {
     var shellHooksEnabled = true
     /// Built-in AI browser tools (browser_*), backed by an isolated headless Chrome.
     var browserEnabled = true
-    /// Overlay sizes: compact while the AI works alone, larger while the user has to step in.
-    var browserCompactWidth = 240.0
-    var browserCompactHeight = 170.0
-    var browserInterventionWidth = 420.0
-    var browserInterventionHeight = 300.0
+    /// Size of the floating window the browser moves into while the user has to step in (centred on the main window).
+    var browserFloatWidth = 800.0
+    var browserFloatHeight = 520.0
 
     var effectiveInteractiveMaxTurns: Int {
         limitTurns ? max(1, maxTurns) : 0
@@ -74,10 +72,8 @@ struct HarnessSettings: Codable, Equatable {
         autoWake = try c.decodeIfPresent(Bool.self, forKey: .autoWake) ?? d.autoWake
         shellHooksEnabled = try c.decodeIfPresent(Bool.self, forKey: .shellHooksEnabled) ?? d.shellHooksEnabled
         browserEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserEnabled) ?? d.browserEnabled
-        browserCompactWidth = try c.decodeIfPresent(Double.self, forKey: .browserCompactWidth) ?? d.browserCompactWidth
-        browserCompactHeight = try c.decodeIfPresent(Double.self, forKey: .browserCompactHeight) ?? d.browserCompactHeight
-        browserInterventionWidth = try c.decodeIfPresent(Double.self, forKey: .browserInterventionWidth) ?? d.browserInterventionWidth
-        browserInterventionHeight = try c.decodeIfPresent(Double.self, forKey: .browserInterventionHeight) ?? d.browserInterventionHeight
+        browserFloatWidth = try c.decodeIfPresent(Double.self, forKey: .browserFloatWidth) ?? d.browserFloatWidth
+        browserFloatHeight = try c.decodeIfPresent(Double.self, forKey: .browserFloatHeight) ?? d.browserFloatHeight
     }
 }
 

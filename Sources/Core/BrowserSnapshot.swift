@@ -193,33 +193,26 @@ enum BrowserPiP {
         (userControls || handoffPending || loginPage || paymentPrompt) ? .intervention : .compact
     }
 
-    static let minConfigurable = CGSize(width: 160, height: 110)
-    static let maxConfigurable = CGSize(width: 1600, height: 1200)
+    /// Floating (intervention) window: default 800x520, clamped to something usable.
+    static let defaultFloatSize = CGSize(width: 800, height: 520)
+    static let minSize = NSSize(width: 320, height: 220)
+    static let maxConfigurable = CGSize(width: 2400, height: 1600)
+    static let screenMargin: CGFloat = 24
 
     static func clampSize(_ size: CGSize) -> CGSize {
-        CGSize(width: min(max(size.width.rounded(), minConfigurable.width), maxConfigurable.width),
-               height: min(max(size.height.rounded(), minConfigurable.height), maxConfigurable.height))
+        CGSize(width: min(max(size.width.rounded(), minSize.width), maxConfigurable.width),
+               height: min(max(size.height.rounded(), minSize.height), maxConfigurable.height))
     }
 
-    /// Resizes 'frame' to 'size' keeping the corner it is anchored to: the horizontal / vertical edge nearer to the
-    /// visible screen's edge stays put (bottom-right by default). The result is kept inside 'visible'.
-    static func anchoredFrame(current: CGRect, size: CGSize, visible: CGRect) -> CGRect {
-        let keepRight = current.midX >= visible.midX
-        let keepTop = current.midY >= visible.midY
-        var x = keepRight ? current.maxX - size.width : current.minX
-        var y = keepTop ? current.maxY - size.height : current.minY
-        x = min(max(x, visible.minX), max(visible.maxX - size.width, visible.minX))
-        y = min(max(y, visible.minY), max(visible.maxY - size.height, visible.minY))
-        return CGRect(x: x, y: y, width: size.width, height: size.height)
-    }
-
-    static let defaultSize = NSSize(width: 420, height: 300)
-    static let minSize = NSSize(width: 320, height: 220)
-    static let margin: CGFloat = 20
-
-    /// Bottom-right corner of the visible screen area, with a margin.
-    static func defaultOrigin(size: CGSize, visible: CGRect) -> CGPoint {
-        CGPoint(x: visible.maxX - size.width - margin, y: visible.minY + margin)
+    /// Frame of the floating window: 'size' (shrunk to fit the screen), centred on 'around' (the main window), kept inside 'visible'.
+    static func centeredFrame(size: CGSize, around: CGRect, visible: CGRect) -> CGRect {
+        let w = min(size.width, max(visible.width - 2 * screenMargin, minSize.width))
+        let h = min(size.height, max(visible.height - 2 * screenMargin, minSize.height))
+        var x = around.midX - w / 2
+        var y = around.midY - h / 2
+        x = min(max(x, visible.minX), max(visible.maxX - w, visible.minX))
+        y = min(max(y, visible.minY), max(visible.maxY - h, visible.minY))
+        return CGRect(x: x, y: y, width: w, height: h)
     }
 
     /// Whether the overlay should hide itself when an agent run ends.

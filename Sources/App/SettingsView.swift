@@ -556,11 +556,10 @@ struct GeneralSettingsView: View {
                 Toggle("启用持久化任务图工具（create_task / claim_task 等）", isOn: binding(\.enableTaskGraphTools))
                 Toggle("启用定时任务工具（schedule_cron 等）", isOn: binding(\.enableScheduleTools))
                 Toggle("启用工作流工具（Workflow）", isOn: binding(\.enableWorkflowTools))
-                Toggle("启用 AI 浏览器（browser_* 工具，悬浮窗口实时查看和接管）", isOn: binding(\.browserEnabled))
+                Toggle("启用 AI 浏览器（browser_* 工具，右栏/悬浮窗口实时查看和接管）", isOn: binding(\.browserEnabled))
                 if model.config.settings.browserEnabled {
-                    browserSizeRow("AI 操作时的小窗尺寸", width: bindingD(\.browserCompactWidth), height: bindingD(\.browserCompactHeight))
-                    browserSizeRow("需要你介入时的大窗尺寸", width: bindingD(\.browserInterventionWidth), height: bindingD(\.browserInterventionHeight))
-                    Text("需要登录、支付确认、接管或交接时窗口放大；AI 单独操作或你交还后缩小。尺寸改变后下一次状态切换时生效。")
+                    browserSizeRow("需要你介入时的悬浮窗尺寸", width: bindingD(\.browserFloatWidth), height: bindingD(\.browserFloatHeight))
+                    Text("AI 操作时浏览器显示在右栏；需要登录、支付确认、接管或交接时，会放大成置顶悬浮窗并居中于主窗口，处理完交还 AI 后回到右栏。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Text("普通单人编码会话默认隐藏上述高级工具以减少每轮工具定义开销；若工作区已有对应资源则自动启用。单次运行内工具列表保持冻结以保护 Prompt Cache。")

@@ -217,6 +217,17 @@ final class AppModel: ObservableObject {
     var browserRunKeys: Set<UUID> = []
     /// The user opened the overlay from the menu during the current run: keep it open when the run ends.
     var browserOpenedManually = false
+    /// The AI browser is in use: its view is docked in the right pane, or floating while the user must intervene.
+    var browserHostActive = false
+    /// The floating window is the host right now (the right pane shows a notice instead of the page).
+    @Published var browserFloating = false
+    /// The user sent the floating window back to the right pane: stay docked until the intervention is over.
+    var browserFloatDismissed = false
+    /// Where the view currently lives; the right pane is only opened on the switch to docked, never fought afterwards.
+    private var browserHost: BrowserHost = .none
+    private enum BrowserHost { case none, docked, floating }
+    /// Right pane state before the AI browser opened it, restored when the run ends.
+    var browserPrevInspector: (show: Bool, tab: InspectorTab)?
     /// A run ended while the user was in control / a hand-off waited: hide once they hand back.
     var browserHideWhenReturned = false
     @Published var sessions: [SessionController] = []
@@ -313,17 +324,18 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             self.browserRunKeys.insert(key)
             guard key == self.selectedSessionID || key == BrowserManager.sharedKey else { return }
-            self.showBrowser(activate: false)
+            self.browserHostActive = true
+            self.showBrowser()
         }
         browser.onPageClosed = { [weak self] key in
             guard let self, key == self.selectedSessionID || key == BrowserManager.sharedKey else { return }
-            self.browserWindow.closeOverlay()
+            self.endBrowserSession()
         }
         browser.onChange = { [weak self] in
             guard let self else { return }
             self.bump()
             self.hideBrowserIfReturned()
-            self.refreshBrowserOverlaySize()
+            self.refreshBrowserHost()
         }
     }
 
@@ -647,14 +659,7 @@ final class AppModel: ObservableObject {
 
     func bump() { stateVersion &+= 1 }
 
-    /// Opens the always-on-top browser window (the only place the AI browser is shown).
-    func showBrowser(activate: Bool = false) {
-        browser.visibleKey = selectedSessionID ?? BrowserManager.sharedKey
-        browserFrames.update(from: browser.page(browser.visibleKey ?? BrowserManager.sharedKey))
-        browserWindow.show(model: self, activate: activate)
-    }
-
-    /// Intervention needed? Then the overlay uses the larger configured size.
+    /// Intervention needed? Then the view moves into the enlarged floating window.
     var browserOverlayState: BrowserPiP.OverlayState {
         let key = browser.visibleKey ?? selectedSessionID ?? BrowserManager.sharedKey
         let page = browser.page(key) ?? browser.page(selectedSessionID ?? BrowserManager.sharedKey)
@@ -663,29 +668,84 @@ final class AppModel: ObservableObject {
                                 loginPage: login, paymentPrompt: browser.paymentPromptPending)
     }
 
-    func refreshBrowserOverlaySize(animated: Bool = true) {
-        browserWindow.updateSize(for: browserOverlayState, animated: animated)
+    /// Shows the AI browser where it belongs for the current state.
+    func showBrowser() {
+        browser.visibleKey = selectedSessionID ?? BrowserManager.sharedKey
+        browserFrames.update(from: browser.page(browser.visibleKey ?? BrowserManager.sharedKey))
+        refreshBrowserHost(animated: false)
     }
 
-    /// Menu / ⌥⌘B: the user asked for the overlay, so a finishing run must not hide it.
+    /// Docked in the right pane while the AI works alone; floating (centred, enlarged) while the user must step in.
+    func refreshBrowserHost(animated: Bool = true) {
+        guard browserHostActive else { return }
+        let state = browserOverlayState
+        if state == .compact { browserFloatDismissed = false }
+        let key = browser.visibleKey ?? selectedSessionID ?? BrowserManager.sharedKey
+        let page = browser.page(key)
+        if state == .intervention && !browserFloatDismissed {
+            browserHost = .floating
+            if !browserFloating { browserFloating = true }
+            browser.visibleKey = selectedSessionID ?? BrowserManager.sharedKey
+            browserFrames.update(from: browser.page(browser.visibleKey ?? BrowserManager.sharedKey))
+            browserWindow.showFloating(model: self, animated: animated)
+            browserWindow.syncInput(userControls: page?.controller == .user)
+        } else {
+            if browserFloating { browserFloating = false }
+            browserWindow.hide()
+            if browserHost != .docked {
+                browserHost = .docked
+                if browserPrevInspector == nil && !(showInspector && inspectorTab == .browser) {
+                    browserPrevInspector = (showInspector, inspectorTab)
+                }
+                if !(showInspector && inspectorTab == .browser) { openInspectorTab(.browser) }
+            }
+            // Single screencast consumer: the docked view, and only while its tab is actually showing.
+            let paneShowing = showInspector && inspectorTab == .browser
+            browser.visibleKey = paneShowing ? (selectedSessionID ?? BrowserManager.sharedKey) : nil
+            browserFrames.update(from: browser.page(selectedSessionID ?? BrowserManager.sharedKey))
+        }
+    }
+
+    /// × on the floating window: back to the right pane, even if the intervention isn't over.
+    func dismissBrowserFloat() {
+        browserFloatDismissed = true
+        refreshBrowserHost(animated: false)
+    }
+
+    /// Menu / ⌥⌘B: the user asked for the view, so a finishing run must not hide it.
     func showBrowserManually() {
         browserOpenedManually = true
+        browserHostActive = true
         showBrowser()
     }
 
-    /// The agent run of 'sessionID' ended: hide the overlay if that run used the browser and nothing needs the user.
+    /// Stops showing the browser: closes the floating window, stops the screencast and puts the right pane back as it was.
+    func endBrowserSession() {
+        browserHostActive = false
+        browserHost = .none
+        browserFloating = false
+        browserFloatDismissed = false
+        browserWindow.hide()
+        browser.visibleKey = nil
+        if let prev = browserPrevInspector {
+            if inspectorTab == .browser { showInspector = prev.show; inspectorTab = prev.tab }
+            browserPrevInspector = nil
+        }
+    }
+
+    /// The agent run of 'sessionID' ended: stop showing the browser if that run used it and nothing needs the user.
     func browserRunEnded(sessionID: UUID) {
         let key = sessionID
         let used = browserRunKeys.contains(key) || (browserRunKeys.contains(BrowserManager.sharedKey) && key == selectedSessionID)
         browserRunKeys.remove(key)
-        guard used, browserWindow.isVisible else { browserRunKeys.remove(BrowserManager.sharedKey); return }
+        guard used, browserHostActive else { browserRunKeys.remove(BrowserManager.sharedKey); return }
         let otherActive = sessions.contains { $0.isRunning && $0.record.id != sessionID }
         let page = browser.page(key) ?? browser.page(BrowserManager.sharedKey)
         let userControls = page?.controller == .user
         let handoff = page?.handoffReason != nil
         if BrowserPiP.shouldHideOnRunEnd(otherRunActive: otherActive, userControls: userControls, handoffPending: handoff,
                                          openedManually: browserOpenedManually) {
-            browserWindow.closeOverlay()
+            endBrowserSession()
             browserHideWhenReturned = false
             browserOpenedManually = false
         } else if !browserOpenedManually && !otherActive && (userControls || handoff) {
@@ -699,7 +759,7 @@ final class AppModel: ObservableObject {
         let pages = browser.pages.values
         if pages.contains(where: { $0.controller == .user || $0.handoffReason != nil }) { return }
         browserHideWhenReturned = false
-        if !sessions.contains(where: { $0.isRunning }) { browserWindow.closeOverlay() }
+        if !sessions.contains(where: { $0.isRunning }) { endBrowserSession() }
     }
 
     func openInspectorTab(_ tab: InspectorTab) {

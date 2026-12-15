@@ -164,9 +164,6 @@ struct CoreTests {
               && BrowserGeometry.viewport(for: CGSize(width: 9000, height: 9000)) == BrowserGeometry.maxViewport
               && BrowserGeometry.viewport(for: CGSize(width: 0, height: 0)) == nil,
               "Browser geometry: viewport is rounded, clamped, and absent before layout")
-        check(BrowserPiP.defaultOrigin(size: CGSize(width: 420, height: 300), visible: CGRect(x: 0, y: 40, width: 1512, height: 940)) == CGPoint(x: 1072, y: 60)
-              && BrowserPiP.defaultSize == NSSize(width: 420, height: 300) && BrowserPiP.minSize == NSSize(width: 320, height: 220),
-              "Browser PiP: default 420x300 at the bottom-right of the screen, min 320x220")
         check(BrowserPiP.shouldHideOnRunEnd(otherRunActive: false, userControls: false, handoffPending: false, openedManually: false)
               && !BrowserPiP.shouldHideOnRunEnd(otherRunActive: false, userControls: true, handoffPending: false, openedManually: false)
               && !BrowserPiP.shouldHideOnRunEnd(otherRunActive: false, userControls: false, handoffPending: true, openedManually: false)
@@ -178,20 +175,20 @@ struct CoreTests {
               && BrowserPiP.state(userControls: false, handoffPending: true, loginPage: false, paymentPrompt: false) == .intervention
               && BrowserPiP.state(userControls: false, handoffPending: false, loginPage: true, paymentPrompt: false) == .intervention
               && BrowserPiP.state(userControls: false, handoffPending: false, loginPage: false, paymentPrompt: true) == .intervention,
-              "Browser sizes: intervention for take-over, hand-off, login page, payment prompt; otherwise compact")
-        let vis = CGRect(x: 0, y: 0, width: 1400, height: 900)
-        let br = CGRect(x: 1140, y: 20, width: 240, height: 170)
-        check(BrowserPiP.anchoredFrame(current: br, size: CGSize(width: 420, height: 300), visible: vis) == CGRect(x: 960, y: 20, width: 420, height: 300)
-              && BrowserPiP.anchoredFrame(current: CGRect(x: 960, y: 20, width: 420, height: 300), size: CGSize(width: 240, height: 170), visible: vis) == br,
-              "Browser sizes: bottom-right anchored resize keeps the bottom-right corner")
-        check(BrowserPiP.anchoredFrame(current: CGRect(x: 20, y: 700, width: 240, height: 170), size: CGSize(width: 420, height: 300), visible: vis) == CGRect(x: 20, y: 570, width: 420, height: 300),
-              "Browser sizes: top-left anchored resize keeps the top-left corner")
-        let grown = BrowserPiP.anchoredFrame(current: CGRect(x: 1100, y: 20, width: 240, height: 170), size: CGSize(width: 900, height: 700), visible: vis)
-        check(grown.maxX <= vis.maxX && grown.minX >= vis.minX && grown.maxY <= vis.maxY, "Browser sizes: stays on screen")
-        check(BrowserPiP.clampSize(CGSize(width: 10, height: 5000)) == CGSize(width: 160, height: 1200), "Browser sizes: configured sizes are clamped")
+              "Browser host: floating for take-over, hand-off, login page, payment prompt; otherwise docked")
+        let vis = CGRect(x: 0, y: 25, width: 1400, height: 875)
+        let main = CGRect(x: 100, y: 100, width: 1200, height: 760)
+        let float = BrowserPiP.centeredFrame(size: CGSize(width: 800, height: 520), around: main, visible: vis)
+        check(float == CGRect(x: 300, y: 220, width: 800, height: 520) && float.midX == main.midX && float.midY == main.midY,
+              "Browser float: 800x520 centred on the main window")
+        let edge = BrowserPiP.centeredFrame(size: CGSize(width: 800, height: 520), around: CGRect(x: 1000, y: 700, width: 600, height: 400), visible: vis)
+        check(edge.maxX <= vis.maxX && edge.maxY <= vis.maxY && edge.minX >= vis.minX && edge.minY >= vis.minY, "Browser float: kept on screen")
+        let tiny = BrowserPiP.centeredFrame(size: CGSize(width: 2000, height: 1500), around: main, visible: vis)
+        check(tiny.width <= vis.width - 2 * BrowserPiP.screenMargin && tiny.height <= vis.height - 2 * BrowserPiP.screenMargin && vis.contains(tiny),
+              "Browser float: oversized request shrinks to fit the screen")
+        check(BrowserPiP.clampSize(CGSize(width: 10, height: 9000)) == CGSize(width: 320, height: 1600), "Browser float: configured size is clamped")
         let oldCfg = try? JSONDecoder().decode(HarnessSettings.self, from: Data(#"{"browserEnabled":true}"#.utf8))
-        check(oldCfg?.browserCompactWidth == 240 && oldCfg?.browserCompactHeight == 170 && oldCfg?.browserInterventionWidth == 420 && oldCfg?.browserInterventionHeight == 300,
-              "Browser sizes: defaults 240x170 compact, 420x300 intervention")
+        check(oldCfg?.browserFloatWidth == 800 && oldCfg?.browserFloatHeight == 520, "Browser float: default size 800x520")
         // Keys and URLs
         let enter = BrowserKeys.events(for: BrowserKeys.named("Return")!)
         check(enter.count == 2 && enter[0]["type"] as? String == "keyDown" && enter[0]["text"] as? String == "\r"
@@ -1887,7 +1884,7 @@ struct CoreTests {
         check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
 
-        check(InspectorTab.allCases.count == 11 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: all 11 tabs have icon and title")
+        check(InspectorTab.allCases.count == 12 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: all 12 tabs have icon and title")
     }
 
     static func testWorkspaceRegistry() {

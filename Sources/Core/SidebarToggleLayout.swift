@@ -11,11 +11,12 @@ enum SidebarToggleLayout {
 
 /// Right inspector menu items in display order.
 enum InspectorTab: String, CaseIterable, Identifiable {
-    case changes, tasks, memory, skills, mcp, schedule, background, team, workflow, approvals, activity
+    case changes, browser, tasks, memory, skills, mcp, schedule, background, team, workflow, approvals, activity
     var id: String { rawValue }
     var title: String {
         switch self {
         case .changes: return "变更"
+        case .browser: return "浏览器"
         case .tasks: return "任务图"
         case .memory: return "记忆"
         case .skills: return "技能"
@@ -31,6 +32,7 @@ enum InspectorTab: String, CaseIterable, Identifiable {
     var icon: String {
         switch self {
         case .changes: return "arrow.triangle.branch"
+        case .browser: return "globe"
         case .tasks: return "point.3.connected.trianglepath.dotted"
         case .memory: return "brain"
         case .skills: return "book.closed"

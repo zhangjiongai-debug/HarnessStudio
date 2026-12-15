@@ -130,6 +130,40 @@ struct CoreTests {
               && !BrowserSafety.looksLikeLoginPage(url: "https://www.jd.com/", title: "京东(JD.COM)-正品低价")
               && !BrowserSafety.looksLikeLoginPage(url: "https://item.jd.com/1.html", title: "索尼耳机"),
               "Browser safety: login walls detected so the model hands off")
+        check(!BrowserSafety.looksLikeLoginPage(url: "https://example.com/blog/how-to-login-guide", title: "How to log in to Gmail in 5 steps")
+              && !BrowserSafety.looksLikeLoginPage(url: "https://www.jd.com/", title: "京东 登录 注册 购物车")
+              && !BrowserSafety.looksLikeLoginPage(url: "https://item.jd.com/1.html", title: "Sony 耳机 - 验证码识别 通知栏 - 京东")
+              && !BrowserSafety.looksLikeLoginPage(url: "https://docs.example.com/verify-email/tips", title: "Verify email tips")
+              && BrowserSafety.looksLikeLoginPage(url: "https://www.example.com/user/login?next=/", title: "Account")
+              && BrowserSafety.looksLikeLoginPage(url: "https://x.com/a", title: "京东-欢迎登录"),
+              "Browser safety: login detection ignores ordinary pages that merely mention login")
+        let meta = BrowserFingerprint.metadata(product: "HeadlessChrome/159.0.8154.59")
+        let brands = (meta?["brands"] as? [[String: String]])?.map { $0["brand"] ?? "" } ?? []
+        check(brands.contains("Google Chrome") && !brands.contains { $0.contains("Headless") } && meta?["fullVersion"] as? String == "159.0.8154.59"
+              && meta?["platform"] as? String == "macOS" && meta?["mobile"] as? Bool == false && BrowserFingerprint.metadata(product: "") == nil
+              && BrowserFingerprint.major(of: "Chrome/137.0.7151.69") == 137,
+              "Browser fingerprint: client-hint metadata says Google Chrome, never Headless")
+        check(!BrowserFingerprint.acceptLanguage.contains("q=") && BrowserFingerprint.stealthScript.contains("webdriver")
+              && BrowserLauncher.arguments(userDataDir: URL(fileURLWithPath: "/tmp/p")).contains("--restore-last-session"),
+              "Browser launch: session cookies kept (restore-last-session), language header well-formed")
+        // Floating window geometry: viewport follows the window, take-over clicks map back to page pixels
+        let fit = BrowserGeometry.fit(page: CGSize(width: 1000, height: 500), in: CGSize(width: 500, height: 500))
+        check(fit == CGRect(x: 0, y: 0, width: 500, height: 250), "Browser geometry: page aspect-fits, top aligned")
+        let centred = BrowserGeometry.fit(page: CGSize(width: 500, height: 500), in: CGSize(width: 900, height: 500))
+        check(centred.minX == 200 && centred.width == 500 && centred.height == 500, "Browser geometry: letterboxing is centred")
+        check(BrowserGeometry.pagePoint(CGPoint(x: 250, y: 125), page: CGSize(width: 1000, height: 500), in: CGSize(width: 500, height: 500)) == CGPoint(x: 500, y: 250)
+              && BrowserGeometry.pagePoint(CGPoint(x: 250, y: 300), page: CGSize(width: 1000, height: 500), in: CGSize(width: 500, height: 500)) == nil
+              && BrowserGeometry.pagePoint(CGPoint(x: 100, y: 10), page: CGSize(width: 500, height: 500), in: CGSize(width: 900, height: 500)) == nil
+              && BrowserGeometry.pagePoint(CGPoint(x: 450, y: 250), page: CGSize(width: 500, height: 500), in: CGSize(width: 900, height: 500)) == CGPoint(x: 250, y: 250),
+              "Browser geometry: take-over clicks map to page pixels (also when letterboxed, none outside)")
+        // viewport == canvas => 1:1 mapping in the floating window
+        check(BrowserGeometry.pagePoint(CGPoint(x: 333, y: 222), page: CGSize(width: 800, height: 600), in: CGSize(width: 800, height: 600)) == CGPoint(x: 333, y: 222),
+              "Browser geometry: floating window maps 1:1 when the viewport matches")
+        check(BrowserGeometry.viewport(for: CGSize(width: 900.4, height: 640.6)) == CGSize(width: 900, height: 641)
+              && BrowserGeometry.viewport(for: CGSize(width: 200, height: 100)) == BrowserGeometry.minViewport
+              && BrowserGeometry.viewport(for: CGSize(width: 9000, height: 9000)) == BrowserGeometry.maxViewport
+              && BrowserGeometry.viewport(for: CGSize(width: 0, height: 0)) == nil,
+              "Browser geometry: viewport is rounded, clamped, and absent before layout")
         // Keys and URLs
         let enter = BrowserKeys.events(for: BrowserKeys.named("Return")!)
         check(enter.count == 2 && enter[0]["type"] as? String == "keyDown" && enter[0]["text"] as? String == "\r"
@@ -1825,7 +1859,7 @@ struct CoreTests {
         check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
 
-        check(InspectorTab.allCases.count == 12 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: all 12 tabs have icon and title")
+        check(InspectorTab.allCases.count == 11 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: all 11 tabs have icon and title")
     }
 
     static func testWorkspaceRegistry() {

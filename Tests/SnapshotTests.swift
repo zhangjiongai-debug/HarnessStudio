@@ -110,16 +110,35 @@ struct SnapshotTests {
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-tasks.png")
         model.openInspectorTab(.memory)
         snapshot(ContentView().environmentObject(model).environment(\.colorScheme, .dark), size: size, path: "/tmp/harnessstudio-memory-dark.png")
-        // Live AI browser panel against a real local Chrome (skipped when none is installed).
+        // AI browser: the only home is the always-on-top floating window (skipped when no Chrome is installed).
         if model.browser.executable != nil, let bkey = model.selectedSessionID {
-            model.browser.visibleKey = bkey
+            setvbuf(stdout, nil, _IONBF, 0)
             _ = try? await model.browser.navigate(bkey, to: "https://example.com")
+            model.showBrowser(activate: false)
+            let panel = model.browserWindow.panel!
+            precondition(panel.level == .floating && panel.isFloatingPanel && !panel.hidesOnDeactivate && panel.styleMask.contains(.resizable)
+                         && panel.styleMask.contains(.closable) && panel.isVisible, "floating panel flags")
+            precondition(model.browser.visibleKey == bkey, "visible key follows the window")
             for _ in 0..<60 { if model.browserFrames.image != nil { break }; try? await Task.sleep(nanoseconds: 100_000_000) }
-            model.openInspectorTab(.browser)
-            snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-browser.png")
+            panel.setFrame(NSRect(x: 100, y: 100, width: 760, height: 560), display: true)
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            let vp = try? await model.browser.evaluate(model.browser.page(bkey)!, "innerWidth + 'x' + innerHeight")
+            print("floating viewport after resize: \(String(describing: vp)); frame \(model.browserFrames.size); panel \(panel.frame.size)")
+            let clampedSize = panel.delegate?.windowWillResize?(panel, to: NSSize(width: 100, height: 100))
+            precondition(clampedSize == BrowserWindowController.minSize && BrowserWindowController.minSize.width >= 480, "panel min size")
+            precondition(!InspectorTab.allCases.map(\.title).contains("浏览器"), "no browser tab in the right pane")
             model.browser.setController(bkey, .user)
-            snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-browser-takeover.png")
+            panel.setFrame(NSRect(x: 140, y: 120, width: 700, height: 500), display: true)
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            if let rep = panel.contentView?.bitmapImageRepForCachingDisplay(in: panel.contentView!.bounds) {
+                panel.contentView!.cacheDisplay(in: panel.contentView!.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/harnessstudio-browser-floating.png"))
+            }
             print("browser panel: frames=\(model.browserFrames.frames) image=\(model.browserFrames.image != nil)")
+            panel.close()
+            precondition(!panel.isVisible && model.browser.visibleKey == nil, "closing hides the window and stops streaming")
+            model.showBrowser(activate: false)
+            precondition(panel.isVisible && model.browser.visibleKey == bkey, "reopen")
             model.browser.shutdown()
         }
         // Responses model picker with the hover flyout for thinking depth open.

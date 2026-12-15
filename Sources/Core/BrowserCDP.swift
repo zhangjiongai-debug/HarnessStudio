@@ -117,6 +117,15 @@ final class CDPConnection: @unchecked Sendable {
         }
     }
 
+    /// Fire-and-forget command, waiting (bounded) until the frame is handed to the socket. Used for Browser.close at app exit.
+    func sendAndWait(_ method: String, timeout: TimeInterval = 2) {
+        let (id, isClosed) = allocateID()
+        guard !isClosed, let data = try? CDP.encode(id: id, method: method, params: [:], sessionID: nil) else { return }
+        let done = DispatchSemaphore(value: 0)
+        task.send(.string(String(decoding: data, as: UTF8.self))) { _ in done.signal() }
+        _ = done.wait(timeout: .now() + timeout)
+    }
+
     private func allocateID() -> (Int, Bool) {
         lock.lock(); defer { lock.unlock() }
         let id = nextID
@@ -195,6 +204,7 @@ enum BrowserLauncher {
             "--disable-renderer-backgrounding",
             "--window-size=1280,860",
             "--lang=zh-CN",
+            "--restore-last-session",   // keeps session cookies (e.g. Taobao cookie2) across restarts
         ]
         if headless { args.append("--headless=new") }
         args.append("about:blank")

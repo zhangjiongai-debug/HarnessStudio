@@ -212,6 +212,7 @@ final class AppModel: ObservableObject {
     /// Built-in AI browser (isolated headless Chrome) shared by all workspaces; one page per conversation.
     let browser: BrowserManager
     let browserFrames = BrowserFrameModel()
+    let browserWindow = BrowserWindowController()
     @Published var sessions: [SessionController] = []
     private var lastOpened = UserDefaults.standard.dictionary(forKey: "sidebar.lastOpened") as? [String: Date] ?? [:]
 
@@ -305,7 +306,7 @@ final class AppModel: ObservableObject {
         }
         browser.onActivate = { [weak self] key in
             guard let self, key == self.selectedSessionID || key == BrowserManager.sharedKey else { return }
-            if !(self.showInspector && self.inspectorTab == .browser) { self.openInspectorTab(.browser) }
+            self.showBrowser(activate: false)
         }
     }
 
@@ -628,6 +629,13 @@ final class AppModel: ObservableObject {
     }
 
     func bump() { stateVersion &+= 1 }
+
+    /// Opens the always-on-top browser window (the only place the AI browser is shown).
+    func showBrowser(activate: Bool = true) {
+        browser.visibleKey = selectedSessionID ?? BrowserManager.sharedKey
+        browserFrames.update(from: browser.page(browser.visibleKey ?? BrowserManager.sharedKey))
+        browserWindow.show(model: self, activate: activate)
+    }
 
     func openInspectorTab(_ tab: InspectorTab) {
         inspectorTab = tab

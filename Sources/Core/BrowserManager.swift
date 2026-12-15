@@ -21,6 +21,8 @@ final class BrowserPage {
     var frameHeight: Double = 860
     var frameCount = 0
     var screencasting = false
+    /// CSS viewport forced by the floating window (nil = the default 1280x860).
+    var viewport: CGSize?
     var dialogNote: String?
     var canGoBack = false
     var canGoForward = false
@@ -46,6 +48,7 @@ final class BrowserManager {
     private var process: Process?
     private var launching: Task<CDPConnection, Error>?
     private var userAgent: String?
+    private var uaMetadata: [String: Any]?
     /// The conversation whose page is shown in the panel (only that page is screencast).
     var visibleKey: UUID? { didSet { if oldValue != visibleKey { updateScreencasts() } } }
     var downloadStatus: String?
@@ -56,7 +59,18 @@ final class BrowserManager {
     /// The model used a browser tool for this conversation (the UI opens the panel).
     var onActivate: ((UUID) -> Void)?
 
-    init(supportDir: URL) { self.supportDir = supportDir }
+    private var terminationObserver: NSObjectProtocol?
+
+    init(supportDir: URL) {
+        self.supportDir = supportDir
+        // However the app exits (Cmd-Q, Sparkle relaunch, last window closed), let Chrome flush its cookies first.
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name("NSApplicationWillTerminateNotification"), object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.shutdown() }
+        }
+    }
+
+    deinit { if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) } }
 
     var executable: String? { BrowserLauncher.findExecutable(supportDir: supportDir) }
     func page(_ key: UUID) -> BrowserPage? { pages[key] }
@@ -82,8 +96,15 @@ final class BrowserManager {
             let version = try await conn.send("Browser.getVersion", timeout: 10)
             if let ua = version["userAgent"] as? String {
                 self.userAgent = ua.replacingOccurrences(of: "HeadlessChrome", with: "Chrome")
+                self.uaMetadata = BrowserFingerprint.metadata(product: version["product"] as? String ?? "")
             }
             try await conn.send("Target.setDiscoverTargets", ["discover": true], timeout: 10)
+            // --restore-last-session (needed for session cookies) also reopens last run's tabs: close those leftovers.
+            if process != nil, let targets = (try? await conn.send("Target.getTargets", timeout: 10))?["targetInfos"] as? [[String: Any]] {
+                for t in targets where (t["type"] as? String) == "page" {
+                    if let id = t["targetId"] as? String { _ = try? await conn.send("Target.closeTarget", ["targetId": id], timeout: 5) }
+                }
+            }
             return conn
         }
         launching = task
@@ -99,12 +120,28 @@ final class BrowserManager {
         onChange?()
     }
 
+    /// Closes Chrome cleanly (Browser.close) so it flushes cookies / local storage to the profile, then waits for it to exit.
+    /// Killing it with SIGTERM loses the cookie store, which is what made every site ask for a fresh login.
     func shutdown() {
-        connection?.close()
+        let proc = process
+        let conn = connection
         connection = nil
         pages.removeAll()
-        if let process, process.isRunning { process.terminate() }
         process = nil
+        guard let conn, !conn.isClosed else {
+            if let proc, proc.isRunning { proc.terminate() }
+            return
+        }
+        conn.sendAndWait("Browser.close")
+        if let proc {
+            let deadline = Date().addingTimeInterval(8)
+            while proc.isRunning && Date() < deadline { usleep(100_000) }
+            conn.close()
+            if proc.isRunning { proc.terminate() }
+        } else {
+            usleep(1_500_000)   // a Chrome we attached to, not ours to wait on
+            conn.close()
+        }
     }
 
     @discardableResult
@@ -121,12 +158,48 @@ final class BrowserManager {
         try await conn.send("Page.enable", sessionID: sessionID)
         try await conn.send("Page.addScriptToEvaluateOnNewDocument", ["source": BrowserSnapshot.sameTabScript], sessionID: sessionID)
         if let ua = userAgent {
-            _ = try? await conn.send("Emulation.setUserAgentOverride",
-                                 ["userAgent": ua, "acceptLanguage": "zh-CN,zh;q=0.9,en;q=0.8", "platform": "MacIntel"], sessionID: sessionID)
+            var override: [String: Any] = ["userAgent": ua, "acceptLanguage": BrowserFingerprint.acceptLanguage, "platform": "MacIntel"]
+            if let uaMetadata { override["userAgentMetadata"] = uaMetadata }
+            _ = try? await conn.send("Emulation.setUserAgentOverride", override, sessionID: sessionID)
         }
+        _ = try? await conn.send("Page.addScriptToEvaluateOnNewDocument", ["source": BrowserFingerprint.stealthScript], sessionID: sessionID)
         updateScreencasts()
         onChange?()
         return page
+    }
+
+    // MARK: Viewport (floating window)
+
+    private var viewportTasks: [UUID: Task<Void, Never>] = [:]
+
+    /// Debounced: re-lays the page out at the canvas size (nil restores the default viewport).
+    func scheduleViewport(_ key: UUID, canvas: CGSize?) {
+        viewportTasks[key]?.cancel()
+        viewportTasks[key] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.setViewport(key, canvas: canvas)
+        }
+    }
+
+    func setViewport(_ key: UUID, canvas: CGSize?) async {
+        guard let page = pages[key], let connection else { return }
+        let target = canvas.flatMap { BrowserGeometry.viewport(for: $0) }
+        if canvas != nil && target == nil { return }
+        guard page.viewport != target else { return }
+        page.viewport = target
+        if let target {
+            _ = try? await connection.send("Emulation.setDeviceMetricsOverride",
+                                           ["width": Int(target.width), "height": Int(target.height), "deviceScaleFactor": 1, "mobile": false],
+                                           sessionID: page.sessionID, timeout: 5)
+        } else {
+            _ = try? await connection.send("Emulation.clearDeviceMetricsOverride", sessionID: page.sessionID, timeout: 5)
+        }
+    }
+
+    /// Back to the default viewport for every page (docking the floating window).
+    func resetViewports() {
+        for key in pages.keys { scheduleViewport(key, canvas: nil) }
     }
 
     func closePage(_ key: UUID) async {

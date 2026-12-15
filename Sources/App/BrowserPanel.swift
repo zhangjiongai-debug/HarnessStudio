@@ -16,7 +16,7 @@ final class BrowserFrameModel: ObservableObject {
     }
 }
 
-/// Right-sidebar panel: live view of the conversation's AI browser page, address bar, and take-over.
+/// Content of the floating browser window: live view of the conversation's AI browser page, address bar, and take-over.
 struct BrowserPanel: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var frames: BrowserFrameModel
@@ -37,12 +37,12 @@ struct BrowserPanel: View {
             content
         }
         .onAppear { attach() }
-        .onDisappear { model.browser.visibleKey = nil }
         .onChange(of: model.selectedSessionID) { _, _ in attach() }
         .onChange(of: page?.url ?? "") { _, url in if !editingAddress { address = url } }
     }
 
     private func attach() {
+        guard model.browserWindow.isVisible else { frames.update(from: page); address = page?.url ?? ""; return }
         model.browser.visibleKey = key
         frames.update(from: page)
         address = page?.url ?? ""
@@ -99,7 +99,7 @@ struct BrowserPanel: View {
 
     @ViewBuilder private var content: some View {
         if page != nil {
-            BrowserCanvas(image: frames.image, pageSize: frames.size, interactive: userControls, key: key, browser: model.browser)
+            BrowserCanvas(image: frames.image, pageSize: frames.size, interactive: userControls, key: key, browser: model.browser, adaptive: true)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .bottom) {
                     if !userControls {
@@ -137,6 +137,8 @@ struct BrowserCanvas: NSViewRepresentable {
     var interactive: Bool
     var key: UUID
     var browser: BrowserManager
+    /// Floating window: report the canvas size so the page re-lays out to fit.
+    var adaptive = false
 
     func makeNSView(context: Context) -> BrowserCanvasView { BrowserCanvasView() }
 
@@ -145,6 +147,7 @@ struct BrowserCanvas: NSViewRepresentable {
         view.pageSize = pageSize
         view.key = key
         view.browser = browser
+        if view.adaptive != adaptive { view.adaptive = adaptive; view.reportSize() }
         if view.interactive != interactive {
             view.interactive = interactive
             if interactive { view.window?.makeFirstResponder(view) }
@@ -157,7 +160,10 @@ final class BrowserCanvasView: NSView, NSTextInputClient {
     var image: NSImage?
     var pageSize = CGSize(width: 1280, height: 860)
     var interactive = false
-    var key = BrowserManager.sharedKey
+    var adaptive = false
+    var key = BrowserManager.sharedKey {
+        didSet { if oldValue != key { reportSize() } }
+    }
     weak var browser: BrowserManager?
     private var marked = NSMutableAttributedString()
 
@@ -166,12 +172,15 @@ final class BrowserCanvasView: NSView, NSTextInputClient {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     /// Aspect-fit rect of the page inside the view.
-    var pageRect: CGRect {
-        guard pageSize.width > 0, pageSize.height > 0, bounds.width > 0, bounds.height > 0 else { return bounds }
-        let scale = min(bounds.width / pageSize.width, bounds.height / pageSize.height)
-        let w = pageSize.width * scale, h = pageSize.height * scale
-        return CGRect(x: (bounds.width - w) / 2, y: 0, width: w, height: h)
+    var pageRect: CGRect { BrowserGeometry.fit(page: pageSize, in: bounds.size) }
+
+    func reportSize() {
+        guard let browser else { return }
+        browser.scheduleViewport(key, canvas: adaptive ? bounds.size : nil)
     }
+
+    override func layout() { super.layout(); if adaptive { reportSize() } }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); if adaptive { reportSize() } }
 
     override func draw(_ dirtyRect: NSRect) {
         NSColor.windowBackgroundColor.setFill()
@@ -192,10 +201,7 @@ final class BrowserCanvasView: NSView, NSTextInputClient {
 
     /// View point → page CSS pixels.
     func pagePoint(_ event: NSEvent) -> CGPoint? {
-        let p = convert(event.locationInWindow, from: nil)
-        let r = pageRect
-        guard r.contains(p), r.width > 0 else { return nil }
-        return CGPoint(x: (p.x - r.minX) / r.width * pageSize.width, y: (p.y - r.minY) / r.height * pageSize.height)
+        BrowserGeometry.pagePoint(convert(event.locationInWindow, from: nil), page: pageSize, in: bounds.size)
     }
 
     private func modifiers(_ event: NSEvent) -> Int {
@@ -292,4 +298,73 @@ final class BrowserCanvasView: NSView, NSTextInputClient {
         return window?.convertToScreen(r) ?? r
     }
     func characterIndex(for point: NSPoint) -> Int { 0 }
+}
+
+
+/// Always-on-top, freely movable and resizable window that hosts the browser panel; its frame is remembered.
+final class BrowserFloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class BrowserWindowController: NSObject, NSWindowDelegate {
+    static let frameName = "HarnessStudioBrowserPanel"
+    static let minSize = NSSize(width: 520, height: 420)
+    private(set) var panel: BrowserFloatingPanel?
+    private weak var model: AppModel?
+
+    var isVisible: Bool { panel?.isVisible ?? false }
+
+    func show(model: AppModel, activate: Bool = true) {
+        self.model = model
+        let p = panel ?? makePanel(model)
+        if activate { p.makeKeyAndOrderFront(nil) } else { p.orderFrontRegardless() }
+    }
+
+
+    private func makePanel(_ model: AppModel) -> BrowserFloatingPanel {
+        let p = BrowserFloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 920, height: 660),
+                                     styleMask: [.titled, .closable, .resizable, .miniaturizable, .utilityWindow],
+                                     backing: .buffered, defer: false)
+        p.title = "AI 浏览器"
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.hidesOnDeactivate = false
+        p.becomesKeyOnlyIfNeeded = false
+        p.isReleasedWhenClosed = false
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.minSize = Self.minSize
+        p.delegate = self
+        let hosting = NSHostingView(rootView: BrowserPanel(frames: model.browserFrames).environmentObject(model))
+        hosting.sizingOptions = []   // the window, not the SwiftUI content, decides the size
+        p.contentView = hosting
+        p.minSize = Self.minSize
+        if !p.setFrameUsingName(Self.frameName) {
+            if let screen = NSScreen.main?.visibleFrame {
+                p.setFrameOrigin(NSPoint(x: screen.maxX - p.frame.width - 24, y: screen.maxY - p.frame.height - 24))
+            } else { p.center() }
+        }
+        p.setFrameAutosaveName(Self.frameName)
+        var frame = p.frame
+        frame.size.width = max(frame.width, Self.minSize.width)
+        frame.size.height = max(frame.height, Self.minSize.height)
+        if frame != p.frame { p.setFrame(frame, display: false) }
+        panel = p
+        return p
+    }
+
+    /// SwiftUI resets NSWindow.minSize from its content, so the minimum is enforced here.
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize {
+        Self.clamped(frameSize)
+    }
+
+    static func clamped(_ size: NSSize) -> NSSize {
+        NSSize(width: max(size.width, minSize.width), height: max(size.height, minSize.height))
+    }
+
+    /// Closing the window only hides it (the page keeps running); it stops streaming frames until reopened.
+    func windowWillClose(_ notification: Notification) {
+        model?.browser.visibleKey = nil
+    }
 }

@@ -182,16 +182,110 @@ struct BrowserSnapshot: Codable, Equatable {
     """#
 }
 
+// MARK: - Geometry (shared by the docked panel and the floating window)
+
+enum BrowserGeometry {
+    static let minViewport = CGSize(width: 480, height: 320)
+    static let maxViewport = CGSize(width: 2560, height: 1600)
+
+    /// Aspect-fit rect of a page of size 'page' inside a view of size 'bounds', centred horizontally and top-aligned.
+    static func fit(page: CGSize, in bounds: CGSize) -> CGRect {
+        guard page.width > 0, page.height > 0, bounds.width > 0, bounds.height > 0 else { return CGRect(origin: .zero, size: bounds) }
+        let scale = min(bounds.width / page.width, bounds.height / page.height)
+        let w = page.width * scale, h = page.height * scale
+        return CGRect(x: (bounds.width - w) / 2, y: 0, width: w, height: h)
+    }
+
+    /// View point (top-left origin) → page CSS pixels; nil outside the drawn page.
+    static func pagePoint(_ point: CGPoint, page: CGSize, in bounds: CGSize) -> CGPoint? {
+        let r = fit(page: page, in: bounds)
+        guard r.width > 0, r.height > 0, r.contains(point) else { return nil }
+        return CGPoint(x: (point.x - r.minX) / r.width * page.width, y: (point.y - r.minY) / r.height * page.height)
+    }
+
+    /// The CSS viewport the page should lay out at for a canvas of this size (floating window): whole pixels, clamped to sane bounds.
+    /// nil while the canvas has no real size yet.
+    static func viewport(for canvas: CGSize) -> CGSize? {
+        guard canvas.width >= 8, canvas.height >= 8 else { return nil }
+        let w = min(max(canvas.width.rounded(), minViewport.width), maxViewport.width)
+        let h = min(max(canvas.height.rounded(), minViewport.height), maxViewport.height)
+        return CGSize(width: w, height: h)
+    }
+}
+
+// MARK: - Fingerprint
+
+/// Makes the headless Chrome look like the ordinary Chrome it is: the UA override alone left navigator.userAgentData empty and
+/// dropped the Sec-CH-UA headers, a classic headless tell that login / risk-control walls act on.
+enum BrowserFingerprint {
+    /// Chrome appends the q values itself.
+    static let acceptLanguage = "zh-CN,zh,en"
+
+    static func major(of product: String) -> Int? {
+        guard let version = product.split(separator: "/").last, let major = version.split(separator: ".").first else { return nil }
+        return Int(major)
+    }
+
+    static func fullVersion(of product: String) -> String? {
+        product.split(separator: "/").last.map(String.init)
+    }
+
+    /// Emulation.setUserAgentOverride.userAgentMetadata; nil when the product string isn't parseable.
+    static func metadata(product: String, arch: String? = nil) -> [String: Any]? {
+        guard let major = major(of: product), let full = fullVersion(of: product) else { return nil }
+        #if arch(arm64)
+        let architecture = arch ?? "arm"
+        #else
+        let architecture = arch ?? "x86"
+        #endif
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let brands: [[String: String]] = [["brand": "Not.A/Brand", "version": "8"], ["brand": "Chromium", "version": String(major)],
+                                          ["brand": "Google Chrome", "version": String(major)]]
+        let full_: [[String: String]] = [["brand": "Not.A/Brand", "version": "8.0.0.0"], ["brand": "Chromium", "version": full],
+                                         ["brand": "Google Chrome", "version": full]]
+        return ["brands": brands, "fullVersionList": full_, "fullVersion": full, "platform": "macOS",
+                "platformVersion": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", "architecture": architecture,
+                "model": "", "mobile": false, "bitness": "64", "wow64": false]
+    }
+
+    /// Runs before any page script. The remaining headless leaks; navigator.webdriver is already false via the launch flag.
+    static let stealthScript = #"""
+    (() => {
+      try { if (navigator.webdriver) Object.defineProperty(Navigator.prototype, 'webdriver', { get: () => false }); } catch (e) {}
+      try {
+        const q = navigator.permissions && navigator.permissions.query.bind(navigator.permissions);
+        if (q) navigator.permissions.query = p => (p && p.name === 'notifications') ? Promise.resolve({ state: Notification.permission === 'denied' ? 'prompt' : Notification.permission, onchange: null }) : q(p);
+      } catch (e) {}
+      try { if (!window.chrome) window.chrome = { runtime: {} }; } catch (e) {}
+      try {   // headless reports an 800x600 screen
+        if (screen.width <= 800) {
+          const dims = { width: 1440, height: 900, availWidth: 1440, availHeight: 875, availLeft: 0, availTop: 25 };
+          for (const k in dims) Object.defineProperty(Screen.prototype, k, { get: () => dims[k], configurable: true });
+        }
+      } catch (e) {}
+    })();
+    """#
+}
+
 // MARK: - Safety
 
 enum BrowserSafety {
     /// Login / captcha walls (JD and Taobao send anonymous visitors here). The model must hand off instead of filling them.
     static func looksLikeLoginPage(url: String, title: String) -> Bool {
-        let host = URL(string: url)?.host?.lowercased() ?? ""
-        let path = URL(string: url)?.path.lowercased() ?? ""
+        let parsed = URL(string: url)
+        let host = parsed?.host?.lowercased() ?? ""
         if host.hasPrefix("passport.") || host.hasPrefix("login.") || host.hasPrefix("signin.") || host.hasPrefix("accounts.") { return true }
-        if path.contains("/login") || path.contains("/signin") || path.contains("captcha") || path.contains("verify") { return true }
-        return ["欢迎登录", "登录页", "安全验证", "验证码", "Sign in", "Log in"].contains { title.localizedCaseInsensitiveContains($0) }
+        // Whole path segments only: /blog/how-to-login-guide or /verify-email-tips must not count.
+        let segments = (parsed?.path.lowercased() ?? "").split(separator: "/").map(String.init)
+        if segments.contains(where: { ["login", "login.html", "login.aspx", "signin", "sign-in", "passport", "captcha"].contains($0) }) { return true }
+        // Titles that START with the wall's name ("京东-欢迎登录" is JD's), not any page that mentions logging in.
+        let t = title.trimmingCharacters(in: .whitespaces)
+        let tail = t.split(whereSeparator: { "-–—_|·".contains($0) }).last.map { $0.trimmingCharacters(in: .whitespaces) } ?? t
+        return [t, tail].contains { candidate in
+            ["欢迎登录", "登录", "账号登录", "安全验证", "请登录", "验证码", "Sign in", "Log in", "Login"].contains {
+                candidate.caseInsensitiveCompare($0) == .orderedSame || candidate.lowercased().hasPrefix($0.lowercased() + " ")
+            }
+        }
     }
 
     /// Final purchase / payment steps: always need the user's confirmation.

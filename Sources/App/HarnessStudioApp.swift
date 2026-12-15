@@ -120,6 +120,9 @@ struct HarnessStudioApp: App {
             CommandGroup(after: .appInfo) {
                 Button("检查更新…") { appDelegate.updaterController.checkForUpdates(nil) }
             }
+            CommandGroup(after: .windowArrangement) {
+                Button("显示 AI 浏览器") { model.showBrowser() }.keyboardShortcut("b", modifiers: [.command, .option])
+            }
             CommandGroup(replacing: .newItem) {
                 Button("新建会话") { model.newSession() }.keyboardShortcut("n", modifiers: .command)
                 Button("复制当前会话") { if let id = model.selectedSessionID { model.duplicateSession(id) } }

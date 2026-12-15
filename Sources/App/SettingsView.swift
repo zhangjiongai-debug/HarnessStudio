@@ -543,7 +543,7 @@ struct GeneralSettingsView: View {
                 Toggle("启用持久化任务图工具（create_task / claim_task 等）", isOn: binding(\.enableTaskGraphTools))
                 Toggle("启用定时任务工具（schedule_cron 等）", isOn: binding(\.enableScheduleTools))
                 Toggle("启用工作流工具（Workflow）", isOn: binding(\.enableWorkflowTools))
-                Toggle("启用 AI 浏览器（browser_* 工具，右栏可实时查看和接管）", isOn: binding(\.browserEnabled))
+                Toggle("启用 AI 浏览器（browser_* 工具，悬浮窗口实时查看和接管）", isOn: binding(\.browserEnabled))
                 Text("普通单人编码会话默认隐藏上述高级工具以减少每轮工具定义开销；若工作区已有对应资源则自动启用。单次运行内工具列表保持冻结以保护 Prompt Cache。")
                     .font(.caption).foregroundStyle(.secondary)
             }

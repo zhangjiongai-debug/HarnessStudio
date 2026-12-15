@@ -47,6 +47,19 @@ enum SkillDocument {
         workspace.appendingPathComponent("skills/\(name)/SKILL.md")
     }
 
+    static func trash(_ skill: SkillInfo, in root: URL) throws {
+        let file = URL(fileURLWithPath: skill.path)
+        let folder = file.deletingLastPathComponent()
+        guard file.lastPathComponent == "SKILL.md",
+              folder.deletingLastPathComponent().path == root.path else {
+            throw ToolError("技能路径不在指定的技能目录中")
+        }
+        // Never remove the containing directory: it may hold unrelated user files.
+        try DefinitionFile.trash(file, directories: [root, folder]) { data in
+            data.elementsEqual(skill.content.utf8)
+        }
+    }
+
     /// Writes `text` to `file`. When `overwrite` is false, fails if the file already exists.
     static func save(_ text: String, to file: URL, overwrite: Bool) throws {
         if let err = validateMarkdown(text) { throw SkillDocumentError.invalidDocument(err) }
@@ -70,5 +83,29 @@ enum SkillDocumentError: LocalizedError, Equatable {
         case .invalidName(let m), .invalidDocument(let m), .writeFailed(let m): return m
         case .alreadyExists: return "已有同名技能，请改名或直接编辑已有技能"
         }
+    }
+}
+
+/// Only trash regular definition files. Check each directory below the trusted
+/// workspace/app support base without following symlinks. No permanent fallback.
+enum DefinitionFile {
+    static func trash(_ file: URL, directories: [URL], matches: (Data) -> Bool) throws {
+        let fm = FileManager.default
+        guard let root = directories.first else { throw ToolError("缺少定义目录") }
+        var parent = root.deletingLastPathComponent()
+        for directory in directories {
+            guard directory.deletingLastPathComponent().path == parent.path,
+                  ![".", ".."].contains(directory.lastPathComponent),
+                  try fm.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType == .typeDirectory else {
+                throw ToolError("目录不安全或为符号链接，已取消删除")
+            }
+            parent = directory
+        }
+        guard file.deletingLastPathComponent().path == parent.path,
+              try fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeRegular,
+              try matches(Data(contentsOf: file)) else {
+            throw ToolError("文件已变更或不是普通文件，请刷新后重试")
+        }
+        try fm.trashItem(at: file, resultingItemURL: nil)
     }
 }

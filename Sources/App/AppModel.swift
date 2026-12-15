@@ -435,8 +435,8 @@ final class AppModel: ObservableObject {
         let norm = WorkspaceRegistry.normalize(workspacePath)
         if let existing = harnesses[norm] { return existing }
         let ws = URL(fileURLWithPath: norm)
-        let h = Harness(workspace: ws, settings: config.settings, extraSkillDirs: [globalSkillsDir], hooksConfigURL: hooksURL)
-        h.registerBrowserTools(browser)
+        let h = Harness(workspace: ws, settings: config.settings, extraSkillDirs: [globalSkillsDir], hooksConfigURL: hooksURL, chatOnly: isDefaultWorkspace(norm))
+        if !h.chatOnly { h.registerBrowserTools(browser) }
         h.approvalHandler = { [weak self] req in
             guard let self else { return .deny }
             return await self.requestApproval(req)
@@ -468,7 +468,7 @@ final class AppModel: ObservableObject {
         }
         harnesses[norm] = h
         applyProvider(to: h)
-        h.cron.start()
+        if !h.chatOnly { h.cron.start() }
         h.mcp.apply(enabledMCP(in: norm))
         bump()
         return h
@@ -667,13 +667,14 @@ final class AppModel: ObservableObject {
     }
 
     func enabledMCP(in path: String) -> [MCPServerConfig] {
+        guard !isDefaultWorkspace(path) else { return [] }
         let ids = config.workspaceMCP[WorkspaceRegistry.normalize(path)] ?? []
         return config.mcpServers.filter { ids.contains($0.id) }
     }
 
     func setMCPEnabled(_ id: UUID, enabled: Bool, in path: String) {
         let norm = WorkspaceRegistry.normalize(path)
-        guard config.workspaces.contains(norm), config.mcpServers.contains(where: { $0.id == id }) else { return }
+        guard !isDefaultWorkspace(norm), config.workspaces.contains(norm), config.mcpServers.contains(where: { $0.id == id }) else { return }
         if enabled { config.workspaceMCP[norm, default: []].insert(id) }
         else { config.workspaceMCP[norm]?.remove(id) }
         harness(for: norm).mcp.apply(enabledMCP(in: norm))
@@ -1119,9 +1120,11 @@ final class SessionController: ObservableObject, Identifiable {
 
     private func configureRunner() {
         runner.config.maxTurns = app.config.settings.effectiveInteractiveMaxTurns
-        runner.planMode = record.planMode
-        runner.todo.set(record.todos)
-        if let g = record.goal { try? runner.goal.set(g) }
+        if !sessionHarness.chatOnly {
+            runner.planMode = record.planMode
+            runner.todo.set(record.todos)
+            if let g = record.goal { try? runner.goal.set(g) }
+        }
         runner.goal.onChange = { [weak self] in
             guard let self else { return }
             self.record.goal = self.runner.goal.condition
@@ -1324,6 +1327,10 @@ final class SessionController: ObservableObject, Identifiable {
     func handleCommand(_ t: String) -> Bool {
         let parts = t.split(separator: " ", maxSplits: 1).map(String.init)
         let arg = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+        if sessionHarness.chatOnly && ["/plan", "/goal", "/rewind", "/undo"].contains(parts[0].lowercased()) {
+            record.notices.append(ChatNotice(text: "请先为此会话选择工作区，再使用该命令。"))
+            return true
+        }
         switch parts[0].lowercased() {
         case "/plan":
             if arg.isEmpty {
@@ -1421,7 +1428,7 @@ final class SessionController: ObservableObject, Identifiable {
     }
 
     var canApprovePlan: Bool {
-        guard record.planMode, !isRunning, let last = record.messages.last else { return false }
+        guard !sessionHarness.chatOnly, record.planMode, !isRunning, let last = record.messages.last else { return false }
         return last.role == .assistant && !last.hasToolUse && !last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 

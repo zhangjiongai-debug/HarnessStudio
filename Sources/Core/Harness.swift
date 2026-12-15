@@ -94,6 +94,7 @@ enum WakeReason: Equatable {
 @MainActor
 final class Harness {
     let workspace: URL
+    let chatOnly: Bool
     var settings: HarnessSettings { didSet { applySettings() } }
     var provider: ModelProvider? {
         didSet {
@@ -145,10 +146,13 @@ final class Harness {
         runners.append(WeakRunner(value: r))
     }
 
-    init(workspace: URL, settings: HarnessSettings = HarnessSettings(), extraSkillDirs: [URL] = [], hooksConfigURL: URL? = nil) {
+    init(workspace: URL, settings: HarnessSettings = HarnessSettings(), extraSkillDirs: [URL] = [], hooksConfigURL: URL? = nil, chatOnly: Bool = false) {
+        self.chatOnly = chatOnly
         self.workspace = workspace.standardizedFileURL
         self.settings = settings
-        try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        // The default path is a session routing key, not a source of chat resources.
+        let workspace = chatOnly ? FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) : self.workspace
+        if !chatOnly { try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true) }
         compactor = ContextCompactor(transcriptDir: workspace.appendingPathComponent(".transcripts"),
                                      toolResultsDir: workspace.appendingPathComponent(".task_outputs/tool-results"))
         compactor.keepRecentResults = 8
@@ -159,8 +163,8 @@ final class Harness {
         tasks = TaskStore(directory: workspace.appendingPathComponent(".tasks"))
         cron = CronScheduler(durableURL: workspace.appendingPathComponent(".scheduled_tasks.json"),
                              runsURL: workspace.appendingPathComponent(".runtime/cron_runs.json"))
-        workflows = WorkflowRuntime(store: workspace.appendingPathComponent(".runtime"), workflowsDir: workspace.appendingPathComponent("workflows"))
-        skills = SkillLoader(directories: [workspace.appendingPathComponent("skills")] + extraSkillDirs)
+        workflows = WorkflowRuntime(store: workspace.appendingPathComponent(".runtime"), workflowsDir: workspace.appendingPathComponent("workflows"), enabled: !chatOnly)
+        skills = SkillLoader(directories: chatOnly ? [] : [workspace.appendingPathComponent("skills")] + extraSkillDirs)
         shellHooks = ShellHookManager(configURL: hooksConfigURL, workspace: workspace.standardizedFileURL)
         team = TeamManager(harness: self, mailboxDir: workspace.appendingPathComponent(".mailboxes"))
         mcp.registry = registry
@@ -174,6 +178,8 @@ final class Harness {
             return text
         }
         compactor.onEvent = { [weak self] t in self?.log("压缩", t) }
+        applySettings()
+        guard !chatOnly else { return }
         memory.asker = { [weak self] prompt, maxTokens in
             guard let self, let p = self.lightweightProvider ?? self.provider else { throw ProviderError.notConfigured("no model") }
             let (text, usage) = try await p.askWithUsage(system: "", prompt: prompt, maxTokens: maxTokens)
@@ -213,7 +219,6 @@ final class Harness {
         }
         shellHooks.log = { [weak self] t in self?.log("钩子", t) }
         shellHooks.onChange = changed
-        applySettings()
         registerBuiltinTools()
         installShellHooks()
         installHooks()
@@ -235,7 +240,7 @@ final class Harness {
     private func applySettings() {
         compactor.contextCharLimit = settings.contextCharLimit
         syncCompactorWithProvider()
-        shellHooks.enabled = settings.shellHooksEnabled
+        shellHooks.enabled = !chatOnly && settings.shellHooksEnabled
     }
 
     // MARK: File modification tracking for safe edits
@@ -458,6 +463,7 @@ final class Harness {
     func rootAgent(_ name: String) -> String { name.hasPrefix("sub-") ? "lead" : name }
 
     func pendingInjections(for runner: AgentRunner) -> [String] {
+        guard !chatOnly else { return [] }
         var out: [String] = []
         let results = background.collect(for: runner.name, sessionID: runner.effectiveRootSessionID)
         if !results.isEmpty { out.append("<background-results>\n" + results.joined(separator: "\n\n") + "\n</background-results>") }
@@ -503,6 +509,7 @@ final class Harness {
     }
 
     func toolSpecs(for runner: AgentRunner) -> [ToolSpec] {
+        guard !chatOnly else { return [] }
         let cfg = runner.config
         let readOnly = settings.permissionMode == .readOnly || runner.planMode
         let optionalEnabled = enabledOptionalCategories(for: runner)
@@ -571,6 +578,7 @@ final class Harness {
     }
 
     func systemPrompt(for runner: AgentRunner, relevantMemories: String = "") -> String {
+        guard !chatOnly else { return "You are HarnessStudio. Answer in the user’s language. No workspace is selected. You cannot access files, tools, memory, skills, MCP or workflows. If a task requires these features, ask the user to select a workspace for this conversation." }
         let cfg = runner.config
         let optionalEnabled = enabledOptionalCategories(for: runner)
         var parts: [String] = []
@@ -630,6 +638,7 @@ final class Harness {
     /// Per-round volatile state (todos, turn counter/budget, wall-clock time) injected transiently at the tail
     /// of the latest user turn so the static system prompt and historical prefix stay 100% cacheable.
     func runtimeContext(for runner: AgentRunner, turnInfo: (current: Int, limit: Int)? = nil, now: Date = Date()) -> String {
+        guard !chatOnly else { return "" }
         var items: [String] = []
         if runner.planMode {
             if runner.config.role == .main {

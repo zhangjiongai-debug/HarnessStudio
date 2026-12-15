@@ -50,10 +50,13 @@ final class WorkflowRuntime {
     var onChange: (() -> Void)?
     private(set) var runs: [WorkflowRunSnapshot] = []
 
-    init(store: URL, workflowsDir: URL) {
+    private let enabled: Bool
+
+    init(store: URL, workflowsDir: URL, enabled: Bool = true) {
+        self.enabled = enabled
         self.store = store
         self.workflowsDir = workflowsDir
-        loadRuns()
+        if enabled { loadRuns() }
     }
 
     static let sample = WorkflowDefinition(
@@ -70,20 +73,49 @@ final class WorkflowRuntime {
         output: "{{steps.verify}}",
         builtin: true)
 
-    var definitions: [WorkflowDefinition] {
-        var defs = [Self.sample]
+    // Keep the actual source: imported JSON filenames need not match the name field.
+    struct Entry: Identifiable {
+        let definition: WorkflowDefinition
+        let file: URL?
+        let source: Data?
+        var id: String { definition.name }
+    }
+
+    var entries: [Entry] {
+        guard enabled else { return [] }
+        var defs = [Entry(definition: Self.sample, file: nil, source: nil)]
         if let files = try? FileManager.default.contentsOfDirectory(at: workflowsDir, includingPropertiesForKeys: nil) {
             for f in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) where f.pathExtension == "json" {
-                if let d = try? JSONDecoder().decode(WorkflowDefinition.self, from: Data(contentsOf: f)) {
-                    defs.removeAll { $0.name == d.name }
-                    defs.append(d)
+                if let data = try? Data(contentsOf: f),
+                   let d = try? JSONDecoder().decode(WorkflowDefinition.self, from: data) {
+                    defs.removeAll { $0.id == d.name }
+                    defs.append(Entry(definition: d, file: f, source: data))
                 }
             }
         }
         return defs
     }
 
+    var definitions: [WorkflowDefinition] { entries.map(\.definition) }
+
+    // Persisted running snapshots may be left behind after an interrupted launch.
+    private var activeRuns = 0
+    var isRunning: Bool { activeRuns > 0 }
+
+    func trash(_ entry: Entry) throws {
+        guard !isRunning else { throw ToolError("工作流正在运行，请稍后再删除") }
+        guard entry.definition.builtin != true, let file = entry.file, file.pathExtension == "json",
+              entries.first(where: { $0.id == entry.id })?.file == file else {
+            throw ToolError("内置工作流或来源已变更，无法删除")
+        }
+        try DefinitionFile.trash(file, directories: [workflowsDir]) { data in
+            data == entry.source
+        }
+        onChange?()
+    }
+
     func save(_ def: WorkflowDefinition) throws {
+        guard enabled else { throw ToolError("请先选择工作区") }
         try FileManager.default.createDirectory(at: workflowsDir, withIntermediateDirectories: true)
         let e = JSONEncoder(); e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         var d = def; d.builtin = nil
@@ -148,6 +180,11 @@ final class WorkflowRuntime {
         guard let agent else { throw ProviderError.notConfigured("工作流没有可用模型") }
         try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
 
+        activeRuns += 1
+        defer {
+            activeRuns -= 1
+            onChange?()
+        }
         var cache: [String: String] = [:]
         var runArgs = args.objectValue != nil ? args : .object([:])
         let runId: String

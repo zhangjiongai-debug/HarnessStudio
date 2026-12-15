@@ -222,7 +222,7 @@ struct ChatView: View {
         let _ = model.stateVersion
         let sessionDiffs = session.sessionHarness.checkpoints.sessionChanges(for: session.id)
         VStack(spacing: 0) {
-            if let goal = session.record.goal { goalBar(goal) }
+            if !session.sessionHarness.chatOnly, let goal = session.record.goal { goalBar(goal) }
             HStack(spacing: 10) {
                 if !sessionDiffs.isEmpty {
                     let added = sessionDiffs.reduce(0) { $0 + $1.addedLines }
@@ -625,7 +625,7 @@ struct ChatView: View {
                 if input.isEmpty {
                     Text(session.isRunning
                          ? "运行中…可继续输入，结束后自动发送"
-                         : (session.record.planMode
+                         : (!session.sessionHarness.chatOnly && session.record.planMode
                             ? "计划模式（只读）：描述需求，模型将先输出方案供你确认…"
                             : "输入任务，输入 / 查看命令，Enter 换行，⌘Enter 或点发送按钮提交"))
                         .foregroundStyle(.tertiary)
@@ -671,7 +671,7 @@ struct ChatView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(session.record.planMode ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.12))
+                .strokeBorder(!session.sessionHarness.chatOnly && session.record.planMode ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.12))
         )
         .overlay(alignment: .topTrailing) {
             if !session.queued.isEmpty {
@@ -780,18 +780,20 @@ struct ChatView: View {
         .buttonStyle(.plain)
         .anchorPreference(key: ComposerMenuAnchor.self, value: .bounds) { $0 }
         .accessibilityLabel("更多操作")
-        .help("添加图片、计划或目标")
+        .help(session.sessionHarness.chatOnly ? "添加图片" : "添加图片、计划或目标")
     }
 
     private var composerActions: some View {
         VStack(spacing: 2) {
             composerAction("添加图片…", symbol: "photo") { pickImages() }
-            Divider().padding(.vertical, 3)
-            composerAction("计划", symbol: "map", selected: session.record.planMode) {
-                session.setPlanMode(!session.record.planMode)
+            if !session.sessionHarness.chatOnly {
+                Divider().padding(.vertical, 3)
+                composerAction("计划", symbol: "map", selected: session.record.planMode) {
+                    session.setPlanMode(!session.record.planMode)
+                }
+                .accessibilityIdentifier("composer-plan-mode-button")
+                composerAction("目标…", symbol: "target") { showGoalEditor = true }
             }
-            .accessibilityIdentifier("composer-plan-mode-button")
-            composerAction("目标…", symbol: "target") { showGoalEditor = true }
         }
         .padding(6)
         .frame(width: 180)

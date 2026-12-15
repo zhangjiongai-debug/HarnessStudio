@@ -7,23 +7,43 @@ struct InspectorView: View {
     var body: some View {
         let _ = model.stateVersion
         Group {
-            switch model.inspectorTab {
-            case .workspace: WorkspaceOverview().id(model.config.workspacePath)
-            case .changes: ChangesPanel()
-            case .browser: BrowserPanel(frames: model.browserFrames, docked: true)
-            case .tasks: TaskGraphPanel()
-            case .memory: MemoryPanel()
-            case .skills: SkillsPanel()
-            case .mcp: MCPPanel()
-            case .schedule: SchedulePanel()
-            case .background: BackgroundPanel()
-            case .team: TeamPanel()
-            case .workflow: WorkflowPanel()
-            case .approvals: ApprovalsPanel()
-            case .activity: ActivityPanel()
+            if let session = model.selectedSession, !session.sessionHarness.chatOnly,
+               session.workspacePath == model.config.workspacePath {
+                panels.id(session.workspacePath)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Label("未选择工作区", systemImage: "folder").font(.headline)
+                        Text("当前仅支持问答。请在输入框下方为此会话选择工作区，启用以下功能。")
+                            .font(.callout).foregroundStyle(.secondary)
+                        ForEach([InspectorTab.memory, .skills, .mcp, .workflow], id: \.self) { tab in
+                            Divider()
+                            Label(tab.title, systemImage: tab.icon).font(.headline)
+                            Text("暂无\(tab.title)").font(.callout).foregroundStyle(.secondary)
+                        }
+                    }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder private var panels: some View {
+        switch model.inspectorTab {
+        case .workspace: WorkspaceOverview()
+        case .changes: ChangesPanel()
+        case .browser: BrowserPanel(frames: model.browserFrames, docked: true)
+        case .tasks: TaskGraphPanel()
+        case .memory: MemoryPanel()
+        case .skills: SkillsPanel()
+        case .mcp: MCPPanel()
+        case .schedule: SchedulePanel()
+        case .background: BackgroundPanel()
+        case .team: TeamPanel()
+        case .workflow: WorkflowPanel()
+        case .approvals: ApprovalsPanel()
+        case .activity: ActivityPanel()
+        }
     }
 }
 
@@ -369,6 +389,52 @@ struct SkillEditorSession: Identifiable, Equatable {
     }
 }
 
+private struct DefinitionDeleteButton: View {
+    let title: String
+    let details: String
+    let busy: Bool
+    let action: () throws -> Void
+
+    // Keep the exact source and action the user saw, even if a same-name row refreshes.
+    private struct Request {
+        let title: String
+        let details: String
+        let action: () throws -> Void
+    }
+    @State private var request: Request?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Button(role: .destructive) {
+            request = Request(title: title, details: details, action: action)
+        } label: { Image(systemName: "trash") }
+        .buttonStyle(.borderless)
+        .disabled(busy)
+        .help(busy ? "运行中，暂不能删除" : title)
+        .accessibilityLabel(Text(title))
+        .alert(request?.title ?? title, isPresented: Binding(
+            get: { request != nil }, set: { if !$0 { request = nil } }
+        ), presenting: request) { item in
+            Button("移到废纸篓", role: .destructive) {
+                do { try item.action() }
+                catch { errorMessage = error.localizedDescription }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { item in Text(item.details) }
+        .alert("删除失败", isPresented: Binding(
+            get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
+        )) { Button("好", role: .cancel) {} } message: { Text(errorMessage ?? "") }
+    }
+}
+
+@MainActor
+private func definitionBusy(_ model: AppModel, _ h: Harness, global: Bool = false) -> Bool {
+    if global {
+        return model.harnesses.values.contains { definitionBusy(model, $0) }
+    }
+    return model.isWorkspaceRunning(h.workspace.path) || h.workflows.isRunning
+}
+
 struct SkillsPanel: View {
     @EnvironmentObject var model: AppModel
     @State private var expanded: String?
@@ -378,7 +444,8 @@ struct SkillsPanel: View {
 
     var body: some View {
         let _ = model.stateVersion
-        let loader = model.harness.skills
+        let h = model.harness
+        let loader = h.skills
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 PanelHeader(title: "技能", subtitle: "系统提示里只放清单，用到时 load_skill 再展开全文")
@@ -397,13 +464,32 @@ struct SkillsPanel: View {
                 }
                 if loader.all.isEmpty { Text("没有技能。点「新建」在应用内编写 skills/<名称>/SKILL.md（需带 name/description 头）。").font(.callout).foregroundStyle(.secondary) }
                 ForEach(loader.all) { s in
+                    let file = URL(fileURLWithPath: s.path)
+                    let global = file.deletingLastPathComponent().deletingLastPathComponent().path == model.globalSkillsDir.path
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(s.name).bold()
+                            if global { Text("全局").font(.caption2).foregroundStyle(.secondary) }
                             Spacer()
                             Button { editor = editSession(s) } label: { Image(systemName: "square.and.pencil") }
                                 .buttonStyle(.borderless)
                                 .help("在应用内编辑")
+                            DefinitionDeleteButton(
+                                title: "删除\(global ? "全局" : "工作区")技能「\(s.name)」？",
+                                details: (global ? "此操作影响所有工作区。" : "") + "仅移走 SKILL.md，保留目录及其他文件。\n\(file.path)",
+                                busy: definitionBusy(model, h, global: global)
+                            ) {
+                                guard model.harness === h, !definitionBusy(model, h, global: global) else {
+                                    throw ToolError("工作区已切换或正在运行，请稍后重试")
+                                }
+                                let root = global ? model.globalSkillsDir : h.workspace.appendingPathComponent("skills")
+                                try SkillDocument.trash(s, in: root)
+                                for target in model.harnesses.values where global || target === h {
+                                    target.skills.scan()
+                                }
+                                expanded = nil
+                                model.bump()
+                            }
                         }
                         Text(s.description).font(.caption).foregroundStyle(.secondary)
                         if expanded == s.name {
@@ -751,23 +837,45 @@ struct WorkflowPanel: View {
 
     var body: some View {
         let _ = model.stateVersion
-        let rt = model.harness.workflows
+        let h = model.harness
+        let rt = h.workflows
+        let entries = rt.entries
+        let visible = entries.filter { workflowName == nil || $0.id == workflowName }
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
                 PanelHeader(title: "工作流", subtitle: "保存在工作区 workflows/*.json；每步结果写入日志，失败可从断点续跑")
-                Button("打开 workflows 目录") {
-                    try? FileManager.default.createDirectory(at: rt.workflowsDir, withIntermediateDirectories: true)
-                    NSWorkspace.shared.open(rt.workflowsDir)
+                HStack {
+                    Button("刷新") { rt.loadRuns(); model.bump() }
+                    Button("打开 workflows 目录") {
+                        try? FileManager.default.createDirectory(at: rt.workflowsDir, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(rt.workflowsDir)
+                    }
                 }
                 Text("参数（JSON）").font(.caption)
                 TextEditor(text: $argsText).font(.caption.monospaced()).frame(height: 80).border(Color.secondary.opacity(0.3))
-                ForEach(rt.definitions.filter { workflowName == nil || $0.name == workflowName }) { d in
+                if visible.isEmpty { Text("未找到该工作流。").foregroundStyle(.secondary) }
+                ForEach(visible) { entry in
+                    let d = entry.definition
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(d.name).bold()
                             if d.builtin == true { Text("内置").font(.caption2).foregroundStyle(.secondary) }
                             Spacer()
                             Button(running == d.name ? "运行中…" : "运行") { run(d.name, resume: nil) }.disabled(running != nil)
+                            if d.builtin != true, let file = entry.file {
+                                DefinitionDeleteButton(
+                                    title: "删除工作流「\(d.name)」？",
+                                    details: "仅移走工作流定义，保留运行记录和日志。\n\(file.path)",
+                                    busy: running != nil || definitionBusy(model, h)
+                                ) {
+                                    guard model.harness === h, running == nil, !definitionBusy(model, h) else {
+                                        throw ToolError("工作区已切换或正在运行，请稍后重试")
+                                    }
+                                    try rt.trash(entry)
+                                    output = ""
+                                    model.bump()
+                                }
+                            }
                         }
                         Text(d.description).font(.caption).foregroundStyle(.secondary)
                         Text(d.phases.map { "\($0.name)(\($0.steps.count))" }.joined(separator: " → ")).font(.caption.monospaced())
@@ -787,7 +895,7 @@ struct WorkflowPanel: View {
                             Text(r.runId).font(.caption2.monospaced()).lineLimit(1)
                             Spacer()
                             Text(r.status).font(.caption).foregroundStyle(r.status == "completed" ? .green : r.status == "failed" ? .red : .blue)
-                            if r.status == "failed" { Button("续跑") { run(r.workflowName, resume: r.runId) }.disabled(running != nil) }
+                            if r.status == "failed", entries.contains(where: { $0.id == r.workflowName }) { Button("续跑") { run(r.workflowName, resume: r.runId) }.disabled(running != nil) }
                         }
                         Text("新调用 \(r.agents) · 复用 \(r.cachedAgents)\(r.error.map { " · \($0)" } ?? "")").font(.caption2).foregroundStyle(.secondary)
                     }

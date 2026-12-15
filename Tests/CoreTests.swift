@@ -234,7 +234,23 @@ struct CoreTests {
         return h
     }
 
+    static func testChatOnly() {
+        let ws = tempWorkspace("chat-only")
+        let skill = SkillDocument.fileURL(workspace: ws, name: "private-skill")
+        try? SkillDocument.save(SkillDocument.template(name: "private-skill"), to: skill, overwrite: true)
+        try? "private-instructions".write(to: ws.appendingPathComponent("AGENTS.md"), atomically: true, encoding: .utf8)
+        let h = Harness(workspace: ws, extraSkillDirs: [skill.deletingLastPathComponent().deletingLastPathComponent()], chatOnly: true)
+        let runner = AgentRunner(id: UUID(), harness: h, config: RunnerConfig(), messages: [])
+        check(h.registry.tools.isEmpty && h.toolSpecs(for: runner).isEmpty, "Chat only: no executable or advertised tools")
+        check(h.skills.all.isEmpty && h.workflows.definitions.isEmpty, "Chat only: no local/global skills or builtin workflows")
+        let prompt = h.systemPrompt(for: runner, relevantMemories: "private-memory")
+        check(!prompt.contains("private-") && !prompt.contains(ws.path), "Chat only: no project or memory injection")
+        let bound = Harness(workspace: ws)
+        check(!bound.registry.tools.isEmpty && !bound.skills.all.isEmpty && !bound.workflows.definitions.isEmpty, "Workspace restores resources")
+    }
+
     static func main() async {
+        testChatOnly()
         testSessionTitle()
         setvbuf(stdout, nil, _IONBF, 0)
         testJSON()

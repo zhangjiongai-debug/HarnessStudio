@@ -2021,7 +2021,7 @@ struct CoreTests {
         check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
 
-        check(InspectorTab.menuItems == [.changes, .browser, .schedule, .background, .approvals, .activity] && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: workspace resources excluded; all pages have icon and title")
+        check(InspectorTab.menuItems == [.changes, .browser, .background, .approvals, .activity] && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: workspace resources excluded; all pages have icon and title")
     }
 
     static func testWorkspaceRegistry() {

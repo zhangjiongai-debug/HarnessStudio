@@ -22,6 +22,7 @@ struct WorkspaceOverview: View {
             switch page {
             case .team: TeamPanel()
             case .tasks: TaskGraphPanel()
+            case .schedule: SchedulePanel()
             case .memory: MemoryPanel()
             case .skills: SkillsPanel()
             case .workflow: WorkflowPanel(workflowName: workflowName)
@@ -37,7 +38,7 @@ struct WorkspaceOverview: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    ForEach([InspectorTab.team, .tasks]) { tab in
+                    ForEach([InspectorTab.team, .tasks, .schedule]) { tab in
                         Button { page = tab } label: {
                             HStack {
                                 Label(tab.title, systemImage: tab.icon)

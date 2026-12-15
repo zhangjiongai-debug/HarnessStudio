@@ -60,6 +60,8 @@ final class BrowserManager {
     var onActivate: ((UUID) -> Void)?
     /// The model closed this conversation's tab (browser_close).
     var onPageClosed: ((UUID) -> Void)?
+    /// A payment / order confirmation dialog is waiting for the user.
+    var paymentPromptPending = false
 
     private var terminationObserver: NSObjectProtocol?
 
@@ -184,19 +186,13 @@ final class BrowserManager {
         }
     }
 
+    /// The overlay never changes the page layout: the page always renders at Chrome's desktop viewport (1280x860) and the
+    /// screencast is scaled to fit the overlay. Laying out at 240 or 420 pt wide would push sites into mobile layouts and
+    /// change what the AI sees between the two overlay sizes. Coordinates map through the drawn page rect either way.
     func setViewport(_ key: UUID, canvas: CGSize?) async {
-        guard let page = pages[key], let connection else { return }
-        let target = canvas.flatMap { BrowserGeometry.viewport(for: $0) }
-        if canvas != nil && target == nil { return }
-        guard page.viewport != target else { return }
-        page.viewport = target
-        if let target {
-            _ = try? await connection.send("Emulation.setDeviceMetricsOverride",
-                                           ["width": Int(target.width), "height": Int(target.height), "deviceScaleFactor": 1, "mobile": false],
-                                           sessionID: page.sessionID, timeout: 5)
-        } else {
-            _ = try? await connection.send("Emulation.clearDeviceMetricsOverride", sessionID: page.sessionID, timeout: 5)
-        }
+        guard let page = pages[key], let connection, page.viewport != nil else { return }
+        page.viewport = nil
+        _ = try? await connection.send("Emulation.clearDeviceMetricsOverride", sessionID: page.sessionID, timeout: 5)
     }
 
     /// Back to the default viewport for every page (docking the floating window).

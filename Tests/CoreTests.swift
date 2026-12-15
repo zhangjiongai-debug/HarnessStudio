@@ -173,6 +173,25 @@ struct CoreTests {
               && !BrowserPiP.shouldHideOnRunEnd(otherRunActive: true, userControls: false, handoffPending: false, openedManually: false)
               && !BrowserPiP.shouldHideOnRunEnd(otherRunActive: false, userControls: false, handoffPending: false, openedManually: true),
               "Browser PiP: hides when the run ends, except take-over, pending hand-off, another run, or manual open")
+        check(BrowserPiP.state(userControls: false, handoffPending: false, loginPage: false, paymentPrompt: false) == .compact
+              && BrowserPiP.state(userControls: true, handoffPending: false, loginPage: false, paymentPrompt: false) == .intervention
+              && BrowserPiP.state(userControls: false, handoffPending: true, loginPage: false, paymentPrompt: false) == .intervention
+              && BrowserPiP.state(userControls: false, handoffPending: false, loginPage: true, paymentPrompt: false) == .intervention
+              && BrowserPiP.state(userControls: false, handoffPending: false, loginPage: false, paymentPrompt: true) == .intervention,
+              "Browser sizes: intervention for take-over, hand-off, login page, payment prompt; otherwise compact")
+        let vis = CGRect(x: 0, y: 0, width: 1400, height: 900)
+        let br = CGRect(x: 1140, y: 20, width: 240, height: 170)
+        check(BrowserPiP.anchoredFrame(current: br, size: CGSize(width: 420, height: 300), visible: vis) == CGRect(x: 960, y: 20, width: 420, height: 300)
+              && BrowserPiP.anchoredFrame(current: CGRect(x: 960, y: 20, width: 420, height: 300), size: CGSize(width: 240, height: 170), visible: vis) == br,
+              "Browser sizes: bottom-right anchored resize keeps the bottom-right corner")
+        check(BrowserPiP.anchoredFrame(current: CGRect(x: 20, y: 700, width: 240, height: 170), size: CGSize(width: 420, height: 300), visible: vis) == CGRect(x: 20, y: 570, width: 420, height: 300),
+              "Browser sizes: top-left anchored resize keeps the top-left corner")
+        let grown = BrowserPiP.anchoredFrame(current: CGRect(x: 1100, y: 20, width: 240, height: 170), size: CGSize(width: 900, height: 700), visible: vis)
+        check(grown.maxX <= vis.maxX && grown.minX >= vis.minX && grown.maxY <= vis.maxY, "Browser sizes: stays on screen")
+        check(BrowserPiP.clampSize(CGSize(width: 10, height: 5000)) == CGSize(width: 160, height: 1200), "Browser sizes: configured sizes are clamped")
+        let oldCfg = try? JSONDecoder().decode(HarnessSettings.self, from: Data(#"{"browserEnabled":true}"#.utf8))
+        check(oldCfg?.browserCompactWidth == 240 && oldCfg?.browserCompactHeight == 170 && oldCfg?.browserInterventionWidth == 420 && oldCfg?.browserInterventionHeight == 300,
+              "Browser sizes: defaults 240x170 compact, 420x300 intervention")
         // Keys and URLs
         let enter = BrowserKeys.events(for: BrowserKeys.named("Return")!)
         check(enter.count == 2 && enter[0]["type"] as? String == "keyDown" && enter[0]["text"] as? String == "\r"

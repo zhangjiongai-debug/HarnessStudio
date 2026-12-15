@@ -323,6 +323,7 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             self.bump()
             self.hideBrowserIfReturned()
+            self.refreshBrowserOverlaySize()
         }
     }
 
@@ -651,6 +652,19 @@ final class AppModel: ObservableObject {
         browser.visibleKey = selectedSessionID ?? BrowserManager.sharedKey
         browserFrames.update(from: browser.page(browser.visibleKey ?? BrowserManager.sharedKey))
         browserWindow.show(model: self, activate: activate)
+    }
+
+    /// Intervention needed? Then the overlay uses the larger configured size.
+    var browserOverlayState: BrowserPiP.OverlayState {
+        let key = browser.visibleKey ?? selectedSessionID ?? BrowserManager.sharedKey
+        let page = browser.page(key) ?? browser.page(selectedSessionID ?? BrowserManager.sharedKey)
+        let login = page.map { BrowserSafety.looksLikeLoginPage(url: $0.url, title: $0.title) } ?? false
+        return BrowserPiP.state(userControls: page?.controller == .user, handoffPending: page?.handoffReason != nil,
+                                loginPage: login, paymentPrompt: browser.paymentPromptPending)
+    }
+
+    func refreshBrowserOverlaySize(animated: Bool = true) {
+        browserWindow.updateSize(for: browserOverlayState, animated: animated)
     }
 
     /// Menu / ⌥⌘B: the user asked for the overlay, so a finishing run must not hide it.

@@ -122,17 +122,40 @@ struct SnapshotTests {
                          && panel.collectionBehavior.contains(.transient) && panel.collectionBehavior.contains(.ignoresCycle)
                          && panel.isExcludedFromWindowsMenu && !panel.isOpaque && !panel.isKeyWindow && !panel.canBecomeKey && panel.isVisible,
                          "picture-in-picture panel flags")
-            precondition(panel.frame.width <= 420.5 && panel.frame.height <= 300.5 && panel.frame.width >= 320 && panel.frame.height >= 220,
-                         "small default size \(panel.frame.size)")
+            precondition(panel.frame.size == NSSize(width: 240, height: 170), "compact default size \(panel.frame.size)")
+            let compactCorner = NSPoint(x: panel.frame.maxX, y: panel.frame.minY)
             print("pip: frame=\(panel.frame) screen=\(String(describing: panel.screen?.visibleFrame))")
             precondition(model.browser.visibleKey == bkey, "visible key follows the window")
             for _ in 0..<60 { if model.browserFrames.image != nil { break }; try? await Task.sleep(nanoseconds: 100_000_000) }
-            panel.setFrame(NSRect(x: 100, y: 100, width: 760, height: 560), display: true)
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
             let vp = try? await model.browser.evaluate(model.browser.page(bkey)!, "innerWidth + 'x' + innerHeight")
-            print("floating viewport after resize: \(String(describing: vp)); frame \(model.browserFrames.size); panel \(panel.frame.size)")
+            print("viewport in compact overlay: \(String(describing: vp)); frame \(model.browserFrames.size)")
+            precondition((vp as? String) == "1280x773" || (vp as? String)?.hasPrefix("1280x") == true, "desktop viewport kept in compact mode")
+            // Intervention: take-over grows to 420x300, anchored at the bottom-right corner; hand-back shrinks again.
+            model.browser.setController(bkey, .user)
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            print("after take-over: \(panel.frame)")
+            precondition(panel.frame.size == NSSize(width: 420, height: 300) && abs(panel.frame.maxX - compactCorner.x) < 1 && abs(panel.frame.minY - compactCorner.y) < 1,
+                         "grows to intervention size keeping bottom-right corner")
+            model.browser.setController(bkey, .ai)
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            precondition(panel.frame.size == NSSize(width: 240, height: 170) && abs(panel.frame.maxX - compactCorner.x) < 1 && abs(panel.frame.minY - compactCorner.y) < 1,
+                         "shrinks back after hand-back")
+            // Configured sizes apply
+            model.config.settings.browserInterventionWidth = 500; model.config.settings.browserInterventionHeight = 340
+            model.browser.page(bkey)!.handoffReason = "请登录"
+            model.browser.setController(bkey, .user)
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            precondition(panel.frame.size == NSSize(width: 500, height: 340), "configured intervention size \(panel.frame.size)")
+            model.browser.setController(bkey, .ai)
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            precondition(panel.frame.size == NSSize(width: 240, height: 170), "handoff done shrinks")
+            model.config.settings.browserInterventionWidth = 420; model.config.settings.browserInterventionHeight = 300
+            if let rep = panel.contentView?.bitmapImageRepForCachingDisplay(in: panel.contentView!.bounds) {
+                panel.contentView!.cacheDisplay(in: panel.contentView!.bounds, to: rep)
+                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: "/tmp/harnessstudio-browser-compact.png"))
+            }
             let clampedSize = panel.delegate?.windowWillResize?(panel, to: NSSize(width: 100, height: 100))
-            precondition(clampedSize == BrowserWindowController.minSize && BrowserWindowController.minSize.width >= 320 && BrowserWindowController.minSize == NSSize(width: 320, height: 220), "panel min size")
+            precondition(clampedSize == BrowserWindowController.minSize && BrowserWindowController.minSize == NSSize(width: 160, height: 110), "panel min size")
             precondition(!InspectorTab.allCases.map(\.title).contains("浏览器"), "no browser tab in the right pane")
             model.browser.setController(bkey, .user)
             model.browserWindow.takeOverChanged(userControls: true)

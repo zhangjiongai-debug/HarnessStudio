@@ -412,6 +412,19 @@ struct GeneralSettingsView: View {
     @State private var showNewWorkspaceSheet = false
     @State private var trashingWorkspace: String?
 
+    private func bindingD(_ kp: WritableKeyPath<HarnessSettings, Double>) -> Binding<Double> { binding(kp) }
+
+    private func browserSizeRow(_ title: String, width: Binding<Double>, height: Binding<Double>) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+            Spacer()
+            TextField("宽", value: width, format: .number.grouping(.never)).frame(width: 64).multilineTextAlignment(.trailing)
+            Text("×").foregroundStyle(.secondary)
+            TextField("高", value: height, format: .number.grouping(.never)).frame(width: 64).multilineTextAlignment(.trailing)
+            Text("pt").foregroundStyle(.secondary)
+        }
+    }
+
     private func binding<T>(_ kp: WritableKeyPath<HarnessSettings, T>) -> Binding<T> {
         Binding(get: { model.config.settings[keyPath: kp] }, set: { var s = model.config.settings; s[keyPath: kp] = $0; model.updateSettings(s) })
     }
@@ -544,6 +557,12 @@ struct GeneralSettingsView: View {
                 Toggle("启用定时任务工具（schedule_cron 等）", isOn: binding(\.enableScheduleTools))
                 Toggle("启用工作流工具（Workflow）", isOn: binding(\.enableWorkflowTools))
                 Toggle("启用 AI 浏览器（browser_* 工具，悬浮窗口实时查看和接管）", isOn: binding(\.browserEnabled))
+                if model.config.settings.browserEnabled {
+                    browserSizeRow("AI 操作时的小窗尺寸", width: bindingD(\.browserCompactWidth), height: bindingD(\.browserCompactHeight))
+                    browserSizeRow("需要你介入时的大窗尺寸", width: bindingD(\.browserInterventionWidth), height: bindingD(\.browserInterventionHeight))
+                    Text("需要登录、支付确认、接管或交接时窗口放大；AI 单独操作或你交还后缩小。尺寸改变后下一次状态切换时生效。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Text("普通单人编码会话默认隐藏上述高级工具以减少每轮工具定义开销；若工作区已有对应资源则自动启用。单次运行内工具列表保持冻结以保护 Prompt Cache。")
                     .font(.caption).foregroundStyle(.secondary)
             }

@@ -1884,7 +1884,7 @@ struct CoreTests {
         check(SidebarToggleLayout.accessoryID == "harnessstudio.sidebar-toggle-accessory", "Sidebar: accessory id is stable")
         check(!SidebarToggleLayout.isToolbarItem, "Sidebar: toggle is never a toolbar item (it would be hoisted/duplicated)")
 
-        check(InspectorTab.allCases.count == 12 && InspectorTab.allCases.contains(.changes) && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: all 12 tabs have icon and title")
+        check(InspectorTab.menuItems == [.changes, .browser, .tasks, .schedule, .background, .team, .approvals, .activity] && InspectorTab.allCases.allSatisfy { !$0.title.isEmpty && !$0.icon.isEmpty }, "Inspector menu: workspace resources excluded; all pages have icon and title")
     }
 
     static func testWorkspaceRegistry() {

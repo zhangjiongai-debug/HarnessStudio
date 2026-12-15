@@ -68,6 +68,7 @@ struct AppConfig: Codable {
     var workspacePath: String = WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path)
     var workspaces: [String] = [WorkspaceRegistry.normalize(AppPaths.defaultWorkspace.path)]
     var mcpServers: [MCPServerConfig] = []
+    var workspaceMCP: [String: Set<UUID>] = [:]
 
     init() {}
 
@@ -85,6 +86,7 @@ struct AppConfig: Codable {
         workspaces = clean.workspaces
         workspacePath = clean.active
         mcpServers = try c.decodeIfPresent([MCPServerConfig].self, forKey: .mcpServers) ?? d.mcpServers
+        workspaceMCP = try c.decodeIfPresent([String: Set<UUID>].self, forKey: .workspaceMCP) ?? [:]
     }
 }
 
@@ -260,7 +262,7 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var pendingApprovals: [PendingApproval] = []
-    @Published var inspectorTab: InspectorTab = .changes
+    @Published var inspectorTab: InspectorTab = .workspace
     @Published var showInspector = false
     @Published var stateVersion = 0
     @Published var lastError: String?
@@ -307,7 +309,22 @@ final class AppModel: ObservableObject {
         }
         config.workspacePath = WorkspaceRegistry.normalize(AppPaths.remapLegacyWorkspace(config.workspacePath, workspacesRoot: self.workspacesRoot))
         config.workspaces = config.workspaces.map { WorkspaceRegistry.normalize(AppPaths.remapLegacyWorkspace($0, workspacesRoot: self.workspacesRoot)) }
+        var remappedMCP: [String: Set<UUID>] = [:]
+        for (path, ids) in config.workspaceMCP {
+            let norm = WorkspaceRegistry.normalize(AppPaths.remapLegacyWorkspace(path, workspacesRoot: self.workspacesRoot))
+            remappedMCP[norm, default: []].formUnion(ids)
+        }
+        config.workspaceMCP = remappedMCP
         refreshWorkspaces(save: true)
+        // Migrate legacy global defaults once, never granting them to future workspaces.
+        let legacy = Set(config.mcpServers.filter(\.autoConnect).map(\.id))
+        if !legacy.isEmpty {
+            for path in config.workspaces where config.workspaceMCP[path] == nil {
+                config.workspaceMCP[path] = legacy
+            }
+            for i in config.mcpServers.indices { config.mcpServers[i].autoConnect = false }
+            saveConfig()
+        }
         try? FileManager.default.createDirectory(at: sessionsDir, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: globalSkillsDir, withIntermediateDirectories: true)
         _ = harness(for: config.workspacePath)
@@ -419,7 +436,6 @@ final class AppModel: ObservableObject {
         if let existing = harnesses[norm] { return existing }
         let ws = URL(fileURLWithPath: norm)
         let h = Harness(workspace: ws, settings: config.settings, extraSkillDirs: [globalSkillsDir], hooksConfigURL: hooksURL)
-        h.mcp.configs = config.mcpServers
         h.registerBrowserTools(browser)
         h.approvalHandler = { [weak self] req in
             guard let self else { return .deny }
@@ -453,9 +469,7 @@ final class AppModel: ObservableObject {
         harnesses[norm] = h
         applyProvider(to: h)
         h.cron.start()
-        for cfg in config.mcpServers where cfg.autoConnect {
-            Task { await h.mcp.connect(cfg.name) }
-        }
+        h.mcp.apply(enabledMCP(in: norm))
         bump()
         return h
     }
@@ -614,6 +628,8 @@ final class AppModel: ObservableObject {
         for s in sessions(in: norm) { s.persist() }
         sessions.removeAll { $0.workspacePath == norm }
         config.workspaces.removeAll { $0 == norm }
+        config.workspaceMCP[norm] = nil
+        saveConfig()
         denyApprovals(inWorkspace: norm)
         harnesses[norm]?.shutdown()
         harnesses.removeValue(forKey: norm)
@@ -650,9 +666,26 @@ final class AppModel: ObservableObject {
         browser.shutdown()
     }
 
+    func enabledMCP(in path: String) -> [MCPServerConfig] {
+        let ids = config.workspaceMCP[WorkspaceRegistry.normalize(path)] ?? []
+        return config.mcpServers.filter { ids.contains($0.id) }
+    }
+
+    func setMCPEnabled(_ id: UUID, enabled: Bool, in path: String) {
+        let norm = WorkspaceRegistry.normalize(path)
+        guard config.workspaces.contains(norm), config.mcpServers.contains(where: { $0.id == id }) else { return }
+        if enabled { config.workspaceMCP[norm, default: []].insert(id) }
+        else { config.workspaceMCP[norm]?.remove(id) }
+        harness(for: norm).mcp.apply(enabledMCP(in: norm))
+        saveConfig()
+        bump()
+    }
+
     func setMCPServers(_ servers: [MCPServerConfig]) {
         config.mcpServers = servers
-        for h in harnesses.values { h.mcp.configs = servers }
+        let valid = Set(servers.map(\.id))
+        config.workspaceMCP = config.workspaceMCP.mapValues { $0.intersection(valid) }
+        for (path, h) in harnesses { h.mcp.apply(enabledMCP(in: path)) }
         saveConfig()
         bump()
     }

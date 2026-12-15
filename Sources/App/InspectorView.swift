@@ -8,6 +8,7 @@ struct InspectorView: View {
         let _ = model.stateVersion
         Group {
             switch model.inspectorTab {
+            case .workspace: WorkspaceOverview().id(model.config.workspacePath)
             case .changes: ChangesPanel()
             case .browser: BrowserPanel(frames: model.browserFrames, docked: true)
             case .tasks: TaskGraphPanel()
@@ -63,7 +64,10 @@ struct InspectorControls: View {
             }
 
             Button {
-                withAnimation(.easeInOut(duration: 0.16)) { model.showInspector.toggle() }
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    if model.showInspector { model.showInspector = false }
+                    else { model.openInspectorTab(.workspace) }
+                }
             } label: {
                 ToolbarHoverIcon(title: toggleTitle, systemImage: "sidebar.right")
                     .font(.system(size: 14))
@@ -94,7 +98,7 @@ private struct InspectorToolList: View {
 
     private func rows(plans: Int) -> some View {
         VStack(spacing: 2) {
-            ForEach(InspectorTab.allCases) { tab in
+            ForEach(InspectorTab.menuItems) { tab in
                 let active = model.showInspector && model.inspectorTab == tab
                 let count = tab == .approvals ? model.pendingApprovals.count + plans : (tab == .team ? plans : 0)
                 Button {
@@ -516,106 +520,6 @@ struct SkillEditorView: View {
     }
 }
 
-// MARK: - MCP (s14)
-
-struct MCPPanel: View {
-    @EnvironmentObject var model: AppModel
-    @State private var editing: MCPServerConfig?
-
-    var body: some View {
-        let _ = model.stateVersion
-        let mcp = model.harness.mcp
-        ScrollView {
-            VStack(alignment: .leading, spacing: 10) {
-                PanelHeader(title: "MCP 服务", subtitle: "stdio 方式启动，工具以 mcp__服务__工具 名并入同一个工具池")
-                Button("添加服务") { editing = MCPServerConfig(name: "", command: "npx", args: ["-y", "@modelcontextprotocol/server-filesystem", model.config.workspacePath]) }
-                if model.config.mcpServers.isEmpty { Text("还没有配置 MCP 服务").foregroundStyle(.secondary) }
-                ForEach(model.config.mcpServers) { cfg in
-                    let state = mcp.state(cfg.name)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(cfg.name).bold()
-                            Spacer()
-                            if case .connected = state {
-                                Button("断开") { mcp.disconnect(cfg.name) }
-                            } else if state == .connecting {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Button("连接") { Task { await mcp.connect(cfg.name) } }
-                            }
-                            Button { editing = cfg } label: { Image(systemName: "pencil") }.buttonStyle(.borderless)
-                            Button { mcp.disconnect(cfg.name); model.setMCPServers(model.config.mcpServers.filter { $0.id != cfg.id }) } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
-                        }
-                        Text(([cfg.command] + cfg.args).joined(separator: " ")).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(2)
-                        Text(state.label).font(.caption).foregroundStyle(stateColor(state))
-                        ForEach(mcp.tools[cfg.name] ?? [], id: \.name) { t in
-                            Text("• \(MCPNames.toolName(server: cfg.name, tool: t.name))").font(.caption.monospaced())
-                        }
-                    }
-                    .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.07)))
-                }
-            }.padding(12)
-        }
-        .sheet(item: $editing) { cfg in MCPEditor(config: cfg) { saved in
-            var list = model.config.mcpServers
-            if let i = list.firstIndex(where: { $0.id == saved.id }) { list[i] = saved } else { list.append(saved) }
-            model.setMCPServers(list)
-        } }
-    }
-
-    private func stateColor(_ s: MCPConnectionState) -> Color {
-        switch s { case .connected: return .green; case .failed: return .red; default: return .secondary }
-    }
-}
-
-struct MCPEditor: View {
-    @Environment(\.dismiss) private var dismiss
-    @State var config: MCPServerConfig
-    var onSave: (MCPServerConfig) -> Void
-    @State private var argsText = ""
-    @State private var envText = ""
-
-    var body: some View {
-        Form {
-            TextField("名称", text: $config.name)
-            TextField("命令", text: $config.command)
-            VStack(alignment: .leading) {
-                Text("参数（每行一个）").font(.caption)
-                TextEditor(text: $argsText).font(.callout.monospaced()).frame(height: 80)
-            }
-            VStack(alignment: .leading) {
-                Text("环境变量（每行 KEY=VALUE）").font(.caption)
-                TextEditor(text: $envText).font(.callout.monospaced()).frame(height: 60)
-            }
-            Toggle("启动时自动连接", isOn: $config.autoConnect)
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                Button("保存") {
-                    config.args = argsText.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-                    var env: [String: String] = [:]
-                    for line in envText.components(separatedBy: "\n") {
-                        let p = line.split(separator: "=", maxSplits: 1).map(String.init)
-                        if p.count == 2 { env[p[0].trimmingCharacters(in: .whitespaces)] = p[1] }
-                    }
-                    config.env = env
-                    onSave(config)
-                    dismiss()
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(config.name.isEmpty || config.command.isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(width: 520)
-        .onAppear {
-            argsText = config.args.joined(separator: "\n")
-            envText = config.env.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: "\n")
-        }
-    }
-}
-
 // MARK: - Schedule (s12)
 
 struct SchedulePanel: View {
@@ -839,6 +743,7 @@ struct TeamPanel: View {
 // MARK: - Workflow (s16)
 
 struct WorkflowPanel: View {
+    var workflowName: String? = nil
     @EnvironmentObject var model: AppModel
     @State private var argsText = "{\n  \"changes\": \"\"\n}"
     @State private var running: String?
@@ -856,7 +761,7 @@ struct WorkflowPanel: View {
                 }
                 Text("参数（JSON）").font(.caption)
                 TextEditor(text: $argsText).font(.caption.monospaced()).frame(height: 80).border(Color.secondary.opacity(0.3))
-                ForEach(rt.definitions) { d in
+                ForEach(rt.definitions.filter { workflowName == nil || $0.name == workflowName }) { d in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
                             Text(d.name).bold()

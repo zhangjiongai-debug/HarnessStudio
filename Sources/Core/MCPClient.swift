@@ -36,6 +36,7 @@ final class MCPStdioClient: @unchecked Sendable {
     private let stderrPipe = Pipe()
     private let lock = NSLock()
     private var buffer = Data()
+    private var stopped = false
     private var nextID = 1
     private var pending: [Int: CheckedContinuation<JSONValue, Error>] = [:]
     private(set) var stderrLog = ""
@@ -51,7 +52,8 @@ final class MCPStdioClient: @unchecked Sendable {
         return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
-    func start() async throws {
+    @MainActor func start() async throws {
+        try Task.checkCancellation()
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
         let cmd = ([config.command] + config.args.map(Self.shellQuote)).joined(separator: " ")
         process.arguments = ["-lc", "exec " + cmd]
@@ -76,11 +78,7 @@ final class MCPStdioClient: @unchecked Sendable {
         }
         process.terminationHandler = { [weak self] _ in
             guard let self else { return }
-            self.lock.lock()
-            let waiting = self.pending
-            self.pending = [:]
-            self.lock.unlock()
-            for (_, c) in waiting { c.resume(throwing: MCPError.rpc("服务进程已退出")) }
+            self.finishPending(MCPError.rpc("服务进程已退出"))
             self.onExit?()
         }
         do { try process.run() } catch { throw MCPError.launch(error.localizedDescription) }
@@ -89,11 +87,22 @@ final class MCPStdioClient: @unchecked Sendable {
             "capabilities": .object([:]),
             "clientInfo": ["name": "HarnessStudio", "version": "0.1.0"],
         ], timeout: 60)
+        try Task.checkCancellation()
         serverInfo = result["serverInfo"] ?? .null
         try send(["jsonrpc": "2.0", "method": "notifications/initialized"])
     }
 
+    private func finishPending(_ error: Error) {
+        lock.lock()
+        stopped = true
+        let waiting = pending
+        pending.removeAll()
+        lock.unlock()
+        for c in waiting.values { c.resume(throwing: error) }
+    }
+
     func stop() {
+        finishPending(MCPError.notRunning)
         stdoutPipe.fileHandleForReading.readabilityHandler = nil
         stderrPipe.fileHandleForReading.readabilityHandler = nil
         if process.isRunning { process.terminate() }
@@ -148,7 +157,14 @@ final class MCPStdioClient: @unchecked Sendable {
             return i
         }
         return try await withCheckedThrowingContinuation { (c: CheckedContinuation<JSONValue, Error>) in
-            lock.lock(); pending[id] = c; lock.unlock()
+            lock.lock()
+            guard !stopped else {
+                lock.unlock()
+                c.resume(throwing: MCPError.notRunning)
+                return
+            }
+            pending[id] = c
+            lock.unlock()
             do {
                 try send(["jsonrpc": "2.0", "id": .number(Double(id)), "method": .string(method), "params": params])
             } catch {
@@ -257,54 +273,92 @@ final class MCPManager {
 
     func state(_ name: String) -> MCPConnectionState { states[name] ?? .disconnected }
 
+    private var connecting: [String: Task<String, Never>] = [:]
+
+    /// Only enabled servers are visible to connect_mcp in this harness.
+    func apply(_ enabled: [MCPServerConfig]) {
+        let previous = configs
+        configs = enabled
+        for old in previous where !enabled.contains(old) { disconnect(old.name) }
+        for cfg in enabled where !previous.contains(cfg) { begin(cfg) }
+    }
+
+    func retry(_ name: String) {
+        guard let cfg = configs.first(where: { $0.name == name }), clients[name] == nil else { return }
+        begin(cfg)
+    }
+
     @discardableResult
     func connect(_ name: String) async -> String {
         guard let cfg = configs.first(where: { $0.name == name }) else {
             return "Error: Unknown MCP server '\(name)'. Configured: \(configs.map { $0.name }.joined(separator: ", "))"
         }
+        if let task = connecting[name] { return await task.value }
         if let c = clients[name], c.isRunning { return "Already connected to \(name) (\(tools[name]?.count ?? 0) tools)" }
-        states[name] = .connecting; onChange?()
+        if clients[name] != nil { disconnect(name) }
+        return await begin(cfg).value
+    }
+
+    // Reserve synchronously so a removal can cancel even before the task starts.
+    @discardableResult
+    private func begin(_ cfg: MCPServerConfig) -> Task<String, Never> {
+        let name = cfg.name
+        if let task = connecting[name] { return task }
         let client = MCPStdioClient(config: cfg)
-        client.onExit = { [weak self] in
-            Task { @MainActor in self?.handleExit(name) }
+        clients[name] = client
+        states[name] = .connecting
+        client.onExit = { [weak self, weak client] in
+            Task { @MainActor in
+                guard let self, let client, self.clients[name] === client,
+                      self.connecting[name] == nil else { return }
+                self.clear(name, failure: "服务进程已退出")
+            }
         }
-        do {
-            try await client.start()
-            let list = try await client.listTools()
-            clients[name] = client
-            tools[name] = list
-            states[name] = .connected(list.count)
-            registerTools(server: name, client: client, list: list)
-            onChange?()
-            return "Connected \(name): " + list.map { MCPNames.toolName(server: name, tool: $0.name) }.joined(separator: ", ")
-        } catch {
-            client.stop()
-            let tail = client.stderrTail
-            states[name] = .failed(error.localizedDescription + (tail.isEmpty ? "" : " — \(tail.suffix(300))"))
-            onChange?()
-            return "Error: \(error.localizedDescription)"
+        let task = Task { @MainActor [weak self] () -> String in
+            do {
+                try await client.start()
+                try Task.checkCancellation()
+                let list = try await client.listTools()
+                guard let self, self.clients[name] === client, client.isRunning else { throw MCPError.notRunning }
+                self.connecting[name] = nil
+                self.tools[name] = list
+                self.states[name] = .connected(list.count)
+                self.registerTools(server: name, client: client, list: list)
+                self.onChange?()
+                return "Connected \(name): " + list.map { MCPNames.toolName(server: name, tool: $0.name) }.joined(separator: ", ")
+            } catch {
+                guard let self, self.clients[name] === client else {
+                    client.stop()
+                    return "Error: MCP connection cancelled"
+                }
+                let tail = client.stderrTail
+                self.clear(name, failure: error.localizedDescription + (tail.isEmpty ? "" : " — \(tail.suffix(300))"))
+                return "Error: \(error.localizedDescription)"
+            }
         }
+        connecting[name] = task
+        onChange?()
+        return task
     }
 
-    private func handleExit(_ name: String) {
-        guard clients[name] != nil else { return }
-        clients[name] = nil
-        tools[name] = nil
-        registry?.unregister { $0.hasPrefix("mcp__\(MCPNames.normalize(name))__") }
-        states[name] = .failed("服务进程已退出")
+    private func clear(_ name: String, failure: String? = nil) {
+        let client = clients.removeValue(forKey: name)
+        connecting.removeValue(forKey: name)?.cancel()
+        if let list = tools.removeValue(forKey: name) {
+            let names = Set(list.map { MCPNames.toolName(server: name, tool: $0.name) })
+            registry?.unregister { names.contains($0) }
+        }
+        states[name] = failure.map(MCPConnectionState.failed)
+        client?.stop()
         onChange?()
     }
 
-    func disconnect(_ name: String) {
-        let c = clients.removeValue(forKey: name)
-        tools[name] = nil
-        registry?.unregister { $0.hasPrefix("mcp__\(MCPNames.normalize(name))__") }
-        states[name] = .disconnected
-        c?.stop()
-        onChange?()
-    }
+    func disconnect(_ name: String) { clear(name) }
 
-    func disconnectAll() { for n in Array(clients.keys) { disconnect(n) } }
+    func disconnectAll() {
+        configs = []
+        for name in Array(states.keys) { disconnect(name) }
+    }
 
     private func registerTools(server: String, client: MCPStdioClient, list: [MCPToolInfo]) {
         guard let registry else { return }

@@ -300,15 +300,15 @@ enum HostRunner {
             click(controls[0]); await wait()
             let rows = NSApp.windows.filter { $0 !== window && $0.isVisible }.flatMap { trackers($0) }
                 .sorted { $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY }
-            check(rows.count == InspectorTab.allCases.count, "visible inspector rows: \(rows.count)")
-            guard rows.count == InspectorTab.allCases.count else { exit(1) }
-            click(rows[InspectorTab.allCases.firstIndex(of: tab)!]); await wait()
+            check(rows.count == InspectorTab.menuItems.count, "visible inspector rows: \(rows.count)")
+            guard rows.count == InspectorTab.menuItems.count else { exit(1) }
+            click(rows[InspectorTab.menuItems.firstIndex(of: tab)!]); await wait()
             check(model.showInspector && model.inspectorTab == tab, "opened \(tab.title)")
         }
         click(controls[1]); await wait()
         check(!model.showInspector, "hide inspector")
         click(controls[1]); await wait()
-        check(model.showInspector && model.inspectorTab == .activity, "restore inspector")
+        check(model.showInspector && model.inspectorTab == .workspace, "reopen workspace overview")
         exit(failures == 0 ? 0 : 1)
     }
 

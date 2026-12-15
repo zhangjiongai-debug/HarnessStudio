@@ -9,6 +9,7 @@ struct SettingsView: View {
             ModelSettingsView().tabItem { Label("模型", systemImage: "cpu") }.tag("models")
             GeneralSettingsView().tabItem { Label("通用", systemImage: "gearshape") }.tag("general")
             SandboxSettingsView().tabItem { Label("沙箱与权限", systemImage: "lock.shield") }.tag("sandbox")
+            MCPSettingsView().tabItem { Label("MCP", systemImage: "puzzlepiece.extension") }.tag("mcp")
             HooksSettingsView().tabItem { Label("钩子", systemImage: "link") }.tag("hooks")
         }
         .padding(16)

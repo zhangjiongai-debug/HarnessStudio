@@ -25,6 +25,7 @@ struct WorkspaceOverview: View {
             case .schedule: SchedulePanel()
             case .activity: ActivityPanel()
             case .background: BackgroundPanel()
+            case .changes: ChangesPanel()
             case .memory: MemoryPanel()
             case .skills: SkillsPanel()
             case .workflow: WorkflowPanel(workflowName: workflowName)
@@ -40,7 +41,7 @@ struct WorkspaceOverview: View {
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())]) {
-                    ForEach([InspectorTab.team, .tasks, .schedule, .activity, .background]) { tab in
+                    ForEach(InspectorTab.workspaceShortcuts) { tab in
                         Button { page = tab } label: {
                             HStack {
                                 Label(tab.title, systemImage: tab.icon)

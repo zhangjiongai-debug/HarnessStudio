@@ -292,22 +292,13 @@ enum HostRunner {
             let r = $0.convert($0.bounds, to: nil)
             return r.midX > window.frame.width - 125 && r.midY > window.frame.height - 52
         }.sorted { $0.convert($0.bounds, to: nil).midX < $1.convert($1.bounds, to: nil).midX }
-        check(controls.count == 2, "two inspector controls, found \(controls.count)")
-        guard controls.count == 2 else { exit(1) }
-        model.showInspector = false
+        check(controls.count == 1, "one inspector toggle, found \(controls.count)")
+        guard let toggle = controls.first else { exit(1) }
+        model.openInspectorTab(.changes)
         await wait()
-        for tab in [InspectorTab.changes, .activity] {
-            click(controls[0]); await wait()
-            let rows = NSApp.windows.filter { $0 !== window && $0.isVisible }.flatMap { trackers($0) }
-                .sorted { $0.convert($0.bounds, to: nil).midY > $1.convert($1.bounds, to: nil).midY }
-            check(rows.count == InspectorTab.menuItems.count, "visible inspector rows: \(rows.count)")
-            guard rows.count == InspectorTab.menuItems.count else { exit(1) }
-            click(rows[InspectorTab.menuItems.firstIndex(of: tab)!]); await wait()
-            check(model.showInspector && model.inspectorTab == tab, "opened \(tab.title)")
-        }
-        click(controls[1]); await wait()
+        click(toggle); await wait()
         check(!model.showInspector, "hide inspector")
-        click(controls[1]); await wait()
+        click(toggle); await wait()
         check(model.showInspector && model.inspectorTab == .workspace, "reopen workspace overview")
         exit(failures == 0 ? 0 : 1)
     }

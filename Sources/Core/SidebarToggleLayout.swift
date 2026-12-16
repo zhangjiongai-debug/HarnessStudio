@@ -9,10 +9,10 @@ enum SidebarToggleLayout {
     static let isToolbarItem = false
 }
 
-/// Right inspector menu items in display order.
+/// Right inspector pages and workspace shortcuts.
 enum InspectorTab: String, CaseIterable, Identifiable {
     case workspace, changes, browser, tasks, memory, skills, mcp, schedule, background, team, workflow, approvals, activity
-    static let menuItems: [Self] = [.changes, .approvals]
+    static let workspaceShortcuts: [Self] = [.team, .tasks, .schedule, .activity, .background, .changes]
     var id: String { rawValue }
     var title: String {
         switch self {

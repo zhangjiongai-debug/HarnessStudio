@@ -15,156 +15,6 @@ struct WindowReader: NSViewRepresentable {
     func updateNSView(_ view: NSView, context: Context) { box.view = view }
 }
 
-/// Tracks the composer's slash-command menu: which entries match the token
-/// being typed, the highlighted row, and the text to insert on choice.
-@MainActor
-final class SlashCommandMenuModel: ObservableObject {
-    @Published private(set) var matches: [SlashCommand] = []
-    @Published var selected = 0
-
-    var input: Binding<String>?
-    var focusComposer: (() -> Void)?
-    /// Called with the chosen command. ChatView uses this to run complete
-    /// commands right away instead of only filling the composer.
-    var onExecute: ((SlashCommand) -> Void)?
-    private var dismissed = false
-
-    /// Recompute matches for the current composer text.
-    func sync(for text: String) {
-        // Typing "/" again (or clearing the field) re-opens a dismissed menu.
-        if text == "/" || SlashCommandCatalog.query(in: text) == nil {
-            dismissed = false
-        }
-        guard !dismissed else {
-            if !matches.isEmpty { matches = [] }
-            return
-        }
-        let next = SlashCommandCatalog.matches(for: text)
-        guard next != matches else {
-            if selected >= next.count { selected = max(0, next.count - 1) }
-            return
-        }
-        matches = next
-        selected = 0
-    }
-
-    func move(_ delta: Int) {
-        guard !matches.isEmpty else { return }
-        selected = (selected + delta + matches.count) % matches.count
-    }
-
-    /// Choosing an entry fills the composer and lets ChatView decide: complete
-    /// commands run immediately, while /goal waits for the condition.
-    func choose(_ command: SlashCommand) {
-        dismissed = true
-        matches = []
-        selected = 0
-        guard let onExecute else {
-            input?.wrappedValue = command.insertion
-            focusComposer?()
-            return
-        }
-        onExecute(command)
-    }
-
-    func chooseSelected() {
-        guard matches.indices.contains(selected) else { return }
-        choose(matches[selected])
-    }
-
-    /// Tab-completion: fill the template without running it.
-    func fillSelected() {
-        guard matches.indices.contains(selected) else { return }
-        let command = matches[selected]
-        input?.wrappedValue = command.insertion
-        dismissed = true
-        matches = []
-        selected = 0
-        focusComposer?()
-    }
-
-    func dismiss() {
-        dismissed = true
-        matches = []
-    }
-}
-
-/// Inline menu shown above the composer while a "/" command token is being typed.
-struct SlashCommandMenuView: View {
-    @ObservedObject var menu: SlashCommandMenuModel
-
-    private var enterHint: String {
-        guard menu.matches.indices.contains(menu.selected) else { return "Enter 运行" }
-        return menu.matches[menu.selected].needsArgument ? "Enter 填入条件" : "Enter 运行"
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text("命令")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 12)
-                Text("↑↓ 选择　\(enterHint)　Esc 关闭")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 2)
-
-            ForEach(Array(menu.matches.enumerated()), id: \.element.id) { index, command in
-                Button { menu.choose(command) } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: command.symbol)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 20)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(command.title)
-                                .font(.callout.monospaced())
-                                .foregroundStyle(.primary)
-                            Text(command.detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 12)
-                        if index == menu.selected {
-                            Image(systemName: "return")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .contentShape(Rectangle())
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(index == menu.selected ? Color.accentColor.opacity(0.14) : Color.clear)
-                    )
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    if hovering { menu.selected = index }
-                }
-            }
-        }
-        .padding(6)
-        .frame(maxWidth: 470, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .shadow(color: .black.opacity(0.16), radius: 10, y: 4)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.1))
-        )
-        .padding(.horizontal, 10)
-        .padding(.top, 8)
-        .accessibilityIdentifier("slash-command-menu")
-    }
-}
-
 struct AttachmentThumb: View {
     let ref: ImageRef
     var side: CGFloat
@@ -201,7 +51,6 @@ struct ChatView: View {
     @State private var attachments: [ImageRef] = []
     @State private var pasteMonitor: Any?
     @State private var windowBox = WindowBox()
-    @StateObject private var slashMenu = SlashCommandMenuModel()
     @FocusState private var composerFocused: Bool
     @State private var goalDraft = ""
     @State private var showGoalEditor = false
@@ -222,9 +71,12 @@ struct ChatView: View {
         let _ = model.stateVersion
         VStack(spacing: 0) {
             if !session.sessionHarness.chatOnly, let goal = session.record.goal { goalBar(goal) }
-            if showDetails {
-                DetailTimeline(session: session) { emptyState }
-            } else { progressView }
+            Group {
+                if showDetails {
+                    DetailTimeline(session: session) { emptyState }
+                } else { progressView }
+            }
+            .overlay { if showsWelcomeDecoration { welcomeDecoration } }
             if !model.pendingApprovals(for: session).isEmpty || !model.alwaysAllowedEntries(for: session).isEmpty { ApprovalStack(session: session) }
             if session.canApprovePlan { planApprovalBar }
             composer
@@ -453,19 +305,26 @@ struct ChatView: View {
         return "\(profile)　输入 \(u.input)\(cacheText) / 输出 \(u.output)\(auxText) tokens"
     }
 
+    /// True while the session shows nothing yet: the centred "HarnessStudio" decoration is shown then.
+    private var showsWelcomeDecoration: Bool {
+        let record = session.record
+        return record.messages.isEmpty && record.notices.isEmpty && record.progress == nil
+            && session.compactStartedAt == nil && !session.isRunning
+            && session.stream.text.isEmpty && session.stream.thinking.isEmpty && session.stream.tools.isEmpty
+    }
+
+    /// Large, low-contrast "HarnessStudio" watermark in the centre of the content area; not interactive.
+    private var welcomeDecoration: some View {
+        Text("HarnessStudio")
+            .font(.system(size: 64, weight: .heavy, design: .rounded))
+            .foregroundStyle(Color.primary.opacity(0.07))
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("HarnessStudio").font(.largeTitle.bold())
-            if !model.isDefaultWorkspace(session.workspacePath) {
-                Text("工作区：\(session.workspacePath)").foregroundStyle(.secondary)
-            }
-            Text("直接输入任务即可。可用命令：").foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("/goal <完成条件>　设定目标，由独立评估器判断是否完成")
-                Text("/goal clear　清除目标　·　/rewind　回滚最近文件改动　·　/compact　压缩上下文　·　/clear　清空会话")
-            }
-            .font(.callout.monospaced())
-            .foregroundStyle(.secondary)
             if let p = model.selectedProfile, p.kind == .chatGPT {
                 if !ChatGPTAuthManager.shared.isSignedIn(p.id) {
                     Label("还没有登录 ChatGPT：打开 设置 → 模型，点「使用 ChatGPT 登录」", systemImage: "person.crop.circle.badge.exclamationmark")
@@ -476,7 +335,7 @@ struct ChatView: View {
                     .foregroundStyle(.orange)
             }
         }
-        .padding(.top, 40)
+        .padding(.top, 20)
     }
 
     private func goalBar(_ goal: String) -> some View {
@@ -501,7 +360,7 @@ struct ChatView: View {
                 Button("取消") { showGoalEditor = false }
                 Button("设定并开始") {
                     showGoalEditor = false
-                    session.send("/goal \(goalDraft)")
+                    session.startGoal(goalDraft)
                     goalDraft = ""
                 }.keyboardShortcut(.defaultAction).disabled(goalDraft.trimmingCharacters(in: .whitespaces).isEmpty)
             }
@@ -540,13 +399,8 @@ struct ChatView: View {
         .background(WindowReader(box: windowBox))
         .onDrop(of: [.fileURL, .image], isTargeted: nil) { providers in handleDrop(providers) }
         .onAppear {
-            slashMenu.input = $input
-            slashMenu.focusComposer = { composerFocused = true }
-            slashMenu.onExecute = { runSlashCommand($0) }
-            slashMenu.sync(for: input)
             installPasteMonitor()
         }
-        .onChange(of: input) { _, newValue in slashMenu.sync(for: newValue) }
         .onDisappear { removePasteMonitor() }
     }
 
@@ -581,16 +435,13 @@ struct ChatView: View {
                     .padding(.horizontal, 12)
                     .padding(.top, 10)
             }
-            if !slashMenu.matches.isEmpty {
-                SlashCommandMenuView(menu: slashMenu)
-            }
             ZStack(alignment: .topLeading) {
                 if input.isEmpty {
                     Text(session.isRunning
                          ? "运行中…可继续输入，结束后自动发送"
                          : (!session.sessionHarness.chatOnly && session.record.planMode
                             ? "计划模式（只读）：描述需求，模型将先输出方案供你确认…"
-                            : "输入任务，输入 / 查看命令，Enter 换行，⌘Enter 或点发送按钮提交"))
+                            : "输入任务，Enter 换行，⌘Enter 或点发送按钮提交"))
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 8)
@@ -762,6 +613,9 @@ struct ChatView: View {
                 }
                 .accessibilityIdentifier("composer-plan-mode-button")
                 composerAction("目标…", symbol: "target") { showGoalEditor = true }
+                composerAction("压缩上下文", symbol: "rectangle.compress.vertical") { session.compactContext() }
+                    .disabled(!session.canCompactContext)
+                    .opacity(session.canCompactContext ? 1 : 0.45)
             }
         }
         .padding(6)
@@ -951,21 +805,6 @@ struct ChatView: View {
         return true
     }
 
-    /// Menu selection runs complete commands immediately. The one exception is
-    /// /goal, which fills the template so the goal condition can be typed first.
-    private func runSlashCommand(_ command: SlashCommand) {
-        guard !command.needsArgument else {
-            input = command.insertion
-            composerFocused = true
-            return
-        }
-        // Commands run on their own: drop the partial token and never let a
-        // pending attachment turn a command into an ordinary prompt.
-        if session.send(command.insertion, images: []) {
-            input = ""
-        }
-    }
-
     @MainActor
     private func addAttachments(_ items: [Data]) {
         for data in items {
@@ -1024,7 +863,6 @@ struct ChatView: View {
     }
 
     /// The text editor ignores pasted images, so ⌘V is checked before it reaches the editor.
-    /// The same monitor drives the slash-command menu's arrow/Enter/Tab/Esc keys.
     @MainActor
     private func installPasteMonitor() {
         guard pasteMonitor == nil else { return }
@@ -1035,30 +873,6 @@ struct ChatView: View {
             // While the input method is composing (pinyin etc.) every key belongs to it,
             // including Enter, which confirms the candidate instead of the menu.
             if let editor, editor.hasMarkedText() { return event }
-
-            if !slashMenu.matches.isEmpty, editor != nil,
-               event.modifierFlags.intersection([.command, .option, .control]).isEmpty {
-                switch event.keyCode {
-                case 126: // ↑
-                    slashMenu.move(-1)
-                    return nil
-                case 125: // ↓
-                    slashMenu.move(1)
-                    return nil
-                case 48: // Tab
-                    slashMenu.fillSelected()
-                    return nil
-                case 36, 76: // Return / keypad Enter
-                    if event.modifierFlags.contains(.shift) { break }
-                    slashMenu.chooseSelected()
-                    return nil
-                case 53: // Esc
-                    slashMenu.dismiss()
-                    return nil
-                default:
-                    break
-                }
-            }
 
             guard event.charactersIgnoringModifiers?.lowercased() == "v",
                   event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command

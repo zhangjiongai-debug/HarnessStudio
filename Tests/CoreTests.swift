@@ -307,7 +307,6 @@ struct CoreTests {
         testCron()
         testWorkflowTemplate()
         testGoalParsing()
-        testSlashCommands()
         await testPlanMode()
         await testAgentLoop()
         await testPermissionInLoop()
@@ -1265,30 +1264,6 @@ struct CoreTests {
         check((try? GoalText.parseEvaluation("{\"ok\": false, \"reason\": \"\"}")) == nil, "Goal: empty reason rejected")
     }
 
-    static func testSlashCommands() {
-        check(SlashCommandCatalog.query(in: "/") == "/", "Slash: bare / is a query")
-        check(SlashCommandCatalog.query(in: "/goal") == "/goal", "Slash: command token is a query")
-        check(SlashCommandCatalog.query(in: "/goal ship it") == nil, "Slash: arguments end the menu query")
-        check(SlashCommandCatalog.query(in: "cd /tmp") == nil, "Slash: paths do not open the menu")
-        check(SlashCommandCatalog.query(in: "hello") == nil, "Slash: plain text is not a query")
-
-        let all = SlashCommandCatalog.matches(for: "/")
-        check(all.map(\.command) == ["/plan", "/plan off", "/goal", "/goal clear", "/compact", "/rewind", "/clear"], "Slash: bare / lists every command")
-        check(all.first(where: { $0.command == "/plan" })?.insertion == "/plan", "Slash: /plan inserts the command")
-        check(all.first(where: { $0.command == "/plan off" })?.insertion == "/plan off", "Slash: /plan off inserts the exit command")
-        check(all.first(where: { $0.command == "/goal" })?.insertion == "/goal ", "Slash: /goal inserts a trailing space for the condition")
-        check(all.first(where: { $0.command == "/goal" })?.needsArgument == true, "Slash: /goal waits for its condition")
-        check(all.first(where: { $0.command == "/goal clear" })?.insertion == "/goal clear", "Slash: /goal clear inserts the full command")
-        check(all.filter { $0.command != "/goal" }.allSatisfy { !$0.needsArgument }, "Slash: complete commands run immediately")
-
-        check(SlashCommandCatalog.matches(for: "/p").map(\.command) == ["/plan", "/plan off"], "Slash: /p filters plan commands")
-        check(SlashCommandCatalog.matches(for: "/g").map(\.command) == ["/goal", "/goal clear"], "Slash: prefix filters by command")
-        check(SlashCommandCatalog.matches(for: "/GOAL").map(\.command) == ["/goal", "/goal clear"], "Slash: prefix matching is case-insensitive")
-        check(SlashCommandCatalog.matches(for: "/goal c").isEmpty, "Slash: a space starts arguments and closes the menu (pick /goal clear from the full list)")
-        check(SlashCommandCatalog.matches(for: "/compact").map(\.command) == ["/compact"], "Slash: exact command still listed")
-        check(SlashCommandCatalog.matches(for: "/zzz").isEmpty, "Slash: unknown prefix has no matches")
-        check(SlashCommandCatalog.matches(for: "/goal fix").isEmpty, "Slash: arguments hide the menu")
-    }
 
     static func testPlanMode() async {
         let ws = tempWorkspace("plan-mode")

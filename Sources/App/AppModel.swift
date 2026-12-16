@@ -1271,7 +1271,6 @@ final class SessionController: ObservableObject, Identifiable {
     func send(_ text: String, images: [ImageRef] = []) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty || !images.isEmpty else { return false }
-        if images.isEmpty && t.hasPrefix("/") && handleCommand(t) { return true }
         if !images.isEmpty, let profile = app.selectedProfile, !profile.acceptsImages {
             record.notices.append(ChatNotice(text: "当前模型 \(profile.model) 不支持图片输入：请切换到支持图片的模型"))
             return false
@@ -1378,91 +1377,35 @@ final class SessionController: ObservableObject, Identifiable {
         app.denyApprovals(forSession: id)
     }
 
-    /// Slash commands: /plan [task|off], /goal <condition>, /goal clear, /goal, /compact, /rewind, /clear
-    func handleCommand(_ t: String) -> Bool {
-        let parts = t.split(separator: " ", maxSplits: 1).map(String.init)
-        let arg = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
-        if sessionHarness.chatOnly && ["/plan", "/goal", "/rewind", "/undo"].contains(parts[0].lowercased()) {
-            record.notices.append(ChatNotice(text: "请先为此会话选择工作区，再使用该命令。"))
-            return true
+    /// Whether the composer "+" menu may compress the context right now.
+    var canCompactContext: Bool { !isRunning && compactStartedAt == nil && !runner.messages.isEmpty }
+
+    /// Manually compresses the conversation context (formerly the /compact command).
+    func compactContext() {
+        guard canCompactContext else { return }
+        let started = Date()
+        compactStartedAt = started
+        Task { @MainActor in
+            let ms = await sessionHarness.compactor.compactHistory(runner.messages, activeRequest: runner.activeRequest, label: "Manual compact")
+            runner.messages = ms
+            record.messages = ms
+            record.notices.append(ChatNotice(text: "上下文压缩完成（\(Self.durationText(since: started))）"))
+            compactStartedAt = nil
+            save()
         }
-        switch parts[0].lowercased() {
-        case "/plan":
-            if arg.isEmpty {
-                if record.planMode {
-                    record.notices.append(ChatNotice(text: "当前已处于计划模式（只读）；输入 /plan off 可退出"))
-                } else {
-                    setPlanMode(true)
-                }
-            } else if ["off", "exit", "clear", "stop", "cancel", "关闭", "退出"].contains(arg.lowercased()) {
-                setPlanMode(false)
-            } else {
-                setPlanMode(true, announce: false)
-                record.notices.append(ChatNotice(text: "🗺 计划模式（只读）：正在为你制定方案"))
-                let input = UserInput(text: arg)
-                if isRunning { queued.append(input) } else { start(input) }
-            }
-            save()
-            return true
-        case "/goal":
-            if arg.isEmpty { record.notices.append(ChatNotice(text: runner.goal.status())) }
-            else if ["clear", "stop", "off", "reset", "none", "cancel", "清除"].contains(arg.lowercased()) {
-                record.notices.append(ChatNotice(text: runner.goal.clear()))
-            } else {
-                do {
-                    try runner.goal.set(arg)
-                    record.goal = arg
-                    record.notices.append(ChatNotice(text: "🎯 已设定目标：\(arg)"))
-                    if !isRunning { start(UserInput(text: "Work toward this goal: \(arg)")) }
-                } catch { record.notices.append(ChatNotice(text: error.localizedDescription)) }
-            }
-            save()
-            return true
-        case "/compact":
-            guard !isRunning, compactStartedAt == nil else { return true }
-            let started = Date()
-            compactStartedAt = started
-            Task { @MainActor in
-                let ms = await sessionHarness.compactor.compactHistory(runner.messages, activeRequest: runner.activeRequest, label: "Manual compact")
-                runner.messages = ms
-                record.messages = ms
-                record.notices.append(ChatNotice(text: "上下文压缩完成（\(Self.durationText(since: started))）"))
-                compactStartedAt = nil
-                save()
-            }
-            return true
-        case "/rewind", "/undo":
-            guard !isRunning else {
-                record.notices.append(ChatNotice(text: "会话正在运行，请先停止后再执行回滚"))
-                save()
-                return true
-            }
-            if let latest = sessionHarness.checkpoints.list(for: id).first(where: { $0.kind == .tool }) {
-                do {
-                    _ = try rewindCheckpoint(latest.id, rewindMessages: false)
-                } catch {
-                    record.notices.append(ChatNotice(text: "回滚失败：\(error.localizedDescription)"))
-                    save()
-                }
-            } else {
-                record.notices.append(ChatNotice(text: "当前会话暂无可回滚的文件检查点"))
-                app.openInspectorTab(.changes)
-                save()
-            }
-            return true
-        case "/clear":
-            guard !isRunning else { return true }
-            runner.messages = []
-            record.messages = []
-            record.notices = []
-            record.progress = nil
-            runner.todo.set([])
-            stream.tools = [:]
-            save()
-            return true
-        default:
-            return false
-        }
+    }
+
+    /// Sets a goal from the goal editor and starts working toward it (formerly "/goal <condition>").
+    func startGoal(_ text: String) {
+        let arg = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !arg.isEmpty else { return }
+        do {
+            try runner.goal.set(arg)
+            record.goal = arg
+            record.notices.append(ChatNotice(text: "🎯 已设定目标：\(arg)"))
+            if !isRunning { start(UserInput(text: "Work toward this goal: \(arg)")) }
+        } catch { record.notices.append(ChatNotice(text: error.localizedDescription)) }
+        save()
     }
 
     /// 压缩耗时的人类可读文本，例如「用时 12 秒」「用时 1 分 03 秒」。

@@ -13,6 +13,8 @@ struct BackgroundJob: Identifiable, Equatable {
     var startedAt = Date()
     var finishedAt: Date?
     var notified = false
+    /// Jobs driven by something other than a shell command (e.g. background subagents).
+    var external = false
 }
 
 @MainActor
@@ -51,8 +53,37 @@ final class BackgroundManager {
         return id
     }
 
+    /// Cancel hooks for external jobs (background subagents / ACP delegations).
+    private var externalCancel: [String: () -> Void] = [:]
+
+    /// Register a job whose work runs elsewhere; call `finishExternal` when done so the
+    /// result is delivered through <background-results> and the session is woken.
+    func startExternal(id: String, label: String, agentName: String, sessionID: UUID?, onCancel: (() -> Void)? = nil) {
+        jobs[id] = BackgroundJob(id: id, command: label, agentName: agentName, sessionID: sessionID, status: "running", external: true)
+        order.removeAll { $0 == id }
+        order.append(id)
+        externalCancel[id] = onCancel
+        onChange?()
+    }
+
+    func finishExternal(_ id: String, status: String, output: String) {
+        externalCancel[id] = nil
+        guard var job = jobs[id], job.status == "running" else { return }
+        job.status = status
+        job.output = output
+        job.finishedAt = Date()
+        jobs[id] = job
+        onChange?()
+        onFinish?(job)
+    }
+
     func cancel(_ id: String) {
         guard var job = jobs[id], job.status == "running" else { return }
+        if job.external, let hook = externalCancel.removeValue(forKey: id) {
+            // The owner finishes the job itself (and reports the cancellation).
+            hook()
+            return
+        }
         tasks[id]?.cancel()
         job.status = "cancelled"; job.finishedAt = Date(); job.notified = true
         jobs[id] = job
@@ -68,7 +99,11 @@ final class BackgroundManager {
             if let jobSession = job.sessionID, let sessionID, jobSession != sessionID { continue }
             job.notified = true
             jobs[id] = job
-            out.append("[\(job.id)] \(job.status) (exit \(job.exitCode.map(String.init) ?? "-")): \(job.command)\n\(job.output.prefix(4000))")
+            if job.external {
+                out.append("[\(job.id)] \(job.status): \(job.command)\n\(job.output.prefix(12000))")
+            } else {
+                out.append("[\(job.id)] \(job.status) (exit \(job.exitCode.map(String.init) ?? "-")): \(job.command)\n\(job.output.prefix(4000))")
+            }
         }
         if !out.isEmpty { onChange?() }
         return out

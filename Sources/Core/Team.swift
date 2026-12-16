@@ -104,7 +104,7 @@ final class TeamManager {
 
     static func isValidName(_ n: String) -> Bool { n != "lead" && n.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$"#, options: .regularExpression) != nil }
 
-    static let teammateTools: Set<String> = ["bash", "read_file", "write_file", "edit_file", "glob", "load_skill", "list_tasks",
+    static let teammateTools: Set<String> = ["bash", "read_file", "read_image", "write_file", "edit_file", "glob", "grep", "web_fetch", "load_skill", "list_tasks",
                                              "get_task", "claim_task", "complete_task", "send_message", "check_background", "submit_plan"]
 
     /// Filesystem cwd for an agent: its in-progress task's worktree, else the workspace.
@@ -124,6 +124,7 @@ final class TeamManager {
         cfg.useMemory = false
         cfg.stream = false
         cfg.onlyTools = Self.teammateTools
+        cfg.usageCategory = .teammate
         cfg.extraSystem = "You are teammate '\(name)' with role: \(role). The lead coordinates you. Claim ready tasks with claim_task, do the work in your current directory, then complete_task. Report back with send_message(to: \"lead\") when you have results or are blocked. Plan approval: when a message says [Plan required] (or you are told to plan first), call submit_plan with your plan and then stop and wait; bash, write_file and edit_file are blocked until a message says [Plan approved]. If the plan is rejected, revise it and submit again."
         invalidatePlans(for: name)
         planGates[name] = requirePlan ? "required" : "not_required"
@@ -146,6 +147,7 @@ final class TeamManager {
         case .toolFinished(_, let tool, let output, let err):
             harness.log(name, "\(err ? "✗" : "✓") \(tool): \(output.prefix(120))")
         case .notice(let n): harness.log(name, n)
+        case .usageRecorded(let entry): harness.onSessionUsage?(leadSessionID, entry)
         default: break
         }
     }
@@ -337,22 +339,29 @@ final class TeamManager {
         if task.status != "pending" || task.owner != nil { return "Error: Task \(taskID) must be pending and unowned" }
         if let w = task.worktree { return "Error: Task \(taskID) already uses worktree '\(w)'" }
         if harness.tasks.list().contains(where: { $0.worktree == name && $0.id != taskID }) { return "Error: Worktree '\(name)' is already bound to another task" }
-        let path = worktreesDir.appendingPathComponent(name)
-        if FileManager.default.fileExists(atPath: path.path) { return "Error: Worktree path already exists: \(path.path)" }
-        try? FileManager.default.createDirectory(at: worktreesDir, withIntermediateDirectories: true)
-        let (isRepo, root) = await git(["rev-parse", "--show-toplevel"], cwd: harness.workspace)
-        var note: String
-        if isRepo && URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath().path == harness.workspace.standardizedFileURL.resolvingSymlinksInPath().path {
-            let (ok, out) = await git(["worktree", "add", "-b", "wt/\(name)", path.path, "HEAD"], cwd: harness.workspace)
-            if !ok { return "Error: git worktree add failed: \(out)" }
-            note = "git worktree on branch wt/\(name)"
-        } else {
-            do { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) } catch { return "Error: \(error.localizedDescription)" }
-            note = "plain directory (workspace is not a git repository root)"
-        }
+        let (created, note) = await createIsolatedDirectory(name: name, allowPlainDirectory: true)
+        guard let path = created else { return "Error: \(note)" }
         task.worktree = name
         try? harness.tasks.save(task)
         return "Created worktree \(name) at \(path.path) (\(note)) bound to \(taskID)"
+    }
+
+    /// Create `.worktrees/<name>`: a git worktree on branch wt/<name> when the workspace is a git
+    /// repository root, otherwise (only if allowed) an empty plain directory. Returns (url, note-or-error).
+    func createIsolatedDirectory(name: String, allowPlainDirectory: Bool) async -> (URL?, String) {
+        guard name.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"#, options: .regularExpression) != nil else { return (nil, "invalid worktree name") }
+        let path = worktreesDir.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: path.path) { return (nil, "Worktree path already exists: \(path.path)") }
+        try? FileManager.default.createDirectory(at: worktreesDir, withIntermediateDirectories: true)
+        let (isRepo, root) = await git(["rev-parse", "--show-toplevel"], cwd: harness.workspace)
+        if isRepo && URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath().path == harness.workspace.standardizedFileURL.resolvingSymlinksInPath().path {
+            let (ok, out) = await git(["worktree", "add", "-b", "wt/\(name)", path.path, "HEAD"], cwd: harness.workspace)
+            if !ok { return (nil, "git worktree add failed: \(out)") }
+            return (path, "git worktree on branch wt/\(name)")
+        }
+        guard allowPlainDirectory else { return (nil, "worktree isolation needs the workspace to be a git repository root") }
+        do { try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true) } catch { return (nil, error.localizedDescription) }
+        return (path, "plain directory (workspace is not a git repository root)")
     }
 
     func removeWorktree(name: String, discard: Bool) async -> String {

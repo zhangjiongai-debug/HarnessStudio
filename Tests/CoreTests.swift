@@ -317,6 +317,12 @@ struct CoreTests {
         await testMemoryExtraction()
         await testBackground()
         await testSessionScopedApprovals()
+        await testParallelToolCalls()
+        await testSubagentReadonlyGateAndCard()
+        await testSubagentProfilesAndLightModel()
+        await testSubagentLimitsResumeBackgroundCancel()
+        await testSubagentWorktreeAndFileTracking()
+        await testACP()
         await testWorkflowRunAndResume()
         await testGoalLoop()
         await testHooks()
@@ -1431,7 +1437,7 @@ struct CoreTests {
         let subReqs = mock.requests.filter { $0.system.hasPrefix("You are a subagent") }
         check(subReqs.first?.messages.count == 1 && subReqs.first?.messages.first?.text == "investigate", "Subagent: starts with fresh messages")
         check(!(subReqs.first?.tools.contains { $0.name == "task" } ?? true), "Subagent: no recursive task tool")
-        check(r.messages[2].blocks.contains(.toolResult(toolUseId: "m1", content: "SUB SUMMARY", isError: false)), "Subagent: only summary returns to parent")
+        check(r.messages[2].blocks.contains { if case .toolResult("m1", let c, false) = $0 { return c.hasPrefix("SUB SUMMARY") && c.contains("agent_id=") }; return false }, "Subagent: only summary returns to parent")
         check(r.messages.count == 4, "Subagent: parent history stays small")
     }
 
@@ -1512,6 +1518,273 @@ struct CoreTests {
         for _ in 0..<50 { if h.background.all.allSatisfy({ $0.status != "running" }) { break }; try? await Task.sleep(nanoseconds: 100_000_000) }
         let out = try? await r.run("continue")
         check(out == "got it", "Background: results injected before next model call")
+    }
+
+    // MARK: - Subagents & ACP (1.0.117)
+
+    static func waitUntil(_ seconds: Double = 5, _ cond: () -> Bool) async -> Bool {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end {
+            if cond() { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return cond()
+    }
+
+    static func multiTool(_ calls: [(String, String, JSONValue)]) -> ModelResponse {
+        ModelResponse(blocks: calls.map { .toolUse(id: $0.0, name: $0.1, input: $0.2) }, stopReason: .toolUse, usage: TokenUsage(input: 10, output: 5))
+    }
+
+    static func subCtx(_ h: Harness, _ sid: UUID, toolUse: String? = nil) -> ToolContext {
+        var c = ToolContext(cwd: h.workspace, agentName: "lead", depth: 0, sessionID: sid, rootSessionID: sid, rootAgentName: "lead")
+        c.toolUseID = toolUse
+        return c
+    }
+
+    static func testParallelToolCalls() async {
+        let mock = MockProvider()
+        var spans: [String: (Date, Date)] = [:]
+        mock.handler = { req in
+            switch req.messages.count {
+            case 1: return multiTool([("r1", "slow_read", ["n": "1"]), ("r2", "slow_read", ["n": "2"]), ("r3", "slow_read", ["n": "3"])])
+            case 3: return multiTool([("w1", "slow_write", ["n": "1"]), ("w2", "slow_write", ["n": "2"])])
+            default: return MockProvider.text("done")
+            }
+        }
+        let h = makeHarness("parallel", provider: mock)
+        for (name, mutating) in [("slow_read", false), ("slow_write", true)] {
+            h.registry.register(name, "test", schema: Schema.object(["n": Schema.string()]), mutating: mutating) { input, _ in
+                let start = Date()
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                let n = input["n"]?.stringValue ?? "?"
+                spans[name + n] = (start, Date())
+                return "\(name)-\(n)"
+            }
+        }
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        _ = try? await r.run("go")
+        let reads = ["1", "2", "3"].compactMap { spans["slow_read" + $0] }
+        let overlap = reads.count == 3 && reads.map(\.0).max()! < reads.map(\.1).min()!
+        check(overlap, "Parallel: independent read-only calls in one turn run concurrently")
+        let ids = r.messages[2].blocks.compactMap { b -> String? in if case .toolResult(let id, let c, _) = b { return id + ":" + c }; return nil }
+        check(ids == ["r1:slow_read-1", "r2:slow_read-2", "r3:slow_read-3"], "Parallel: results keep the original call order")
+        if let w1 = spans["slow_write1"], let w2 = spans["slow_write2"] {
+            check(w2.0 >= w1.1, "Parallel: mutating calls stay serial")
+        } else { check(false, "Parallel: mutating calls ran") }
+        let rr = AgentRunner(harness: h, config: RunnerConfig())
+        check(h.isParallelSafe(name: "task", input: ["prompt": "x", "mode": "readonly"], runner: rr)
+              && !h.isParallelSafe(name: "task", input: ["prompt": "x"], runner: rr)
+              && h.isParallelSafe(name: "task", input: ["prompt": "x", "run_in_background": true], runner: rr)
+              && h.isParallelSafe(name: "bash", input: ["command": "ls -la"], runner: rr)
+              && !h.isParallelSafe(name: "bash", input: ["command": "rm -rf build"], runner: rr)
+              && !h.isParallelSafe(name: "write_file", input: [:], runner: rr), "Parallel: safety classification")
+    }
+
+    static func testSubagentReadonlyGateAndCard() async {
+        let mock = MockProvider()
+        mock.handler = { req in
+            if req.system.hasPrefix("You are a subagent") {
+                if req.messages.count == 1 {
+                    return multiTool([("s1", "write_file", ["path": "x.txt", "content": "no"]),
+                                      ("s2", "bash", ["command": "rm -f keep.txt"]),
+                                      ("s3", "bash", ["command": "ls"])])
+                }
+                return MockProvider.text("RO DONE")
+            }
+            if req.messages.count == 1 { return MockProvider.tool("task", ["prompt": "look around", "mode": "readonly", "description": "只读调查"], id: "m1") }
+            return MockProvider.text("parent done")
+        }
+        let h = makeHarness("sub-ro", provider: mock)
+        try? "keep".write(to: h.workspace.appendingPathComponent("keep.txt"), atomically: true, encoding: .utf8)
+        var usage: [(UUID?, UsageEntry)] = []
+        h.onSessionUsage = { usage.append(($0, $1)) }
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        _ = try? await r.run("delegate")
+        let subReqs = mock.requests.filter { $0.system.hasPrefix("You are a subagent") }
+        let subTools = Set(subReqs.first?.tools.map(\.name) ?? [])
+        check(!subTools.contains("write_file") && !subTools.contains("edit_file") && subTools.contains("grep"), "Subagent readonly: write tools hidden")
+        let fm = FileManager.default
+        check(!fm.fileExists(atPath: h.workspace.appendingPathComponent("x.txt").path), "Subagent readonly: unadvertised write_file refused at dispatch")
+        check(fm.fileExists(atPath: h.workspace.appendingPathComponent("keep.txt").path), "Subagent readonly: mutating bash refused")
+        let toolResults = subReqs.count > 1 ? subReqs[1].messages.last?.blocks.compactMap { b -> String? in if case .toolResult(_, let c, _) = b { return c }; return nil } ?? [] : []
+        check(toolResults.count == 3 && toolResults[0].contains("not available") && toolResults[1].contains("read-only") && toolResults[2].contains("keep.txt"),
+              "Subagent readonly: gate messages and read-only bash allowed")
+        let handle = h.subagent(forToolUse: "m1")
+        check(handle?.title == "只读调查" && handle?.status == "completed" && handle?.steps.count == 3 && handle?.mode == "readonly", "Subagent: live handle linked to the task card")
+        check(!usage.isEmpty && usage.allSatisfy { $0.1.category == .subagent && $0.0 == r.id }, "Subagent: usage forwarded to the parent session as .subagent")
+        let result = r.messages[2].blocks.compactMap { b -> String? in if case .toolResult(_, let c, _) = b { return c }; return nil }.first ?? ""
+        check(result.hasPrefix("RO DONE") && result.contains("agent_id=agent_"), "Subagent: result carries agent_id")
+    }
+
+    static func testSubagentProfilesAndLightModel() async {
+        let text = "---\nname: reviewer\ndescription: Reviews code\ntools:\n  - read_file\n  - grep\nmodel: light\nmax_turns: 3\nreadonly: true\n---\nREVIEWER PROMPT\n"
+        let p = SubagentProfile.parse(text, fallbackName: "x")
+        check(p?.name == "reviewer" && p?.tools == ["read_file", "grep"] && p?.model == "light" && p?.maxTurns == 3 && p?.readonly == true && p?.prompt == "REVIEWER PROMPT", "Profile: frontmatter parsed")
+        let q = SubagentProfile.parse("---\ntools: [bash, \"glob\"]\nmcp: no\n---\nbody", fallbackName: "fixer")
+        check(q?.name == "fixer" && q?.tools == ["bash", "glob"] && q?.mcp == false && q?.readonly == false, "Profile: inline list and fallback name")
+        let main = MockProvider()
+        let light = MockProvider()
+        light.handler = { _ in MockProvider.text("LIGHT OK") }
+        main.handler = { req in
+            if req.messages.count == 1 { return MockProvider.tool("task", ["prompt": "review", "agent": "reviewer"], id: "m1") }
+            return MockProvider.text("done")
+        }
+        let h = makeHarness("sub-profile", provider: main)
+        h.lightweightProvider = light
+        let dir = h.workspace.appendingPathComponent("agents")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? text.write(to: dir.appendingPathComponent("reviewer.md"), atomically: true, encoding: .utf8)
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        check(h.toolSpecs(for: r).first { $0.name == "task" }?.description.contains("reviewer (Reviews code)") == true, "Profile: listed in the task tool description")
+        _ = try? await r.run("go")
+        let req = light.requests.first
+        check(req != nil && req!.system.contains("REVIEWER PROMPT") && Set(req!.tools.map(\.name)) == ["read_file", "grep"], "Profile: light model, prompt and tool whitelist applied")
+        check(main.requests.allSatisfy { !$0.system.hasPrefix("You are a subagent") }, "Profile: light subagent does not use the main model")
+        let bad = try? await h.runSubagent(SubagentRequest(input: ["prompt": "x", "agent": "nope"]), parent: subCtx(h, UUID()))
+        check(bad?.contains("unknown subagent profile") == true, "Profile: unknown profile reported")
+    }
+
+    static func testSubagentLimitsResumeBackgroundCancel() async {
+        let mock = MockProvider()
+        var resumed = false
+        mock.handler = { req in
+            if req.tools.isEmpty { return MockProvider.text("HANDOFF NOTE") }
+            if req.messages.last?.text == "continue" { resumed = true; return MockProvider.text("RESUMED") }
+            if req.messages.first?.text == "bg simple" { return MockProvider.text("BG DONE") }
+            if req.messages.first?.text == "loop" { return MockProvider.tool("slow_read", ["n": "x"]) }
+            return MockProvider.tool("bash", ["command": "echo hi"])
+        }
+        let h = makeHarness("sub-limits", provider: mock)
+        h.registry.register("slow_read", "test", schema: Schema.object([:])) { _, _ in
+            try? await Task.sleep(nanoseconds: 100_000_000); return "ok"
+        }
+        let dir = h.workspace.appendingPathComponent("agents")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? "---\ntools: [slow_read]\n---\nloop".write(to: dir.appendingPathComponent("looper.md"), atomically: true, encoding: .utf8)
+        let sid = UUID()
+        let ctx = subCtx(h, sid)
+        var req = SubagentRequest(prompt: "investigate")
+        req.maxTurns = 1
+        let first = (try? await h.runSubagent(req, parent: ctx)) ?? ""
+        check(first.contains("HANDOFF NOTE"), "Subagent: turn limit produces a handoff summary")
+        let id = h.allSubagents.last?.id ?? ""
+        var again = SubagentRequest(prompt: "continue")
+        again.agentID = id
+        let second = (try? await h.runSubagent(again, parent: ctx)) ?? ""
+        check(resumed && second.contains("RESUMED") && (h.subagentHandles[id]?.runner?.messages.count ?? 0) > 3, "Subagent: resume by agent_id keeps context")
+        let foreign = (try? await h.runSubagent(again, parent: subCtx(h, UUID()))) ?? ""
+        check(foreign.contains("another session"), "Subagent: resume is limited to the owning session")
+
+        var cfg = RunnerConfig()
+        cfg.role = .subagent
+        cfg.deadline = Date().addingTimeInterval(-1)
+        let timed = AgentRunner(harness: h, config: cfg)
+        let tl = (try? await timed.run("anything")) ?? ""
+        check(tl == "HANDOFF NOTE", "Subagent: time limit ends the run with a handoff")
+
+        var finished: [BackgroundJob] = []
+        h.background.onFinish = { finished.append($0) }
+        var bg = SubagentRequest(prompt: "bg simple")
+        bg.background = true
+        let started = (try? await h.runSubagent(bg, parent: ctx)) ?? ""
+        check(started.contains("in the background"), "Subagent background: returns immediately")
+        _ = await waitUntil { !finished.isEmpty }
+        let delivered = h.background.collect(for: "lead", sessionID: sid).joined()
+        check(delivered.contains("BG DONE") && delivered.contains("completed"), "Subagent background: result delivered via <background-results>")
+
+        var loop = SubagentRequest(prompt: "loop")
+        loop.agent = "looper"
+        loop.background = true
+        loop.maxTurns = 200
+        _ = try? await h.runSubagent(loop, parent: ctx)
+        guard let looper = h.allSubagents.last else { check(false, "Subagent cancel: started"); return }
+        _ = await waitUntil(3) { looper.steps.count >= 2 }
+        let msg = h.cancelSubagent(looper.id, parent: ctx)
+        let stopped = await waitUntil(5) { looper.status == "cancelled" }
+        check(msg.contains("Cancellation requested") && stopped, "Subagent: per-subagent cancel stops it")
+        _ = await waitUntil(2) { finished.count >= 2 }
+        check(h.background.collect(for: "lead", sessionID: sid).joined().contains("cancelled"), "Subagent cancel: background job reports cancelled")
+    }
+
+    static func testSubagentWorktreeAndFileTracking() async {
+        let mock = MockProvider()
+        mock.handler = { _ in MockProvider.text("WT DONE") }
+        let h = makeHarness("sub-wt", provider: mock)
+        var req = SubagentRequest(prompt: "edit")
+        req.worktree = "auto"
+        let noGit = (try? await h.runSubagent(req, parent: subCtx(h, UUID()))) ?? ""
+        check(noGit.contains("git repository root"), "Subagent worktree: needs a git repository")
+        _ = await ShellRunner.run("git init -q && git -c user.email=t@t -c user.name=t commit -q --allow-empty -m init", cwd: h.workspace, timeout: 30)
+        let ok = (try? await h.runSubagent(req, parent: subCtx(h, UUID()))) ?? ""
+        let wt = h.allSubagents.last?.worktree
+        check(ok.contains("WT DONE") && wt != nil && FileManager.default.fileExists(atPath: wt!.appendingPathComponent(".git").path)
+              && mock.requests.last?.system.contains(wt!.path) == true, "Subagent worktree: isolated git worktree used as cwd")
+
+        let f = h.workspace.appendingPathComponent("shared.txt")
+        try? "v1".write(to: f, atomically: true, encoding: .utf8)
+        h.recordFileObserved(f, agent: "sub-a")
+        h.recordFileObserved(f, agent: "sub-b")
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        try? "v2".write(to: f, atomically: true, encoding: .utf8)
+        h.recordFileObserved(f, agent: "sub-b")
+        check(h.externalModificationError(for: f, displayPath: "shared.txt", agent: "sub-a") != nil
+              && h.externalModificationError(for: f, displayPath: "shared.txt", agent: "sub-b") == nil, "File tracking: per-agent observed mtimes")
+        check(TeamManager.teammateTools.isSuperset(of: ["grep", "read_image", "web_fetch"]), "Teammates: grep/read_image/web_fetch available")
+    }
+
+    static func makeACPHarness(_ name: String) -> (Harness, URL) {
+        let h = makeHarness(name, provider: MockProvider(), mode: .ask)
+        let script = h.workspace.appendingPathComponent(".mock_acp_agent.py")
+        try? mockACPAgentScript.write(to: script, atomically: true, encoding: .utf8)
+        var s = h.settings
+        s.acpAgents = [ACPAgentConfig(name: "mock", command: "/usr/bin/python3", args: [script.path])]
+        h.settings = s
+        try? "hello".write(to: h.workspace.appendingPathComponent("in.txt"), atomically: true, encoding: .utf8)
+        return (h, script)
+    }
+
+    static func testACP() async {
+        let (h, _) = makeACPHarness("acp")
+        var asked: [String] = []
+        h.approvalHandler = { req in asked.append(req.toolName); return .allowOnce }
+        let probe = await ACPManager.test(h.settings.acpAgents[0], cwd: h.workspace)
+        check(probe.ok && probe.message.contains("mock-acp"), "ACP: handshake (initialize) and health check")
+        let r = AgentRunner(harness: h, config: RunnerConfig())
+        check(h.toolSpecs(for: r).contains { $0.name == "delegate_agent" } && h.systemPrompt(for: r).contains("External agents (ACP): mock"), "ACP: delegate_agent exposed when an agent is configured")
+        let sid = UUID()
+        let out = (try? await h.acp.delegate(ACPDelegateRequest(agent: "mock", prompt: "go"), parent: subCtx(h, sid, toolUse: "d1"))) ?? ""
+        check(out.contains("Done: a1 term-ok"), "ACP: streaming text, fs read, permission and terminal round-trip")
+        let written = try? String(contentsOf: h.workspace.appendingPathComponent("out.txt"), encoding: .utf8)
+        check(written == "HELLO" && asked.contains("acp:mock:edit"), "ACP: fs/write_text_file after a session-scoped approval")
+        check(h.checkpoints.checkpoints.contains { $0.toolName == "fs/write_text_file" && $0.agentName == "acp:mock" }, "ACP: writes recorded as checkpoints")
+        let handle = h.subagent(forToolUse: "d1")
+        check(handle?.kind == .acp && handle?.status == "completed" && handle?.steps.first?.status == "done" && handle?.transcript.contains { $0.contains("计划") } == true, "ACP: tool_call / plan updates drive the live card")
+        check(h.acp.audit.last?.filesChanged.count == 1 && h.acp.audit.last?.stopReason == "end_turn", "ACP: audit record")
+
+        h.approvalHandler = nil
+        try? FileManager.default.removeItem(at: h.workspace.appendingPathComponent("out.txt"))
+        let headless = (try? await h.acp.delegate(ACPDelegateRequest(agent: "mock", prompt: "go"), parent: subCtx(h, sid))) ?? ""
+        check(headless.contains("Done: r1") && !FileManager.default.fileExists(atPath: h.workspace.appendingPathComponent("out.txt").path), "ACP: headless permission requests are rejected, never hang")
+
+        let t0 = Date()
+        let slow = Task { @MainActor in (try? await h.acp.delegate(ACPDelegateRequest(agent: "mock", prompt: "slow"), parent: subCtx(h, sid, toolUse: "d3"))) ?? "" }
+        _ = await waitUntil(5) { h.subagent(forToolUse: "d3")?.liveText == "working" }
+        if let hd = h.subagent(forToolUse: "d3") { _ = h.cancelSubagent(hd.id) }
+        let cancelled = await slow.value
+        check(cancelled.contains("stop_reason=cancelled") && h.subagent(forToolUse: "d3")?.status == "cancelled" && Date().timeIntervalSince(t0) < 8, "ACP: session/cancel ends the prompt")
+        let unknown = (try? await h.acp.delegate(ACPDelegateRequest(agent: "nope", prompt: "x"), parent: subCtx(h, sid))) ?? ""
+        check(unknown.contains("unknown ACP agent"), "ACP: unknown agent reported")
+        let viaTask = (try? await h.runSubagent(SubagentRequest(input: ["prompt": "go", "agent": "acp:mock"]), parent: subCtx(h, sid))) ?? ""
+        check(viaTask.contains("Done:"), "ACP: task(agent: acp:<name>) routes to the external agent")
+        check(ACPConnection.idKey(.string("7")) == "s:7" && ACPConnection.idKey(.number(7)) == "n:7", "ACP: string and integer ids are distinct keys")
+        let pid = h.acp.clients["mock"]?.connection.pid ?? 0
+        h.shutdown()
+        let gone = await waitUntil(4) { pid > 0 && kill(pid, 0) != 0 }
+        check(h.acp.clients.isEmpty && gone, "ACP: shutdown terminates the agent process")
+        var cfg = ACPAgentConfig(name: "x", command: "x")
+        cfg.defaultMode = "plan"
+        let decoded = try? JSONDecoder().decode(HarnessSettings.self, from: JSONEncoder().encode({ var s = HarnessSettings(); s.acpAgents = [cfg]; return s }()))
+        check(decoded?.acpAgents.first?.defaultMode == "plan" && decoded?.subagentMaxTurns == 30, "ACP: settings round-trip")
     }
 
     static func testSessionScopedApprovals() async {
@@ -4064,3 +4337,76 @@ extension CoreTests {
               "Voice: pure-silence recordings are detected (JUNK chunk tolerated)")
     }
 }
+
+let mockACPAgentScript = #"""
+import sys, json
+pending = []
+counter = [0]
+cwd = ["/tmp"]
+def send(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def next_msg():
+    if pending: return pending.pop(0)
+    line = sys.stdin.readline()
+    if not line: sys.exit(0)
+    return json.loads(line)
+def request(method, params):
+    counter[0] += 1
+    rid = "srv-%d" % counter[0]
+    send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+    while True:
+        line = sys.stdin.readline()
+        if not line: sys.exit(0)
+        m = json.loads(line)
+        if m.get("id") == rid and "method" not in m: return m
+        pending.append(m)
+def result(mid, r): send({"jsonrpc": "2.0", "id": mid, "result": r})
+sessions = [0]
+while True:
+    m = next_msg()
+    meth = m.get("method"); mid = m.get("id"); p = m.get("params") or {}
+    if meth == "initialize":
+        sys.stderr.write("mock agent starting\n"); sys.stderr.flush()
+        result(mid, {"protocolVersion": 1, "agentCapabilities": {"loadSession": False}, "authMethods": [], "agentInfo": {"name": "mock-acp", "version": "0.1"}})
+    elif meth == "session/new":
+        sessions[0] += 1
+        cwd[0] = p.get("cwd", "/tmp")
+        result(mid, {"sessionId": "sess_%d" % sessions[0]})
+    elif meth == "session/set_mode":
+        result(mid, {})
+    elif meth == "session/cancel":
+        pass
+    elif meth == "session/prompt":
+        sid = p["sessionId"]; text = p["prompt"][0]["text"]
+        def upd(u): send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": u}})
+        if text == "slow":
+            upd({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "working"}})
+            while True:
+                c = next_msg()
+                if c.get("method") == "session/cancel": break
+            result(mid, {"stopReason": "cancelled"}); continue
+        upd({"sessionUpdate": "plan", "entries": [{"content": "read and write", "priority": "high", "status": "in_progress"}]})
+        upd({"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "Read in.txt", "kind": "read", "status": "pending"})
+        r = request("fs/read_text_file", {"sessionId": sid, "path": cwd[0] + "/in.txt"})
+        content = r.get("result", {}).get("content", "")
+        perm = request("session/request_permission", {"sessionId": sid, "toolCall": {"toolCallId": "c2", "title": "Write out.txt", "kind": "edit"},
+            "options": [{"optionId": "a1", "name": "Allow", "kind": "allow_once"}, {"optionId": "r1", "name": "Reject", "kind": "reject_once"}]})
+        outcome = perm.get("result", {}).get("outcome", {})
+        choice = outcome.get("optionId", outcome.get("outcome", "?"))
+        if choice == "a1":
+            request("fs/write_text_file", {"sessionId": sid, "path": cwd[0] + "/out.txt", "content": content.upper()})
+        t = request("terminal/create", {"sessionId": sid, "command": "echo", "args": ["term-ok"]})
+        out = "term-denied"
+        if "result" in t:
+            tid = t["result"]["terminalId"]
+            request("terminal/wait_for_exit", {"sessionId": sid, "terminalId": tid})
+            o = request("terminal/output", {"sessionId": sid, "terminalId": tid})
+            out = o["result"]["output"].strip()
+            request("terminal/release", {"sessionId": sid, "terminalId": tid})
+        upd({"sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed"})
+        upd({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done: "}})
+        upd({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": choice + " " + out}})
+        result(mid, {"stopReason": "end_turn"})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "nope"}})
+"""#

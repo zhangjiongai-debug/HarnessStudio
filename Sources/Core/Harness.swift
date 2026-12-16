@@ -37,6 +37,11 @@ struct HarnessSettings: Codable, Equatable {
     /// Size of the floating window the browser moves into while the user has to step in (centred on the main window).
     var browserFloatWidth = 800.0
     var browserFloatHeight = 520.0
+    /// Subagent defaults: turn ceiling and wall-clock limit (seconds).
+    var subagentMaxTurns = 30
+    var subagentTimeoutSeconds = 900
+    /// External coding agents spoken to over the Agent Client Protocol (ACP).
+    var acpAgents: [ACPAgentConfig] = []
 
     var effectiveInteractiveMaxTurns: Int {
         limitTurns ? max(1, maxTurns) : 0
@@ -74,6 +79,9 @@ struct HarnessSettings: Codable, Equatable {
         browserEnabled = try c.decodeIfPresent(Bool.self, forKey: .browserEnabled) ?? d.browserEnabled
         browserFloatWidth = try c.decodeIfPresent(Double.self, forKey: .browserFloatWidth) ?? d.browserFloatWidth
         browserFloatHeight = try c.decodeIfPresent(Double.self, forKey: .browserFloatHeight) ?? d.browserFloatHeight
+        subagentMaxTurns = try c.decodeIfPresent(Int.self, forKey: .subagentMaxTurns) ?? d.subagentMaxTurns
+        subagentTimeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .subagentTimeoutSeconds) ?? d.subagentTimeoutSeconds
+        acpAgents = (try? c.decodeIfPresent([ACPAgentConfig].self, forKey: .acpAgents)) ?? d.acpAgents
     }
 }
 
@@ -150,9 +158,18 @@ final class Harness {
     var onActivity: ((ActivityEntry) -> Void)?
     var onStateChange: (() -> Void)?
     private(set) var activity: [ActivityEntry] = []
-    private var subagentCounter = 0
+    var subagentCounter = 0
     private var cronTasks: [String: (token: UUID, task: Task<Void, Never>)] = [:]
-    private var observedFileModDates: [String: Date] = [:]
+    /// path -> agent -> modification date the agent last saw (per agent, so parallel agents don't mask each other's staleness).
+    private var observedFileModDates: [String: [String: Date]] = [:]
+    /// Live and recently finished subagents / ACP delegations, keyed by agent_id.
+    var subagentHandles: [String: SubagentHandle] = [:]
+    var subagentOrder: [String] = []
+    /// Directories holding subagent profiles (agents/*.md); the workspace one is searched first.
+    var agentDirectories: [URL] = []
+    /// Usage made by subagents / teammates on behalf of a session (nil = no owning session).
+    var onSessionUsage: ((UUID?, UsageEntry) -> Void)?
+    private(set) lazy var acp: ACPManager = ACPManager(harness: self)
     struct WeakRunner { weak var value: AgentRunner? }
     private(set) var runners: [WeakRunner] = []
 
@@ -165,7 +182,7 @@ final class Harness {
         runners.append(WeakRunner(value: r))
     }
 
-    init(workspace: URL, settings: HarnessSettings = HarnessSettings(), extraSkillDirs: [URL] = [], hooksConfigURL: URL? = nil, chatOnly: Bool = false) {
+    init(workspace: URL, settings: HarnessSettings = HarnessSettings(), extraSkillDirs: [URL] = [], extraAgentDirs: [URL] = [], hooksConfigURL: URL? = nil, chatOnly: Bool = false) {
         self.chatOnly = chatOnly
         self.workspace = workspace.standardizedFileURL
         self.settings = settings
@@ -184,6 +201,7 @@ final class Harness {
                              runsURL: workspace.appendingPathComponent(".runtime/cron_runs.json"))
         workflows = WorkflowRuntime(store: workspace.appendingPathComponent(".runtime"), workflowsDir: workspace.appendingPathComponent("workflows"), enabled: !chatOnly)
         skills = SkillLoader(directories: chatOnly ? [] : [workspace.appendingPathComponent("skills")] + extraSkillDirs)
+        agentDirectories = chatOnly ? [] : [workspace.appendingPathComponent("agents")] + extraAgentDirs
         shellHooks = ShellHookManager(configURL: hooksConfigURL, workspace: workspace.standardizedFileURL)
         team = TeamManager(harness: self, mailboxDir: workspace.appendingPathComponent(".mailboxes"))
         mcp.registry = registry
@@ -273,27 +291,28 @@ final class Harness {
         (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 
-    func recordFileObserved(_ url: URL) {
+    func recordFileObserved(_ url: URL, agent: String = "lead") {
         let key = url.standardizedFileURL.resolvingSymlinksInPath().path
         if let mtime = Self.fileModDate(url) {
-            observedFileModDates[key] = mtime
+            observedFileModDates[key, default: [:]][agent] = mtime
         }
     }
 
+    /// After a rewind/restore: every agent that had seen a restored file now sees the restored version.
     func refreshObservedFiles(_ urls: [URL]) {
         for url in urls {
             let key = url.standardizedFileURL.resolvingSymlinksInPath().path
-            if let mtime = Self.fileModDate(url) {
-                observedFileModDates[key] = mtime
+            if let mtime = Self.fileModDate(url), let agents = observedFileModDates[key] {
+                observedFileModDates[key] = agents.mapValues { _ in mtime }
             } else {
                 observedFileModDates.removeValue(forKey: key)
             }
         }
     }
 
-    func externalModificationError(for url: URL, displayPath: String) -> String? {
+    func externalModificationError(for url: URL, displayPath: String, agent: String = "lead") -> String? {
         let key = url.standardizedFileURL.resolvingSymlinksInPath().path
-        guard let seen = observedFileModDates[key], let disk = Self.fileModDate(url) else { return nil }
+        guard let seen = observedFileModDates[key]?[agent], let disk = Self.fileModDate(url) else { return nil }
         if disk.timeIntervalSince(seen) > 0.001 {
             return "Error: '\(displayPath)' was modified on disk since it was last read. Call read_file to inspect the latest contents before editing."
         }
@@ -350,6 +369,8 @@ final class Harness {
             cron.finishRun(r.id, status: "cancelled", summary: "Cancelled on shutdown")
         }
         team.stopAll()
+        for h in subagentHandles.values where h.isRunning { h.requestCancel() }
+        acp.shutdown()
         mcp.disconnectAll()
         for j in background.all where j.status == "running" { background.cancel(j.id) }
     }
@@ -535,20 +556,82 @@ final class Harness {
     func toolSpecs(for runner: AgentRunner) -> [ToolSpec] {
         guard !chatOnly else { return [] }
         let cfg = runner.config
-        let readOnly = settings.permissionMode == .readOnly || runner.planMode
+        let readOnly = settings.permissionMode == .readOnly || runner.planMode || cfg.readOnly
         let optionalEnabled = enabledOptionalCategories(for: runner)
         let optionalCategories: Set<ToolCategory> = [.team, .tasks, .schedule, .workflow, .browser]
         return registry.order.compactMap { name -> ToolSpec? in
             guard let tool = registry.tools[name], !cfg.excludedTools.contains(name) else { return nil }
             if name == "submit_plan" && cfg.role != .teammate { return nil }
+            if name == "delegate_agent" && (cfg.role != .main || settings.acpAgents.allSatisfy({ !$0.enabled })) { return nil }
             if let only = cfg.onlyTools {
-                if !only.contains(name) && tool.category != .mcp { return nil }
+                let allowed = only.contains(name)
+                    || (tool.category == .mcp && cfg.allowMCP)
+                    || (tool.category == .browser && cfg.allowBrowser && optionalEnabled.contains(.browser))
+                if !allowed { return nil }
             } else if optionalCategories.contains(tool.category) && !optionalEnabled.contains(tool.category) {
                 return nil
             }
             if readOnly && tool.mutating && !PermissionPolicy.readOnlyTools.contains(name) && name != "bash" { return nil }
+            if name == "task" {
+                let profiles = subagentProfiles
+                if !profiles.isEmpty {
+                    var spec = tool.spec
+                    spec.description += " Available profiles: " + profiles.map { p in p.description.isEmpty ? p.name : "\(p.name) (\(p.description))" }.joined(separator: "; ") + "."
+                    return spec
+                }
+            }
             return tool.spec
         }
+    }
+
+    /// Dispatch-time gate: the tool whitelist and read-only rules are enforced on every call, not only by
+    /// hiding tools from the prompt (models do call unadvertised tools).
+    func toolGateError(for runner: AgentRunner, name: String, input: JSONValue) -> String? {
+        let cfg = runner.config
+        guard cfg.onlyTools != nil || cfg.readOnly || !cfg.excludedTools.isEmpty else { return nil }
+        guard toolSpecs(for: runner).contains(where: { $0.name == name }) else {
+            return "Error: tool '\(name)' is not available to agent \(cfg.name)."
+        }
+        if cfg.readOnly, name == "bash" || name == "background_run" {
+            let cmd = input["command"]?.stringValue ?? ""
+            if input["run_in_background"]?.boolValue == true || !InvestigationStallTracker.isReadOnlyShell(cmd) {
+                return "Error: agent \(cfg.name) is read-only; bash may only run read-only inspection commands (ls, cat, rg, git status/log/diff, ...)."
+            }
+        }
+        return nil
+    }
+
+    /// Whether a call can run concurrently with the other calls of the same turn.
+    func isParallelSafe(name: String, input: JSONValue, runner: AgentRunner) -> Bool {
+        if ["todo_write", "compact", "connect_mcp", "ask_user", "enter_plan_mode", "exit_plan_mode", "submit_plan"].contains(name) { return false }
+        if name == "task" {
+            if input["agent_id"]?.stringValue.map({ !$0.isEmpty }) == true { return false }
+            if input["run_in_background"]?.boolValue == true { return true }
+            if let w = input["worktree"]?.stringValue, !w.isEmpty { return true }
+            if let agent = input["agent"]?.stringValue, !agent.isEmpty {
+                if agent.lowercased().hasPrefix("acp:") { return false }
+                if subagentProfile(named: agent)?.readonly == true { return true }
+            }
+            let mode = input["mode"]?.stringValue?.lowercased() ?? ""
+            return ["readonly", "read_only", "read-only"].contains(mode)
+        }
+        guard let tool = registry.tools[name] else { return false }
+        if name == "bash" {
+            return InvestigationStallTracker.isReadOnlyShell(input["command"]?.stringValue ?? "") && input["run_in_background"]?.boolValue != true
+        }
+        return !tool.mutating && tool.category != .browser && tool.category != .mcp
+    }
+
+    func makePermissionPolicy(scope: String?) -> PermissionPolicy {
+        PermissionPolicy(
+            workspace: workspace,
+            mode: settings.permissionMode,
+            sandboxEnabled: settings.sandboxEnabled,
+            alwaysAllowed: alwaysAllowed(scope: scope),
+            allowedCommandPrefixes: settings.allowedCommandPrefixes,
+            deniedCommandPrefixes: settings.deniedCommandPrefixes,
+            allowedWritePaths: settings.sandboxAllowedWritePaths
+        )
     }
 
     static var environmentLine: String { "macOS; the bash tool runs zsh (login shell) in the agent's working directory" }
@@ -614,7 +697,7 @@ final class Harness {
                 "Investigation: before calling tools, briefly state in text what you already confirmed and what specific gap the next call resolves. Do not re-read the same file range or re-run searches already confirmed; once you have enough facts to implement the change, edit the code and verify.",
                 "Efficiency: batch independent read-only lookups (grep, glob, read_file, web_fetch) — and any todo_write update — in the same turn rather than one tool call per turn. Prefer the native `grep` tool over shell grep/rg, read complete relevant sections (200-400 lines) instead of tiny slices, and pass unique `old_text` (or `edits=[...]`) to `edit_file`.",
                 sandboxGuidanceLine,
-                "Subagents: use `task` to delegate an isolated subtask or broad multi-file search; it runs with fresh context and returns only its summary.",
+                "Subagents: use `task` to delegate an isolated subtask or broad multi-file search; it runs with fresh context and returns only its summary (with an agent_id you can pass back to continue it). Prefer mode=readonly for research/review; several such task calls in one turn run in parallel; give concurrent writers worktree=auto; use run_in_background for long work.",
                 "Shell & background: for builds, tests, or releases whose result you need before continuing, run `bash` in the foreground with an appropriate `timeout` (e.g. 300-600s). Only use `run_in_background=true` for long-running services/watchers or work you can overlap with other tasks; do NOT poll `check_background` in a loop — finished results arrive automatically in <background-results>.",
             ]
             if optionalEnabled.contains(.tasks) {
@@ -627,9 +710,13 @@ final class Harness {
                 guidance.append("Teams: spawn_teammate creates persistent teammates that claim tasks (require_plan makes them submit a plan first; approve or reject with review_plan, or ask for one with request_plan); bind a task to an isolated directory with create_worktree before teammates claim it. Team results arrive in <team-events>.")
             }
             guidance.append("Context: call `compact` when the conversation gets long.")
+            let acpNames = settings.acpAgents.filter(\.enabled).map(\.name)
+            if !acpNames.isEmpty {
+                guidance.append("External agents (ACP): \(acpNames.joined(separator: ", ")). Delegate self-contained coding work with delegate_agent(agent:, prompt:) and continue a conversation with the returned session_id.")
+            }
             parts.append(guidance.joined(separator: "\n"))
         case .subagent:
-            parts.append("You are a subagent at \(workspace.path). Environment: \(Self.environmentLine). \(sandboxGuidanceLine) Complete the given task with tools (batching independent grep/glob/read_file/web_fetch calls in the same turn when possible), then reply with a concise summary of what you found or did. Do not ask questions.")
+            parts.append("You are a subagent at \(runner.cwd.path). Environment: \(Self.environmentLine). \(sandboxGuidanceLine) Complete the given task with tools (batching independent grep/glob/read_file/web_fetch calls in the same turn when possible), then reply with a concise summary of what you found or did. Do not ask questions.")
         case .teammate:
             parts.append("You are a teammate agent working in \(runner.cwd.path). Environment: \(Self.environmentLine). \(sandboxGuidanceLine)")
         }
@@ -725,15 +812,7 @@ final class Harness {
         }
         hooks.onPreToolUse("permission") { [weak self] call in
             guard let self else { return .block("harness gone") }
-            let policy = PermissionPolicy(
-                workspace: self.workspace,
-                mode: self.settings.permissionMode,
-                sandboxEnabled: self.settings.sandboxEnabled,
-                alwaysAllowed: self.alwaysAllowed(scope: Self.approvalScope(sessionID: call.sessionID, agentName: call.agentName)),
-                allowedCommandPrefixes: self.settings.allowedCommandPrefixes,
-                deniedCommandPrefixes: self.settings.deniedCommandPrefixes,
-                allowedWritePaths: self.settings.sandboxAllowedWritePaths
-            )
+            let policy = self.makePermissionPolicy(scope: Self.approvalScope(sessionID: call.sessionID, agentName: call.agentName))
             let mutating = self.registry.tools[call.name]?.mutating ?? true
             switch policy.evaluate(tool: call.name, input: call.input, cwd: call.cwd, mutating: mutating) {
             case .allow: return .proceed
@@ -777,31 +856,4 @@ final class Harness {
 
     // MARK: Subagents (s06)
 
-    func runSubagent(prompt: String, parent: ToolContext) async throws -> String {
-        subagentCounter += 1
-        var cfg = RunnerConfig()
-        cfg.name = "sub-\(subagentCounter)"
-        cfg.role = .subagent
-        cfg.maxTurns = 30
-        cfg.useMemory = false
-        cfg.stream = false
-        cfg.onlyTools = ["bash", "read_file", "read_image", "write_file", "edit_file", "glob", "grep", "web_fetch", "load_skill", "check_background"]
-        cfg.rootSessionID = parent.rootSessionID ?? parent.sessionID
-        cfg.rootAgentName = parent.rootAgentName ?? rootAgent(parent.agentName)
-        let sub = AgentRunner(harness: self, config: cfg)
-        sub.planMode = isPlanModeActive(sessionID: cfg.rootSessionID)
-        sub.cwdOverride = parent.cwd
-        let name = cfg.name
-        log(name, "启动：\(prompt.prefix(80))")
-        sub.observer = { [weak self] e in
-            switch e {
-            case .toolStarted(_, let t, let i): self?.log(name, "→ \(t) \(i.jsonString().prefix(100))")
-            case .toolFinished(_, let t, let o, let err): self?.log(name, "\(err ? "✗" : "✓") \(t): \(o.prefix(100))")
-            default: break
-            }
-        }
-        let text = try await sub.run(prompt)
-        log(name, "完成")
-        return text.isEmpty ? "(no summary)" : text
-    }
 }

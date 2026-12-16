@@ -8,6 +8,8 @@ struct ToolContext {
     var sessionID: UUID? = nil
     var rootSessionID: UUID? = nil
     var rootAgentName: String? = nil
+    /// The tool_use id of the call being dispatched (lets `task` link its live card to the call).
+    var toolUseID: String? = nil
 }
 
 struct ToolOutput {

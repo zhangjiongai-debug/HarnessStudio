@@ -183,6 +183,8 @@ enum UsageCategory: String, Codable, Equatable, Sendable {
     case compaction
     case title
     case workflow
+    case subagent
+    case teammate
 }
 
 struct UsageEntry: Codable, Equatable, Identifiable, Sendable {

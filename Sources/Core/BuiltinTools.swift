@@ -54,7 +54,7 @@ extension Harness {
             if data.prefix(8192).contains(0) || String(data: data, encoding: .utf8) == nil {
                 return "Error: '\(p)' is a binary or non-UTF-8 file (\(data.count) bytes) and cannot be read as text."
             }
-            self?.recordFileObserved(url)
+            self?.recordFileObserved(url, agent: ctx.agentName)
             let text = String(data: data, encoding: .utf8)!
             let allLines = text.components(separatedBy: "\n")
             let totalLines = allLines.count
@@ -99,14 +99,14 @@ extension Harness {
                    mutating: true) { [weak self] input, ctx in
             guard let p = input["path"]?.stringValue, let content = input["content"]?.stringValue else { return "Error: path and content are required" }
             let url = PathTools.resolve(p, cwd: ctx.cwd)
-            if let conflict = self?.externalModificationError(for: url, displayPath: p) {
+            if let conflict = self?.externalModificationError(for: url, displayPath: p, agent: ctx.agentName) {
                 return conflict
             }
             let track = (self?.settings.checkpointsEnabled == true)
             let before = track ? self?.checkpoints.captureFile(url) : nil
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try content.write(to: url, atomically: true, encoding: .utf8)
-            self?.recordFileObserved(url)
+            self?.recordFileObserved(url, agent: ctx.agentName)
             if track {
                 _ = self?.checkpoints.recordSingleFileMutation(
                     url: url,
@@ -158,7 +158,7 @@ extension Harness {
                 return "Error: path, old_text and new_text (or non-empty edits) are required"
             }
             let url = PathTools.resolve(p, cwd: ctx.cwd)
-            if let conflict = self?.externalModificationError(for: url, displayPath: p) {
+            if let conflict = self?.externalModificationError(for: url, displayPath: p, agent: ctx.agentName) {
                 return conflict
             }
             guard var text = try? String(contentsOf: url, encoding: .utf8) else { return "Error: cannot read \(p)" }
@@ -181,7 +181,7 @@ extension Harness {
             let track = (self?.settings.checkpointsEnabled == true)
             let before = track ? self?.checkpoints.captureFile(url) : nil
             try text.write(to: url, atomically: true, encoding: .utf8)
-            self?.recordFileObserved(url)
+            self?.recordFileObserved(url, agent: ctx.agentName)
             if track {
                 _ = self?.checkpoints.recordSingleFileMutation(
                     url: url,
@@ -250,13 +250,69 @@ extension Harness {
             return try runner.todo.update(input["todos"] ?? .array([]))
         }
 
-        // s06 subagent
-        r.register("task", "Run a subagent with fresh conversation context and return its final text.",
-                   schema: Schema.object(["prompt": Schema.string("Full instructions for the subagent"), "description": Schema.string("Short label")], required: ["prompt"]),
+        // s06 subagents
+        r.register("task", """
+            Run a subagent with a fresh context and return its final summary (plus agent_id). \
+            mode=readonly for research/review (no file edits, read-only bash); mode=write (default) can edit files. \
+            model=light uses the cheaper lightweight model. worktree="auto" (or a name) isolates a writer in a git worktree under .worktrees/. \
+            run_in_background=true returns immediately; the result arrives later in <background-results>. \
+            agent=<profile> uses a saved profile from agents/*.md; agent="acp:<name>" delegates to an external ACP agent. \
+            agent_id continues an earlier subagent with its context. Several readonly / background / worktree task calls in one turn run in parallel.
+            """,
+                   schema: Schema.object([
+                    "prompt": Schema.string("Full, self-contained instructions for the subagent"),
+                    "description": Schema.string("Short title (3-8 words) shown on the task card"),
+                    "mode": Schema.string("readonly | write (default write)"),
+                    "model": Schema.string("main (default) | light"),
+                    "agent": Schema.string("Profile name from agents/*.md, or acp:<name> for an external agent"),
+                    "agent_id": Schema.string("Continue an existing subagent (from a previous task result)"),
+                    "run_in_background": Schema.boolean("Return immediately and deliver the result later"),
+                    "max_turns": Schema.integer("Turn limit (default from settings, max 200)"),
+                    "timeout_seconds": Schema.integer("Wall-clock limit in seconds (30-7200)"),
+                    "token_budget": Schema.integer("Optional token budget; the subagent stops with a handoff summary when reached"),
+                    "worktree": Schema.string("auto or a worktree name: run in an isolated git worktree"),
+                    "session_id": Schema.string("For acp:<name>: continue that external agent session"),
+                   ], required: ["prompt"]),
                    category: .agents) { [weak self] input, ctx in
             guard let self else { return "Error: harness gone" }
-            guard let prompt = input["prompt"]?.stringValue, !prompt.isEmpty else { return "Error: prompt is required" }
-            return try await self.runSubagent(prompt: prompt, parent: ctx)
+            return try await self.runSubagent(SubagentRequest(input: input), parent: ctx)
+        }
+
+        r.register("subagent_status", "List this session's subagents (or one by agent_id): status, progress, recent steps and result preview.",
+                   schema: Schema.object(["agent_id": Schema.string("Optional agent_id")]),
+                   category: .agents) { [weak self] input, ctx in
+            guard let self else { return "Error: harness gone" }
+            return self.describeSubagents(input["agent_id"]?.stringValue, parent: ctx)
+        }
+
+        r.register("cancel_subagent", "Cancel a running subagent or external-agent delegation by agent_id.",
+                   schema: Schema.object(["agent_id": Schema.string()], required: ["agent_id"]),
+                   category: .agents) { [weak self] input, ctx in
+            guard let self else { return "Error: harness gone" }
+            guard let id = input["agent_id"]?.stringValue else { return "Error: agent_id is required" }
+            return self.cancelSubagent(id, parent: ctx)
+        }
+
+        r.register("delegate_agent", "Delegate a task to an external coding agent over the Agent Client Protocol (ACP), e.g. Gemini CLI, Claude Code or Codex. Pass session_id from an earlier result to continue the same external session.",
+                   schema: Schema.object([
+                    "agent": Schema.string("Configured ACP agent name"),
+                    "prompt": Schema.string("Full instructions"),
+                    "session_id": Schema.string("Continue an existing external session"),
+                    "mode": Schema.string("Optional session mode id (e.g. the agent's plan / default mode)"),
+                    "description": Schema.string("Short title for the card"),
+                    "worktree": Schema.string("auto or a name: run in an isolated git worktree"),
+                    "run_in_background": Schema.boolean("Return immediately and deliver the result later"),
+                   ], required: ["agent", "prompt"]),
+                   category: .agents, mutating: true) { [weak self] input, ctx in
+            guard let self else { return "Error: harness gone" }
+            guard let agent = input["agent"]?.stringValue, let prompt = input["prompt"]?.stringValue else { return "Error: agent and prompt are required" }
+            var req = ACPDelegateRequest(agent: agent, prompt: prompt)
+            req.sessionID = input["session_id"]?.stringValue
+            req.mode = input["mode"]?.stringValue
+            req.title = input["description"]?.stringValue
+            req.worktree = input["worktree"]?.stringValue
+            req.background = input["run_in_background"]?.boolValue ?? false
+            return try await self.acp.delegate(req, parent: ctx)
         }
 
         // s07 skills

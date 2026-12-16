@@ -33,6 +33,17 @@ struct RunnerConfig {
     var stream: Bool = true
     var rootSessionID: UUID? = nil
     var rootAgentName: String? = nil
+    /// Read-only agent: write tools are hidden and refused, bash is limited to read-only commands.
+    var readOnly: Bool = false
+    /// Whether MCP / browser tools are exposed when `onlyTools` restricts the tool set.
+    var allowMCP: Bool = true
+    var allowBrowser: Bool = false
+    /// Use the lightweight model (falls back to the main model when none is configured).
+    var useLightweightProvider: Bool = false
+    var usageCategory: UsageCategory = .main
+    /// Soft wall-clock limit and optional token budget; reaching either ends the run with a handoff summary.
+    var deadline: Date? = nil
+    var tokenBudget: Int? = nil
 }
 
 enum RunnerRole { case main, subagent, teammate }
@@ -425,6 +436,10 @@ final class AgentRunner {
     }
 
     var name: String { config.name }
+    /// The model this runner talks to (the lightweight one for `useLightweightProvider` agents).
+    var activeProvider: ModelProvider? {
+        (config.useLightweightProvider ? harness.lightweightProvider : nil) ?? harness.provider
+    }
     var cwd: URL { cwdOverride ?? harness.cwd(for: config.name) }
     var effectiveRootSessionID: UUID? { config.rootSessionID ?? (config.role == .main ? id : nil) }
     var effectiveRootAgentName: String { config.rootAgentName ?? config.name }
@@ -540,6 +555,16 @@ final class AgentRunner {
                     emit(.notice("已达到最大轮数 \(config.maxTurns)，停止"))
                     break runLoop
                 }
+                if let limit = budgetLimitReached() {
+                    if let handoff = await generatePauseHandoff(reasonPrompt: limit.prompt) {
+                        append(ChatMessage.assistant(handoff))
+                        finalText = handoff
+                    } else {
+                        finalText = limit.fallback
+                    }
+                    emit(.notice(limit.notice))
+                    break runLoop
+                }
                 emit(.roundStarted(turns, limit: max(0, config.maxTurns)))
             }
             advanceTurn = true
@@ -562,7 +587,7 @@ final class AgentRunner {
             let system = frozenSystem
             let rtContext = harness.runtimeContext(for: self, turnInfo: (current: turns, limit: config.maxTurns))
             let tools = frozenTools
-            guard let provider = harness.provider else { throw ProviderError.notConfigured("请先在设置中添加并选择模型") }
+            guard let provider = activeProvider else { throw ProviderError.notConfigured("请先在设置中添加并选择模型") }
             let request = ModelRequest(system: system, messages: messages, tools: tools,
                                        maxTokens: nil, temperature: nil, runtimeContext: rtContext,
                                        promptCacheKey: promptCacheKey)
@@ -572,14 +597,14 @@ final class AgentRunner {
             if config.stream {
                 deltaHandler = { [weak self] (d: StreamDelta) in self?.emit(.streamDelta(d)) }
             }
-            if let hp = provider as? HTTPModelProvider {
+            if config.role == .main, let hp = provider as? HTTPModelProvider {
                 hp.onRetry = { [weak self] attempt, delay, reason in
                     self?.emit(.streamReset)
                     let secs = String(format: "%.1f", delay)
                     self?.emit(.notice("请求失败（\(reason)），\(secs) 秒后第 \(attempt) 次重试…"))
                 }
             }
-            defer { (provider as? HTTPModelProvider)?.onRetry = nil }
+            defer { if config.role == .main { (provider as? HTTPModelProvider)?.onRetry = nil } }
             do {
                 response = try await provider.complete(request, onDelta: deltaHandler)
             } catch let e as ProviderError where e.isPromptTooLong && reactiveRetries < 1 {
@@ -597,7 +622,7 @@ final class AgentRunner {
             usage = usage + response.usage
             emit(.usage(usage))
             if response.usage.total > 0 {
-                emit(.usageRecorded(UsageEntry(category: .main, providerName: provider.providerDisplayName, model: provider.modelIdentifier, usage: response.usage)))
+                emit(.usageRecorded(UsageEntry(category: config.usageCategory, providerName: provider.providerDisplayName, model: provider.modelIdentifier, usage: response.usage)))
             }
             var blocks = response.blocks
             if blocks.isEmpty { blocks = [.text("")] }
@@ -736,37 +761,32 @@ final class AgentRunner {
             var toolImages: [ImageRef] = []
             var usedTodo = false
             var connectedMCP = false
-            for (id, name, input) in calls {
-                if Task.isCancelled {
-                    results.append(.toolResult(toolUseId: id, content: "Error: cancelled by user", isError: true))
-                    executedCalls.append((id: id, name: name, input: input, isError: true))
-                    continue
-                }
-                let info = ToolCallInfo(id: id, name: name, input: input, agentName: config.name, cwd: cwd, sessionID: effectiveRootSessionID)
-                emit(.toolStarted(id: id, name: name, input: input))
-                let pre = await harness.hooks.runPre(info)
-                var output: String
-                var isError: Bool
-                var effective = info
-                if case .modify(let newInput) = pre { effective.input = newInput }
-                if case .block(let reason) = pre {
-                    output = "Permission denied: \(reason)"
-                    isError = true
-                } else {
-                    let toolOut = await harness.registry.dispatchOutput(name, input: effective.input, context: context)
-                    output = await harness.hooks.runPost(effective, output: toolOut.text)
-                    isError = toolOut.isError || output.hasPrefix("Error:")
-                    if !isError {
-                        for img in toolOut.images where !toolImages.contains(img) {
-                            toolImages.append(img)
+            var outcomes: [CallOutcome] = []
+            if calls.count > 1 && calls.allSatisfy({ harness.isParallelSafe(name: $0.1, input: $0.2, runner: self) }) {
+                // Independent read-only / isolated calls: run concurrently, keep result order.
+                outcomes = await withTaskGroup(of: (Int, CallOutcome).self) { group in
+                    for (index, call) in calls.enumerated() {
+                        group.addTask { @MainActor in
+                            (index, await self.executeCall(id: call.0, name: call.1, input: call.2))
                         }
                     }
+                    var collected = [CallOutcome?](repeating: nil, count: calls.count)
+                    for await (index, outcome) in group { collected[index] = outcome }
+                    return collected.compactMap { $0 }
                 }
-                if name == "todo_write" { usedTodo = true }
-                if name == "connect_mcp" && !isError { connectedMCP = true }
-                emit(.toolFinished(id: id, name: name, output: output, isError: isError))
-                results.append(.toolResult(toolUseId: id, content: output, isError: isError))
-                executedCalls.append((id: id, name: name, input: effective.input, isError: isError))
+            } else {
+                for (id, name, input) in calls {
+                    outcomes.append(await executeCall(id: id, name: name, input: input))
+                }
+            }
+            for o in outcomes {
+                if !o.isError {
+                    for img in o.images where !toolImages.contains(img) { toolImages.append(img) }
+                }
+                if o.name == "todo_write" { usedTodo = true }
+                if o.name == "connect_mcp" && !o.isError { connectedMCP = true }
+                results.append(.toolResult(toolUseId: o.id, content: o.output, isError: o.isError))
+                executedCalls.append((id: o.id, name: o.name, input: o.input, isError: o.isError))
             }
             results += toolImages.map { ContentBlock.image($0) }
             roundsSinceTodo = usedTodo ? 0 : roundsSinceTodo + 1
@@ -853,9 +873,58 @@ final class AgentRunner {
 
     /// Requests one final tool-free handoff summary when execution pauses mid-work (turn limit or loop guard),
     /// so the user sees confirmed findings and can resume cleanly instead of a blank cutoff.
+    struct CallOutcome {
+        var id: String
+        var name: String
+        var input: JSONValue
+        var output: String
+        var isError: Bool
+        var images: [ImageRef] = []
+    }
+
+    /// One tool call: dispatch-time whitelist gate, pre hooks (plan gate / permission), the tool, post hooks.
+    func executeCall(id: String, name: String, input: JSONValue) async -> CallOutcome {
+        if Task.isCancelled {
+            return CallOutcome(id: id, name: name, input: input, output: "Error: cancelled by user", isError: true)
+        }
+        emit(.toolStarted(id: id, name: name, input: input))
+        if let gate = harness.toolGateError(for: self, name: name, input: input) {
+            emit(.toolFinished(id: id, name: name, output: gate, isError: true))
+            return CallOutcome(id: id, name: name, input: input, output: gate, isError: true)
+        }
+        let info = ToolCallInfo(id: id, name: name, input: input, agentName: config.name, cwd: cwd, sessionID: effectiveRootSessionID)
+        let pre = await harness.hooks.runPre(info)
+        var effective = info
+        if case .modify(let newInput) = pre { effective.input = newInput }
+        var outcome = CallOutcome(id: id, name: name, input: effective.input, output: "", isError: false)
+        if case .block(let reason) = pre {
+            outcome.output = "Permission denied: \(reason)"
+            outcome.isError = true
+        } else {
+            var ctx = context
+            ctx.toolUseID = id
+            let toolOut = await harness.registry.dispatchOutput(name, input: effective.input, context: ctx)
+            outcome.output = await harness.hooks.runPost(effective, output: toolOut.text)
+            outcome.isError = toolOut.isError || outcome.output.hasPrefix("Error:")
+            outcome.images = toolOut.images
+        }
+        emit(.toolFinished(id: id, name: name, output: outcome.output, isError: outcome.isError))
+        return outcome
+    }
+
+    /// Time / token limits from RunnerConfig (used by subagents and teammates).
+    private func budgetLimitReached() -> (prompt: String, notice: String, fallback: String)? {
+        if let deadline = config.deadline, Date() >= deadline {
+            return ("[Time limit reached] This run has used up its time budget.", "已达到时间上限，停止", "Stopped: time limit reached.")
+        }
+        if let budget = config.tokenBudget, budget > 0, usage.total >= budget {
+            return ("[Token budget reached] This run has used its token budget (\(usage.total)/\(budget)).", "已达到 token 预算 \(budget)，停止", "Stopped: token budget reached (\(usage.total)/\(budget)).")
+        }
+        return nil
+    }
+
     private func generatePauseHandoff(reasonPrompt: String) async -> String? {
-        guard config.role == .main,
-              let provider = harness.provider,
+        guard let provider = activeProvider,
               messages.last?.role != .assistant else { return nil }
         let base = await harness.compactor.prepare(messages, activeRequest: activeRequest)
         let prompt = ChatMessage.user(
@@ -883,7 +952,7 @@ final class AgentRunner {
         usage = usage + resp.usage
         emit(.usage(usage))
         if resp.usage.total > 0 {
-            emit(.usageRecorded(UsageEntry(category: .main, providerName: provider.providerDisplayName, model: provider.modelIdentifier, usage: resp.usage)))
+            emit(.usageRecorded(UsageEntry(category: config.usageCategory, providerName: provider.providerDisplayName, model: provider.modelIdentifier, usage: resp.usage)))
         }
         return clean
     }

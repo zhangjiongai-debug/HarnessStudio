@@ -12,7 +12,7 @@ enum SidebarToggleLayout {
 /// Right inspector menu items in display order.
 enum InspectorTab: String, CaseIterable, Identifiable {
     case workspace, changes, browser, tasks, memory, skills, mcp, schedule, background, team, workflow, approvals, activity
-    static let menuItems: [Self] = [.changes, .browser, .background, .approvals]
+    static let menuItems: [Self] = [.changes, .browser, .approvals]
     var id: String { rawValue }
     var title: String {
         switch self {

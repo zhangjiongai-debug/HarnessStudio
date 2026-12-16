@@ -11,6 +11,7 @@ struct SettingsView: View {
             SandboxSettingsView().tabItem { Label("权限与沙箱（全局）", systemImage: "lock.shield") }.tag("sandbox")
             MCPSettingsView().tabItem { Label("MCP", systemImage: "puzzlepiece.extension") }.tag("mcp")
             HooksSettingsView().tabItem { Label("钩子", systemImage: "link") }.tag("hooks")
+            ACPSettingsView().tabItem { Label("外部智能体", systemImage: "arrow.triangle.branch") }.tag("acp")
         }
         .padding(16)
     }
@@ -508,6 +509,8 @@ struct GeneralSettingsView: View {
                 }
                 Toggle("死循环保护（连续重复调用或空转时询问/暂停）", isOn: binding(\.doomLoopProtection))
                 Stepper("后台定时任务轮数上限：\(model.config.settings.backgroundMaxTurns) 轮", value: binding(\.backgroundMaxTurns), in: 10...500, step: 10)
+                Stepper("子智能体轮数上限：\(model.config.settings.subagentMaxTurns) 轮", value: binding(\.subagentMaxTurns), in: 5...200, step: 5)
+                Stepper("子智能体超时：\(model.config.settings.subagentTimeoutSeconds / 60) 分钟", value: binding(\.subagentTimeoutSeconds), in: 60...7200, step: 60)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Toggle("自定义上下文压缩字符阈值", isOn: binding(\.customContextLimit))

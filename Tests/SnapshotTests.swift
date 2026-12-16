@@ -106,6 +106,21 @@ struct SnapshotTests {
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-checkpoints.png")
         UserDefaults.standard.removeObject(forKey: "inspector.changes.subtab")
         snapshot(SandboxSettingsView().environmentObject(model).frame(width: 760, height: 620), size: CGSize(width: 760, height: 620), path: "/tmp/harnessstudio-sandbox-settings.png")
+        do {
+            let h = SubagentHandle(id: "agent_1a2b3c4d", name: "sub-2", kind: .builtin, title: "调查登录流程", mode: "readonly", model: "light", profile: "reviewer", parentSessionID: nil)
+            h.turn = 3; h.maxTurns = 30; h.usage = TokenUsage(input: 12000, output: 800)
+            h.addStep(SubagentStep(id: "1", title: "grep", detail: "func login", status: "done"))
+            h.addStep(SubagentStep(id: "2", title: "read_file", detail: "Sources/Auth.swift", status: "done"))
+            h.addStep(SubagentStep(id: "3", title: "bash", detail: "git log -5 --oneline", status: "running"))
+            h.liveText = "正在比对两个分支的登录逻辑…"
+            snapshot(SubagentLiveView(handle: h).frame(width: 720).padding(), size: CGSize(width: 760, height: 260), path: "/tmp/harnessstudio-subagent-card.png")
+            var st = model.config.settings
+            st.acpAgents = [ACPAgentConfig(name: "gemini", command: "gemini", args: ["--experimental-acp"])]
+            model.updateSettings(st)
+            snapshot(ACPSettingsView().environmentObject(model).frame(width: 760, height: 620), size: CGSize(width: 760, height: 620), path: "/tmp/harnessstudio-acp-settings.png")
+            st.acpAgents = []
+            model.updateSettings(st)
+        }
         model.openInspectorTab(.tasks)
         snapshot(ContentView().environmentObject(model), size: size, path: "/tmp/harnessstudio-tasks.png")
         model.openInspectorTab(.memory)

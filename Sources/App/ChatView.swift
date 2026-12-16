@@ -755,7 +755,12 @@ struct ChatView: View {
             let cmp = session.record.usageHistory.filter { $0.category == .compaction }.reduce(TokenUsage()) { $0 + $1.usage }
             let title = session.record.usageHistory.filter { $0.category == .title }.reduce(TokenUsage()) { $0 + $1.usage }
             let wf = session.record.usageHistory.filter { $0.category == .workflow }.reduce(TokenUsage()) { $0 + $1.usage }
-            helpLines.append("辅助调用：记忆 \(mem.input)/\(mem.output) · 压缩 \(cmp.input)/\(cmp.output) · 标题 \(title.input)/\(title.output)" + (wf.total > 0 ? " · 工作流 \(wf.input)/\(wf.output)" : ""))
+            let sub = session.record.usageHistory.filter { $0.category == .subagent }.reduce(TokenUsage()) { $0 + $1.usage }
+            let mate = session.record.usageHistory.filter { $0.category == .teammate }.reduce(TokenUsage()) { $0 + $1.usage }
+            helpLines.append("辅助调用：记忆 \(mem.input)/\(mem.output) · 压缩 \(cmp.input)/\(cmp.output) · 标题 \(title.input)/\(title.output)"
+                + (wf.total > 0 ? " · 工作流 \(wf.input)/\(wf.output)" : "")
+                + (sub.total > 0 ? " · 子智能体 \(sub.input)/\(sub.output)" : "")
+                + (mate.total > 0 ? " · 队友 \(mate.input)/\(mate.output)" : ""))
         }
         if let m = session.record.lastModel, !m.isEmpty {
             let p = session.record.lastProvider.map { "\($0) · " } ?? ""
@@ -1841,7 +1846,7 @@ struct DetailTimeline<Placeholder: View>: View {
                     .foregroundStyle(.secondary)
                 }
                 if session.isRunning {
-                    StreamingView(stream: session.stream, known: Set(session.record.messages.flatMap { $0.toolUses.map(\.id) }))
+                    StreamingView(stream: session.stream, known: Set(session.record.messages.flatMap { $0.toolUses.map(\.id) }), harness: session.sessionHarness)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1923,7 +1928,7 @@ struct MessageView: View {
                     case .toolUse(let id, let name, let input):
                         let r = results[id]
                         ToolCallCard(name: name, input: input.jsonString(pretty: true), output: r?.0, isError: r?.1 ?? false,
-                                     running: r == nil && session.isRunning)
+                                     running: r == nil && session.isRunning, toolUseID: id, harness: session.sessionHarness)
                     case .toolResult, .image, .reasoning:
                         EmptyView()
                     }
@@ -1970,7 +1975,11 @@ struct ToolCallCard: View {
     var output: String?
     var isError: Bool
     var running: Bool
+    var toolUseID: String? = nil
+    var harness: Harness? = nil
     @State private var expanded = false
+
+    private var isAgentCall: Bool { name == "task" || name == "delegate_agent" }
 
     private var summary: String {
         guard let v = JSONValue.parse(input) else { return "" }
@@ -1991,6 +2000,10 @@ struct ToolCallCard: View {
             let prefix = (v["bypass_sandbox"]?.boolValue == true) ? "[沙箱外] " : ""
             return prefix + cmd.replacingOccurrences(of: "\n", with: " ")
         }
+        if isAgentCall, let d = v["description"]?.stringValue, !d.isEmpty {
+            let agent = v["agent"]?.stringValue.map { "[\($0)] " } ?? ""
+            return agent + d
+        }
         for key in ["command", "path", "pattern", "prompt", "subject", "name", "task_id", "cron", "to"] {
             if let s = v[key]?.stringValue { return s.replacingOccurrences(of: "\n", with: " ") }
         }
@@ -2007,6 +2020,7 @@ struct ToolCallCard: View {
         case "grep": return "doc.text.magnifyingglass"
         case "todo_write": return "checklist"
         case "task": return "person.crop.circle.badge.plus"
+        case "delegate_agent": return "arrow.triangle.branch"
         case "load_skill": return "book"
         case "compact": return "rectangle.compress.vertical"
         default:
@@ -2034,6 +2048,9 @@ struct ToolCallCard: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            if isAgentCall, let harness, let toolUseID {
+                SubagentCardSection(harness: harness, toolUseID: toolUseID, running: running)
+            }
             if expanded {
                 Text("输入").font(.caption).foregroundStyle(.secondary)
                 ScrollView(.horizontal) {
@@ -2059,6 +2076,7 @@ struct ToolCallCard: View {
 struct StreamingView: View {
     @ObservedObject var stream: SessionStream
     let known: Set<String>
+    var harness: Harness? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -2068,7 +2086,7 @@ struct StreamingView: View {
             if !stream.text.isEmpty { MarkdownText(text: stream.text) }
             ForEach(stream.tools.keys.sorted().filter { !known.contains($0) }, id: \.self) { id in
                 if let t = stream.tools[id] {
-                    ToolCallCard(name: t.name, input: t.input, output: t.output, isError: t.isError, running: t.output == nil)
+                    ToolCallCard(name: t.name, input: t.input, output: t.output, isError: t.isError, running: t.output == nil, toolUseID: id, harness: harness)
                 }
             }
             HStack(spacing: 6) {

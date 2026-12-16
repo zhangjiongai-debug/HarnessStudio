@@ -288,6 +288,8 @@ final class AppModel: ObservableObject {
     var hooksURL: URL { supportDir.appendingPathComponent("hooks.json") }
     var pendingPlanCount: Int { harness.team.pendingPlans.count }
     var globalSkillsDir: URL { supportDir.appendingPathComponent("skills", isDirectory: true) }
+    /// Global subagent profiles (agents/*.md); a workspace agents/ folder overrides same-named ones.
+    var globalAgentsDir: URL { supportDir.appendingPathComponent("agents", isDirectory: true) }
 
     init(supportDir: URL = AppModel.defaultSupportDir, workspacesRoot: URL = AppModel.defaultWorkspacesRoot) {
         if supportDir.standardizedFileURL.path == AppPaths.defaultSupportDir.standardizedFileURL.path {
@@ -435,7 +437,7 @@ final class AppModel: ObservableObject {
         let norm = WorkspaceRegistry.normalize(workspacePath)
         if let existing = harnesses[norm] { return existing }
         let ws = URL(fileURLWithPath: norm)
-        let h = Harness(workspace: ws, settings: config.settings, extraSkillDirs: [globalSkillsDir], hooksConfigURL: hooksURL, chatOnly: isDefaultWorkspace(norm))
+        let h = Harness(workspace: ws, settings: config.settings, extraSkillDirs: [globalSkillsDir], extraAgentDirs: [globalAgentsDir], hooksConfigURL: hooksURL, chatOnly: isDefaultWorkspace(norm))
         if !h.chatOnly { h.registerBrowserTools(browser) }
         h.approvalHandler = { [weak self] req in
             guard let self else { return .deny }
@@ -462,6 +464,14 @@ final class AppModel: ObservableObject {
                 ?? (self.selectedSession?.workspacePath == ws ? self.selectedSession : nil)
                 ?? self.sessions(in: ws).first
             target?.recordAuxiliaryUsage(entry)
+        }
+        h.onSessionUsage = { [weak self, weak h] sessionID, entry in
+            guard let self else { return }
+            if let sessionID, let target = self.sessions.first(where: { $0.id == sessionID }) {
+                target.recordAuxiliaryUsage(entry)
+            } else {
+                h?.onAuxiliaryUsage?(entry)
+            }
         }
         h.onWake = { [weak self, weak h] reason in
             guard let self, let h else { return }

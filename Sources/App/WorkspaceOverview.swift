@@ -23,6 +23,7 @@ struct WorkspaceOverview: View {
             case .team: TeamPanel()
             case .tasks: TaskGraphPanel()
             case .schedule: SchedulePanel()
+            case .activity: ActivityPanel()
             case .memory: MemoryPanel()
             case .skills: SkillsPanel()
             case .workflow: WorkflowPanel(workflowName: workflowName)
@@ -37,8 +38,8 @@ struct WorkspaceOverview: View {
         let workflows = h.workflows.definitions
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    ForEach([InspectorTab.team, .tasks, .schedule]) { tab in
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())]) {
+                    ForEach([InspectorTab.team, .tasks, .schedule, .activity]) { tab in
                         Button { page = tab } label: {
                             HStack {
                                 Label(tab.title, systemImage: tab.icon)

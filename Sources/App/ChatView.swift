@@ -445,7 +445,6 @@ struct ChatView: View {
                         .font(.body)
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 5)
                         .allowsHitTesting(false)
                 }
                 TextEditor(text: $input)
@@ -453,8 +452,9 @@ struct ChatView: View {
                     .scrollContentBackground(.hidden)
                     .focusEffectDisabled()
                     .focused($composerFocused)
-                    .frame(height: clampedHeight(clampedHeight(editorHeight) + resizeDelta))
+                    .frame(height: clampedHeight(clampedHeight(editorHeight) + resizeDelta) - 5)
             }
+            .padding(.top, 5)
             .padding(.horizontal, 10)
 
             HStack(spacing: 8) {

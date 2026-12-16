@@ -224,6 +224,11 @@ struct ChatView: View {
         VStack(spacing: 0) {
             if !session.sessionHarness.chatOnly, let goal = session.record.goal { goalBar(goal) }
             HStack(spacing: 10) {
+                HStack(spacing: 28) {
+                    chatTab("对话", details: false)
+                    chatTab("轨迹", details: true)
+                }
+                Spacer()
                 if !sessionDiffs.isEmpty {
                     let added = sessionDiffs.reduce(0) { $0 + $1.addedLines }
                     let removed = sessionDiffs.reduce(0) { $0 + $1.removedLines }
@@ -247,18 +252,9 @@ struct ChatView: View {
                     .buttonStyle(.plain)
                     .help("打开「变更与检查点」面板审阅 Diff 或一键回滚")
                 }
-                Spacer()
-                Button { showDetails.toggle() } label: {
-                    Text(showDetails ? "收起详情" : "显示详情")
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .hoverFill(RoundedRectangle(cornerRadius: 7), opacity: 0.08)
             }
-            .padding(.horizontal, 20).padding(.vertical, 8)
+            .padding(.horizontal, 20)
+            .background(alignment: .bottom) { Divider() }
             if showDetails {
                 DetailTimeline(session: session) { emptyState }
             } else { progressView }
@@ -295,9 +291,26 @@ struct ChatView: View {
         .onAppear {
             if initialShowModelPicker { showModelPicker = true }
         }
+        .onChange(of: session.id) { _, _ in showDetails = false }
         .navigationTitle(session.record.title)
         .navigationSubtitle(showDetails ? subtitle : "")
         .sheet(isPresented: $showGoalEditor) { goalEditor }
+    }
+
+    private func chatTab(_ title: String, details: Bool) -> some View {
+        let selected = showDetails == details
+        return Button { showDetails = details } label: {
+            Text(title)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(selected ? Color.blue : Color.secondary)
+                .frame(height: 38)
+                .overlay(alignment: .bottom) {
+                    if selected { Capsule().fill(Color.blue).frame(height: 2) }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var modelPickerBottomPadding: CGFloat {

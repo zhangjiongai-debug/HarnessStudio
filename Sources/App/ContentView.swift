@@ -447,21 +447,33 @@ struct SidebarView: View {
             // 新建会话放在左栏最上方，工作区列表整体下移。
             Section {
                 Button { model.newSession() } label: {
-                    // Label 的图标会被 accentColor 染成蓝色；改用显式 HStack，
-                    // 与其他侧栏行图标保持同一灰白色。
-                    HStack(spacing: 8) {
-                        Image(systemName: "plus.bubble")
-                            .font(.system(size: 14))
-                            .frame(width: 17)
-                            .accessibilityHidden(true)
-                        Text("新建会话")
+                    HStack(spacing: 6) {
+                        ZStack {
+                            Path { path in
+                                path.addArc(center: CGPoint(x: 7, y: 7), radius: 5.6,
+                                            startAngle: .degrees(155), endAngle: .degrees(465), clockwise: false)
+                                path.addLine(to: CGPoint(x: 2, y: 12.5))
+                            }
+                            .stroke(style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
+                            Image(systemName: "plus")
+                                .font(.system(size: 7, weight: .bold))
+                        }
+                        .frame(width: 14, height: 14)
+                        .accessibilityHidden(true)
+                        Text("新会话")
+                            .font(.system(size: 14, weight: .semibold))
                     }
-                    .foregroundStyle(SidebarRowText.color(emphasized: false))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, minHeight: 38)
+                    .background(.primary.opacity(0.15), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(.primary.opacity(0.2), lineWidth: 0.5)
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 10))
                 }
                 .buttonStyle(.plain)
-                .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 .help("新建会话（⌘N）")
             }
 

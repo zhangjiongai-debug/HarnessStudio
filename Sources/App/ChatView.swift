@@ -441,10 +441,11 @@ struct ChatView: View {
                          ? "运行中…可继续输入，结束后自动发送"
                          : (!session.sessionHarness.chatOnly && session.record.planMode
                             ? "计划模式（只读）：描述需求，模型将先输出方案供你确认…"
-                            : "输入任务，Enter 换行，⌘Enter 或点发送按钮提交"))
+                            : "输入任务"))
+                        .font(.body)
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 5)
                         .allowsHitTesting(false)
                 }
                 TextEditor(text: $input)

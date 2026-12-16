@@ -833,6 +833,7 @@ enum SidebarRowText {
 }
 
 struct SessionRow: View {
+    @EnvironmentObject var model: AppModel
     @ObservedObject var session: SessionController
     var selected: Bool = false
     let nested: Bool
@@ -845,6 +846,11 @@ struct SessionRow: View {
                 .truncationMode(.tail)
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .help("\(session.record.title) · \(session.record.updatedAt.formatted())")
+            let waiting = model.pendingApprovalCount(sessionID: session.id)
+            if waiting > 0 {
+                Label(String(waiting), systemImage: "hand.raised.fill").font(.caption2.bold()).foregroundStyle(.orange)
+                    .labelStyle(.titleAndIcon).help("有 \(waiting) 个操作等待审批")
+            }
             if session.isRunning { ProgressView().controlSize(.small) }
             if session.record.goal != nil { Image(systemName: "target").foregroundStyle(.orange).help("有活动目标") }
         }

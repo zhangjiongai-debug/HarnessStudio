@@ -316,6 +316,7 @@ struct CoreTests {
         await testCompactPipeline()
         await testMemoryExtraction()
         await testBackground()
+        await testSessionScopedApprovals()
         await testWorkflowRunAndResume()
         await testGoalLoop()
         await testHooks()
@@ -1511,6 +1512,47 @@ struct CoreTests {
         for _ in 0..<50 { if h.background.all.allSatisfy({ $0.status != "running" }) { break }; try? await Task.sleep(nanoseconds: 100_000_000) }
         let out = try? await r.run("continue")
         check(out == "got it", "Background: results injected before next model call")
+    }
+
+    static func testSessionScopedApprovals() async {
+        var s = HarnessSettings()
+        s.permissionMode = .ask
+        let h = Harness(workspace: tempWorkspace("session-approvals"), settings: s)
+        var asked: [UUID?] = []
+        h.approvalHandler = { req in asked.append(req.sessionID); return .allowAlways }
+        let a = UUID(), b = UUID()
+        func call(_ tool: String, session: UUID?, agent: String = "lead") async -> Bool {
+            let o = await h.hooks.runPre(ToolCallInfo(id: "t", name: tool, input: ["path": .string("/etc/hosts")], agentName: agent, cwd: h.workspace, sessionID: session))
+            if case .proceed = o { return true }
+            return false
+        }
+        _ = await call("read_file", session: a)
+        check(asked.count == 1, "Session approvals: first outside read in session A asks")
+        check(await call("read_file", session: a) && asked.count == 1, "Session approvals: 始终允许 applies to later calls in the same session")
+        _ = await call("read_file", session: b)
+        check(asked.count == 2 && asked.last == b, "Session approvals: another session in the same workspace is still asked")
+        _ = await call("read_file", session: nil, agent: "alice")
+        check(asked.count == 3, "Session approvals: a teammate without a session does not inherit session A's grant")
+        check(await call("read_file", session: nil, agent: "alice") && asked.count == 3, "Session approvals: teammate grant applies to that teammate")
+        _ = await call("read_file", session: nil, agent: "bob")
+        check(asked.count == 4, "Session approvals: another teammate has its own scope")
+        check(h.alwaysAllowed(scope: Harness.sessionScope(a)) == ["read_file"] && h.alwaysAllowed(scope: "agent:alice") == ["read_file"], "Session approvals: grants recorded per scope")
+        let before = asked.count
+        check(await call("read_file", session: b, agent: "sub-1") && asked.count == before, "Session approvals: subagent uses its root session's grant")
+        h.revokeAlwaysAllowed(scope: Harness.sessionScope(a), tool: "read_file")
+        _ = await call("read_file", session: a)
+        check(asked.count == before + 1 && h.alwaysAllowed(scope: Harness.sessionScope(b)) == ["read_file"], "Session approvals: revoking one session's grant leaves other sessions alone")
+
+        // Filtering of pending approvals for a session view.
+        let sa = UUID(), sb = UUID(), cron = UUID()
+        let ws = "/tmp/ws-a"
+        func shows(_ req: UUID?, _ reqWS: String = ws, in sid: UUID) -> Bool {
+            ApprovalScope.belongs(requestSession: req, requestWorkspace: reqWS, to: sid, sessionWorkspace: ws, knownSessions: [sa, sb])
+        }
+        check(shows(sa, in: sa) && !shows(sa, in: sb), "Session approvals: a session sees its own approvals, not another session's")
+        check(shows(nil, in: sa) && shows(nil, in: sb), "Session approvals: sessionless approvals (teammates) show in sessions of the same workspace")
+        check(shows(cron, in: sa), "Session approvals: approvals from an unknown session id (isolated cron) stay visible")
+        check(!shows(nil, "/tmp/ws-b", in: sa), "Session approvals: sessionless approvals from another workspace are not shown")
     }
 
     static func testWorkflowRunAndResume() async {

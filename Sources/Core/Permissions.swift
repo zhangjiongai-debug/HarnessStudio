@@ -45,6 +45,16 @@ enum ApprovalAnswer: Equatable {
     case deny
 }
 
+enum ApprovalScope {
+    /// Whether an approval request is shown in a session's approval view: the session's own requests, plus requests
+    /// from the same workspace that belong to no known session (teammates, isolated scheduled runs).
+    static func belongs(requestSession: UUID?, requestWorkspace: String, to sessionID: UUID, sessionWorkspace: String, knownSessions: Set<UUID>) -> Bool {
+        if requestSession == sessionID { return true }
+        guard WorkspaceRegistry.normalize(requestWorkspace) == WorkspaceRegistry.normalize(sessionWorkspace) else { return false }
+        return requestSession.map { !knownSessions.contains($0) } ?? true
+    }
+}
+
 struct ApprovalRequest: Identifiable {
     let id = UUID()
     var agentName: String

@@ -967,51 +967,26 @@ struct ApprovalsPanel: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
         let _ = model.stateVersion
+        let session = model.selectedSession
+        let pending = model.pendingApprovals(for: session)
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
-                PanelHeader(title: "审批", subtitle: "优先级：禁止规则 > 风险/越界询问 > 前缀白名单")
-                Picker("权限模式", selection: Binding(get: { model.config.settings.permissionMode },
-                                                  set: { var s = model.config.settings; s.permissionMode = $0; model.updateSettings(s) })) {
-                    ForEach(PermissionMode.allCases) { Text($0.displayName).tag($0) }
+                PanelHeader(title: "审批", subtitle: session.map { "当前会话：「\($0.record.title)」的待审批操作与始终允许的工具" } ?? "未选择会话")
+                if pending.isEmpty { Text("当前会话没有待审批的操作").foregroundStyle(.secondary) }
+                ForEach(pending) { ApprovalCard(pending: $0) }
+                if let session { SessionAlwaysAllowedList(session: session) }
+                let others = model.pendingApprovals.count - pending.count
+                if others > 0 {
+                    Text("其他会话还有 \(others) 个待审批操作，切换到对应会话处理。").font(.caption).foregroundStyle(.orange)
                 }
-                Toggle("启用系统级终端沙箱（sandbox-exec）", isOn: Binding(
-                    get: { model.config.settings.sandboxEnabled },
-                    set: { var s = model.config.settings; s.sandboxEnabled = $0; model.updateSettings(s) }
-                ))
-                .font(.callout)
-                if model.pendingApprovals.isEmpty { Text("没有待审批的操作").foregroundStyle(.secondary) }
-                ForEach(model.pendingApprovals) { ApprovalCard(pending: $0) }
                 PlanReviewSection()
                 Divider()
-                Text("始终允许的命令前缀").font(.subheadline.bold())
-                let prefixes = model.config.settings.allowedCommandPrefixes
-                if prefixes.isEmpty { Text("无（可在审批卡片点击「始终允许前缀」或前往 设置 → 沙箱与权限 添加）").foregroundStyle(.secondary).font(.caption) }
-                ForEach(prefixes, id: \.self) { pfx in
-                    HStack {
-                        Text(pfx).font(.caption.monospaced())
-                        Spacer()
-                        Button("撤销") {
-                            var s = model.config.settings
-                            s.allowedCommandPrefixes.removeAll { $0 == pfx }
-                            model.updateSettings(s)
-                        }
-                    }
-                }
-                Divider()
-                Text("本次运行始终允许的工具").font(.subheadline.bold())
-                let allowed = model.harness.alwaysAllowed.sorted()
-                if allowed.isEmpty { Text("无").foregroundStyle(.secondary).font(.caption) }
-                ForEach(allowed, id: \.self) { t in
-                    HStack {
-                        Text(t).font(.caption.monospaced())
-                        Spacer()
-                        Button("撤销") { model.harness.alwaysAllowed.remove(t); model.bump() }
-                    }
-                }
+                Text("权限模式、终端沙箱和始终允许的命令前缀是全局设置（所有工作区共用），在 设置 → 权限与沙箱（全局） 中修改。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Divider()
                 Text("禁止列表").font(.subheadline.bold())
                 let customDenied = model.config.settings.deniedCommandPrefixes
-                Text((PermissionPolicy.denyList + customDenied).joined(separator: "  ·  "))
+                Text((PermissionPolicy.denyList + customDenied).joined(separator: " · "))
                     .font(.caption.monospaced()).foregroundStyle(.secondary)
             }.padding(12)
         }

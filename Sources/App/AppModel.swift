@@ -452,6 +452,7 @@ final class AppModel: ObservableObject {
                 self.bump()
             }
         }
+        h.onAlwaysAllowedChange = { [weak self] in self?.bump() }
         h.onActivity = { [weak self] _ in self?.bump() }
         h.onStateChange = { [weak self] in self?.bump() }
         h.onAuxiliaryUsage = { [weak self, weak h] entry in
@@ -833,6 +834,50 @@ final class AppModel: ObservableObject {
         guard let i = pendingApprovals.firstIndex(where: { $0.id == id }) else { return }
         let p = pendingApprovals.remove(at: i)
         p.continuation.resume(returning: answer)
+    }
+
+    /// Pending approvals shown for a session: its own, plus approvals from the same workspace that belong to no
+    /// known session (teammates, isolated scheduled runs), so those never stay hidden.
+    func pendingApprovals(for session: SessionController?) -> [PendingApproval] {
+        guard let session else { return [] }
+        let known = Set(sessions.map(\.id))
+        return pendingApprovals.filter {
+            ApprovalScope.belongs(requestSession: $0.request.sessionID, requestWorkspace: $0.request.workspacePath,
+                                  to: session.id, sessionWorkspace: session.workspacePath, knownSessions: known)
+        }
+    }
+
+    /// Number of pending approvals that belong to a session (badge on its sidebar row).
+    func pendingApprovalCount(sessionID: UUID) -> Int {
+        guard let s = sessions.first(where: { $0.id == sessionID }) else { return 0 }
+        return pendingApprovals(for: s).count
+    }
+
+    /// One "始终允许" grant shown in a session's approval view.
+    struct AlwaysAllowedEntry: Identifiable, Equatable {
+        let scope: String
+        let tool: String
+        /// nil for the session's own grants; otherwise the agent (teammate) the grant belongs to.
+        let agent: String?
+        var id: String { scope + "|" + tool }
+    }
+
+    /// Grants of this session plus grants of agents without a session in the same workspace.
+    func alwaysAllowedEntries(for session: SessionController?) -> [AlwaysAllowedEntry] {
+        guard let session else { return [] }
+        let h = session.sessionHarness
+        let own = Harness.sessionScope(session.id)
+        var out = h.alwaysAllowed(scope: own).sorted().map { AlwaysAllowedEntry(scope: own, tool: $0, agent: nil) }
+        for scope in h.alwaysAllowedByScope.keys.sorted() where scope.hasPrefix("agent:") {
+            let agent = String(scope.dropFirst("agent:".count))
+            out += (h.alwaysAllowedByScope[scope] ?? []).sorted().map { AlwaysAllowedEntry(scope: scope, tool: $0, agent: agent) }
+        }
+        return out
+    }
+
+    func revokeAlwaysAllowed(_ entry: AlwaysAllowedEntry, in session: SessionController?) {
+        session?.sessionHarness.revokeAlwaysAllowed(scope: entry.scope, tool: entry.tool)
+        bump()
     }
 
     func denyAllApprovals() {

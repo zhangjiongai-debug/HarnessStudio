@@ -8,7 +8,7 @@ struct SettingsView: View {
         TabView(selection: $tab) {
             ModelSettingsView().tabItem { Label("模型", systemImage: "cpu") }.tag("models")
             GeneralSettingsView().tabItem { Label("通用", systemImage: "gearshape") }.tag("general")
-            SandboxSettingsView().tabItem { Label("沙箱与权限", systemImage: "lock.shield") }.tag("sandbox")
+            SandboxSettingsView().tabItem { Label("权限与沙箱（全局）", systemImage: "lock.shield") }.tag("sandbox")
             MCPSettingsView().tabItem { Label("MCP", systemImage: "puzzlepiece.extension") }.tag("mcp")
             HooksSettingsView().tabItem { Label("钩子", systemImage: "link") }.tag("hooks")
         }
@@ -622,8 +622,9 @@ struct SandboxSettingsView: View {
     var body: some View {
         let _ = model.stateVersion
         Form {
-            Section("权限预设") {
-                Picker("执行审批模式", selection: binding(\.permissionMode)) {
+            Section("权限与沙箱（全局，所有工作区共用）") {
+                Text("这里的设置保存在全局配置中，修改后对所有工作区的所有会话生效。").font(.caption).foregroundStyle(.secondary)
+                Picker("权限模式", selection: binding(\.permissionMode)) {
                     ForEach(PermissionMode.allCases) { mode in
                         Text(mode.displayName).tag(mode)
                     }

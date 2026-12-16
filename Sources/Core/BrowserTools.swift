@@ -30,7 +30,7 @@ extension Harness {
                 guard let self, let handler = self.approvalHandler else { return false }
                 let request = ApprovalRequest(agentName: ctx.agentName, toolName: "browser_click", input: input,
                                               reason: "浏览器：模型要点击「\(label)」，这可能会提交订单或付款。建议拒绝后点面板上的「接管」自己完成。",
-                                              sessionID: ctx.sessionID, workspacePath: self.workspace.path)
+                                              sessionID: ctx.rootSessionID ?? ctx.sessionID, workspacePath: self.workspace.path)
                 await MainActor.run { browser.paymentPromptPending = true; browser.onChange?() }
                 defer { Task { @MainActor in browser.paymentPromptPending = false; browser.onChange?() } }
                 switch await handler(request) {

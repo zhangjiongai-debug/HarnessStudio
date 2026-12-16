@@ -262,7 +262,7 @@ struct ChatView: View {
             if showDetails {
                 DetailTimeline(session: session) { emptyState }
             } else { progressView }
-            if !model.pendingApprovals.isEmpty { ApprovalStack() }
+            if !model.pendingApprovals(for: session).isEmpty || !model.alwaysAllowedEntries(for: session).isEmpty { ApprovalStack(session: session) }
             if session.canApprovePlan { planApprovalBar }
             composer
         }
@@ -2109,12 +2109,40 @@ struct MarkdownText: View {
 
 struct ApprovalStack: View {
     @EnvironmentObject var model: AppModel
+    let session: SessionController
     var body: some View {
         VStack(spacing: 8) {
-            ForEach(model.pendingApprovals) { p in ApprovalCard(pending: p) }
+            ForEach(model.pendingApprovals(for: session)) { p in ApprovalCard(pending: p) }
+            SessionAlwaysAllowedList(session: session)
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
         .background(Color.yellow.opacity(0.08))
+    }
+}
+
+/// Session-level "始终允许" grants (this session's, plus teammates' own), each with 撤销.
+struct SessionAlwaysAllowedList: View {
+    @EnvironmentObject var model: AppModel
+    let session: SessionController
+    var body: some View {
+        let entries = model.alwaysAllowedEntries(for: session)
+        if !entries.isEmpty {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(entries) { e in
+                        HStack {
+                            Text(e.tool).font(.caption.monospaced())
+                            if let agent = e.agent { Text("（队友 \(agent)）").font(.caption2).foregroundStyle(.secondary) }
+                            Spacer()
+                            Button("撤销") { model.revokeAlwaysAllowed(e, in: session) }.controlSize(.small)
+                        }
+                    }
+                    Text("只对当前会话生效（队友的授权只对该队友生效），重启应用后清空。").font(.caption2).foregroundStyle(.secondary)
+                }.padding(.top, 4)
+            } label: {
+                Text("本会话始终允许的工具（\(entries.count)）").font(.caption.weight(.semibold))
+            }
+        }
     }
 }
 
@@ -2154,7 +2182,7 @@ struct ApprovalCard: View {
                     Button("始终允许「\(suggestedPrefix)」") {
                         model.resolveApproval(r.id, .allowCommandPrefix(suggestedPrefix))
                     }
-                    .help("对后续结构干净的「\(suggestedPrefix) …」命令自动放行（可在 设置 → 沙箱与权限 中撤销）")
+                    .help("对所有工作区后续结构干净的「\(suggestedPrefix) …」命令自动放行（全局，可在 设置 → 权限与沙箱（全局） 中撤销）")
                 } else if !isBash {
                     Button("本次会话始终允许") { model.resolveApproval(r.id, .allowAlways) }
                 }

@@ -110,7 +110,26 @@ final class Harness {
 
     let registry = ToolRegistry()
     let hooks = HookBus()
-    var alwaysAllowed: Set<String> = []
+    /// "始终允许" grants, scoped to the session (or, for calls without a session, to that agent) that approved them.
+    /// In memory only: cleared when the app quits.
+    var alwaysAllowedByScope: [String: Set<String>] = [:]
+    /// Called after a scoped grant changes so the UI can refresh.
+    var onAlwaysAllowedChange: (() -> Void)?
+
+    /// Grant scope for a tool call: its root session, else the calling agent (teammates), else none.
+    static func approvalScope(sessionID: UUID?, agentName: String) -> String? {
+        if let sessionID { return "session:\(sessionID.uuidString)" }
+        let agent = agentName.trimmingCharacters(in: .whitespaces)
+        return agent.isEmpty ? nil : "agent:\(agent)"
+    }
+    static func sessionScope(_ id: UUID) -> String { "session:\(id.uuidString)" }
+
+    func alwaysAllowed(scope: String?) -> Set<String> { scope.flatMap { alwaysAllowedByScope[$0] } ?? [] }
+    func revokeAlwaysAllowed(scope: String, tool: String) {
+        alwaysAllowedByScope[scope]?.remove(tool)
+        if alwaysAllowedByScope[scope]?.isEmpty == true { alwaysAllowedByScope[scope] = nil }
+        onAlwaysAllowedChange?()
+    }
     let compactor: ContextCompactor
     let checkpoints: CheckpointStore
     let memory: MemoryStore
@@ -710,7 +729,7 @@ final class Harness {
                 workspace: self.workspace,
                 mode: self.settings.permissionMode,
                 sandboxEnabled: self.settings.sandboxEnabled,
-                alwaysAllowed: self.alwaysAllowed,
+                alwaysAllowed: self.alwaysAllowed(scope: Self.approvalScope(sessionID: call.sessionID, agentName: call.agentName)),
                 allowedCommandPrefixes: self.settings.allowedCommandPrefixes,
                 deniedCommandPrefixes: self.settings.deniedCommandPrefixes,
                 allowedWritePaths: self.settings.sandboxAllowedWritePaths
@@ -726,7 +745,12 @@ final class Harness {
                 let answer = await handler(ApprovalRequest(agentName: call.agentName, toolName: call.name, input: call.input, reason: r, sessionID: call.sessionID, workspacePath: self.workspace.path))
                 switch answer {
                 case .allowOnce: return .proceed
-                case .allowAlways: self.alwaysAllowed.insert(call.name); return .proceed
+                case .allowAlways:
+                    if let scope = Self.approvalScope(sessionID: call.sessionID, agentName: call.agentName) {
+                        self.alwaysAllowedByScope[scope, default: []].insert(call.name)
+                        self.onAlwaysAllowedChange?()
+                    }
+                    return .proceed
                 case .allowCommandPrefix(let rawPrefix):
                     let prefix = CommandPrefixMatcher.normalizePrefix(rawPrefix)
                     if !prefix.isEmpty && !self.settings.allowedCommandPrefixes.contains(prefix) {

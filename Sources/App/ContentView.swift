@@ -7,9 +7,63 @@ struct ContentView: View {
     @AppStorage("inspector.width") private var inspectorWidth: Double = 380
     @State private var detailWidth: CGFloat = 1180
 
+    @State private var showDetails = false
+
     private var effectiveInspectorWidth: CGFloat {
         let maxAllowed = max(300, detailWidth - 280)
         return min(max(CGFloat(inspectorWidth), 300), min(620, maxAllowed))
+    }
+
+    private var toolbarControls: some View {
+        HStack(spacing: 4) {
+            if let session = model.selectedSession {
+                sessionChangesButton(session)
+                let title = showDetails ? "返回对话" : "查看轨迹"
+                Button { showDetails.toggle() } label: {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(showDetails ? Color.accentColor : Color.primary)
+                        .frame(width: 32, height: 30)
+                        .contentShape(Rectangle())
+                        .hoverFill(Circle())
+                }
+                .buttonStyle(.plain)
+                .help(title)
+                .accessibilityLabel(title)
+                .accessibilityAddTraits(showDetails ? .isSelected : [])
+                .accessibilityIdentifier("harnessstudio.timeline-toggle")
+            }
+            InspectorControls()
+        }
+    }
+
+    @ViewBuilder
+    private func sessionChangesButton(_ session: SessionController) -> some View {
+        let _ = model.stateVersion
+        let sessionDiffs = session.sessionHarness.checkpoints.sessionChanges(for: session.id)
+        if !sessionDiffs.isEmpty {
+            let added = sessionDiffs.reduce(0) { $0 + $1.addedLines }
+            let removed = sessionDiffs.reduce(0) { $0 + $1.removedLines }
+            Button {
+                UserDefaults.standard.set(ChangesSubtab.session.rawValue, forKey: "inspector.changes.subtab")
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    model.openInspectorTab(.changes)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.caption.weight(.semibold))
+                    Text("\(sessionDiffs.count) 个文件改动")
+                        .font(.caption.weight(.medium))
+                    DiffStatLabel(added: added, removed: removed)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(Color.accentColor.opacity(0.11)))
+            }
+            .buttonStyle(.plain)
+            .help("打开「变更与检查点」面板审阅 Diff 或一键回滚")
+        }
     }
 
     var body: some View {
@@ -20,7 +74,7 @@ struct ContentView: View {
             HStack(spacing: 0) {
                 Group {
                     if let session = model.selectedSession {
-                        ChatView(session: session)
+                        ChatView(session: session, showDetails: showDetails)
                             .id(session.id)
                     } else {
                         Text("选择或新建一个会话")
@@ -41,12 +95,13 @@ struct ContentView: View {
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
+            .onChange(of: model.selectedSession?.id) { _, _ in showDetails = false }
             .toolbar {
                 if #available(macOS 26, *) {
-                    ToolbarItem(placement: .primaryAction) { InspectorControls() }
+                    ToolbarItem(placement: .primaryAction) { toolbarControls }
                         .sharedBackgroundVisibility(.hidden)
                 } else {
-                    ToolbarItem(placement: .primaryAction) { InspectorControls() }
+                    ToolbarItem(placement: .primaryAction) { toolbarControls }
                 }
             }
             .background(

@@ -216,45 +216,12 @@ struct ChatView: View {
     @State private var chatGlobalFrame: CGRect = .zero
     @State private var modelButtonGlobalFrame: CGRect = .zero
 
-    @State private var showDetails = false
+    var showDetails = false
 
     var body: some View {
         let _ = model.stateVersion
-        let sessionDiffs = session.sessionHarness.checkpoints.sessionChanges(for: session.id)
         VStack(spacing: 0) {
             if !session.sessionHarness.chatOnly, let goal = session.record.goal { goalBar(goal) }
-            HStack(spacing: 10) {
-                HStack(spacing: 28) {
-                    chatTab("对话", details: false)
-                    chatTab("轨迹", details: true)
-                }
-                Spacer()
-                if !sessionDiffs.isEmpty {
-                    let added = sessionDiffs.reduce(0) { $0 + $1.addedLines }
-                    let removed = sessionDiffs.reduce(0) { $0 + $1.removedLines }
-                    Button {
-                        UserDefaults.standard.set(ChangesSubtab.session.rawValue, forKey: "inspector.changes.subtab")
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            model.openInspectorTab(.changes)
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.caption.weight(.semibold))
-                            Text("\(sessionDiffs.count) 个文件改动")
-                                .font(.caption.weight(.medium))
-                            DiffStatLabel(added: added, removed: removed)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3.5)
-                        .background(Capsule().fill(Color.accentColor.opacity(0.11)))
-                    }
-                    .buttonStyle(.plain)
-                    .help("打开「变更与检查点」面板审阅 Diff 或一键回滚")
-                }
-            }
-            .padding(.horizontal, 20)
-            .background(alignment: .bottom) { Divider() }
             if showDetails {
                 DetailTimeline(session: session) { emptyState }
             } else { progressView }
@@ -291,26 +258,9 @@ struct ChatView: View {
         .onAppear {
             if initialShowModelPicker { showModelPicker = true }
         }
-        .onChange(of: session.id) { _, _ in showDetails = false }
         .navigationTitle(session.record.title)
         .navigationSubtitle(showDetails ? subtitle : "")
         .sheet(isPresented: $showGoalEditor) { goalEditor }
-    }
-
-    private func chatTab(_ title: String, details: Bool) -> some View {
-        let selected = showDetails == details
-        return Button { showDetails = details } label: {
-            Text(title)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(selected ? Color.blue : Color.secondary)
-                .frame(height: 38)
-                .overlay(alignment: .bottom) {
-                    if selected { Capsule().fill(Color.blue).frame(height: 2) }
-                }
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private var modelPickerBottomPadding: CGFloat {

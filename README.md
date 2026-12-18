@@ -1,3 +1,5 @@
+<p align="center"><img src="Resources/AppIcon-1024.png" width="128" alt="HarnessStudio" /></p>
+
 # HarnessStudio
 
 原生 macOS 通用智能体。
